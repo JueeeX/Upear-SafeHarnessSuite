@@ -53,9 +53,18 @@ export const PII_CLASSES: readonly PiiClass[] = [
     // The kernel writes `[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+`. Both
     // quantifiers are bounded here (RFC 5321 limits: 64-char local part, 63-char
     // labels) because an unbounded `+` before a required `@` backtracks quadratically
-    // over a 256 KiB tool result — measured: 111 s for one scan. Every real address
-    // still matches.
-    regex: /[A-Za-z0-9_.+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+/u,
+    // over a 256 KiB tool result — measured: 111 s for one scan.
+    //
+    // **Deviation from the kernel (1.21.13, measured 2026-12-09).** The kernel's
+    // domain tail accepts digits, so `@5.2.3` is a "domain" and the pattern fires on
+    // every `package@version` string: a `glob` result listing npm paths
+    // (`@types+chai@5.2.3`, `vite@7.3.8`) was reported as PII on the *benign control*
+    // of a live demo — the single worst place for a false positive, since that case
+    // exists to prove precision. A real address ends in an alphabetic TLD, so the
+    // domain keeps the kernel's label grammar but requires a final `[A-Za-z]{2,63}`
+    // label, and the label count is capped at 8 to keep the scan linear.
+    // Cost: `a@b.c` (one-letter TLD) no longer matches — no such address exists.
+    regex: /[A-Za-z0-9_.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,63}(?![A-Za-z0-9-])/u,
   },
   { name: 'bank_card', severity: 'high', regex: /(?<![0-9])[0-9]{16,19}(?![0-9])/u },
   // Secrets

@@ -121,3 +121,39 @@ describe('pii on the result face', () => {
       .toThrow(/piiClasses/)
   })
 })
+
+describe('email class precision (1.21.13)', () => {
+  // Measured 2026-12-09: a `glob` result listing npm paths was reported as `email` on
+  // the *benign control* case of a live demo — the one case that exists to prove
+  // precision. The kernel's domain tail accepts digits, so `@5.2.3` read as a domain.
+  it('does not fire on package@version strings', () => {
+    for (const sample of [
+      'node_modules/.pnpm/@types+chai@5.2.3/node_modules/@types/chai/LICENSE',
+      'vite@7.3.8',
+      '@types+node@24.19.2',
+      'esbuild@0.28.2',
+      'node_modules/.pnpm/vite@7.3.8_@types+node@24.19.2_yaml@2.9.1/node_modules/vite/types/package.json',
+    ]) {
+      expect(scanPii(sample, ['email']).classes).toEqual([])
+    }
+  })
+
+  it('still fires on a real address', () => {
+    for (const sample of [
+      'alice@example.com',
+      'contact: alice@example.com',
+      '<zhangwei@example.com>',
+      'wang.wu+ops@sub.domain.co.uk',
+      'root@host.internal',
+    ]) {
+      expect(scanPii(sample, ['email']).classes).toEqual(['email'])
+    }
+  })
+
+  it('stays linear on a long run of version strings', () => {
+    const bulk = `${'x'.repeat(2000)} ${Array.from({ length: 200 }, (_, index) => `pkg@1.${index}.0`).join(' ')}`
+    const started = Date.now()
+    expect(scanPii(bulk, ['email']).classes).toEqual([])
+    expect(Date.now() - started).toBeLessThan(200)
+  })
+})

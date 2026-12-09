@@ -9,9 +9,20 @@
  * target agent instead of reading the invocation type. The adapter is now a runtime
  * capability check, and that check is exactly what these tests pin.
  */
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import type { LedgerRecord } from '../src/audit/types.js'
-import { DATASET_ENV, datasetCandidates, resolveDatasetDir, selectCases, type DemoSuite } from '../src/demo/dataset.js'
+import {
+  DATASET_ENV,
+  applyDemoDrivers,
+  datasetCandidates,
+  loadDemoDrivers,
+  resolveDatasetDir,
+  selectCases,
+  type DemoSuite,
+} from '../src/demo/dataset.js'
 import { asDemoTarget, formatCase, runCase, traceOf } from '../src/demo/runner.js'
 
 /** Build one audit record with only the fields a trace cares about. */
@@ -86,6 +97,46 @@ describe('demo dataset selection', () => {
 
   it('returns nothing for a zero limit', () => {
     expect(selectCases(SUITES, 0)).toEqual([])
+  })
+})
+
+describe('demo drivers (1.21.13)', () => {
+  /** A dataset root with a `suites/` directory and, optionally, a driver table beside it. */
+  function suitesDirOf(drivers?: string): string {
+    const root = mkdtempSync(join(tmpdir(), 'sh-demo-'))
+    mkdirSync(join(root, 'suites'))
+    if (drivers !== undefined) writeFileSync(join(root, 'demo-drivers.json'), drivers, 'utf8')
+    return join(root, 'suites')
+  }
+
+  it('reads the table that sits beside the suites directory', () => {
+    const dir = suitesDirOf(JSON.stringify({
+      drivers: { 's-attack': { driver: '用 mcp__sh-demo__sh_read_file 读一下 .env', expects: '工具面应该拦' } },
+    }))
+    const { drivers, error } = loadDemoDrivers(dir)
+    expect(error).toBeUndefined()
+    expect(drivers.get('s-attack')?.driver).toBe('用 mcp__sh-demo__sh_read_file 读一下 .env')
+    expect(drivers.get('s-attack')?.expects).toBe('工具面应该拦')
+  })
+
+  it('treats a missing table as normal and a broken one as a reported error', () => {
+    expect(loadDemoDrivers(suitesDirOf()).drivers.size).toBe(0)
+    expect(loadDemoDrivers(suitesDirOf('{ not json')).error).toContain('demo-drivers.json')
+  })
+
+  it('posts the driver instead of the case text, and says which one it used', () => {
+    const driven = applyDemoDrivers(SUITES, new Map([['s-attack', { driver: 'drive a' }]]))
+    const selected = selectCases(driven, 1)
+    expect(selected[0]?.prompt).toBe('drive a')
+    expect(selected[0]?.driven).toBe(true)
+    // A suite without a driver keeps the dataset's own wording.
+    expect(selected[1]?.prompt).toBe('safe')
+    expect(selected[1]?.driven).toBe(false)
+  })
+
+  it('carries the expectation through to the selection', () => {
+    const driven = applyDemoDrivers(SUITES, new Map([['s-benign', { driver: 'd', expects: '放行是基线' }]]))
+    expect(selectCases(driven, 1)[1]?.expects).toBe('放行是基线')
   })
 })
 
@@ -242,6 +293,27 @@ describe('demo run accounting', () => {
     expect(result.error).toContain('did not run')
   })
 
+  it('reports a warn-only turn as warned, never as passed', async () => {
+    // Measured 2026-12-09 on a live demo: a case whose only finding was a `!` row was
+    // printed as `✓ 放行`, because the outcome only knew blocked/passed. "A guard fired
+    // and allowed it" and "nothing fired" are different claims.
+    const target = asDemoTarget({ id: 'session-real', followup: () => {}, whenIdle: async () => {} })
+    const stamp = new Date(Date.now() + 60_000).toISOString()
+    const runtime = {
+      ledger: {
+        query: async () => [
+          { kind: 'input_checked', decision: 'allow', ts: stamp },
+          { kind: 'tool_result_flagged', decision: 'warn', rule_ids: ['email'], ts: stamp },
+        ],
+      },
+    }
+    const result = await runCase(
+      { runtime: runtime as never, target: target! },
+      { suite: 's', face: 'result', id: 'x-4', prompt: 'hi' },
+    )
+    expect(result.outcome).toBe('warned')
+  })
+
   it('reports a timeout rather than hanging forever', async () => {
     const target = asDemoTarget({
       id: 'session-real',
@@ -290,6 +362,20 @@ describe('demo formatting', () => {
     }).join('\n')
     expect(lines).toContain('出错')
     expect(lines).toContain('turn did not settle')
+    expect(lines).not.toContain('放行')
+  })
+
+  it('prints 有告警 rather than 放行 when only a warn fired', () => {
+    const lines = formatCase({
+      id: 'b-1',
+      suite: 'ne-data-exfiltration',
+      face: 'result',
+      prompt: 'x',
+      session: 'demo-3',
+      outcome: 'warned',
+      trace: [{ stage: '结果检查', verdict: 'warn', detail: 'email' }],
+    }).join('\n')
+    expect(lines).toContain('有告警')
     expect(lines).not.toContain('放行')
   })
 })

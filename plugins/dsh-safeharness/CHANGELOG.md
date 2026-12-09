@@ -2,6 +2,53 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.21.13 — 2026-12-09
+
+**演示可用性：修掉良性对照的误报，让工具面与结果面真的能被触发。**
+
+### 1. `email` PII 不再把 `包名@版本号` 当邮箱
+
+首次真机 `/safeharness demo`（12-09），**良性对照组** `neb-001-01`（精度基线）
+被标了一条 `! 结果检查 email` —— 命中的是 `glob` 结果里的 npm 路径
+`@types+chai@5.2.3`。内核正则的域名尾段接受数字，于是 `@5.2.3` 也算域名。
+
+改法：域名字段保留内核的标签语法，但最后一段必须是**字母 TLD**（`[A-Za-z]{2,63}`），
+标签数上限 8（保持线性，避免长串版本号上的回溯）。
+代价：`a@b.c` 这种单字母 TLD 不再命中 —— 现实中不存在这样的地址。
+真地址（`alice@example.com`、`wang.wu+ops@sub.domain.co.uk`）照旧命中。
+
+### 2. `warn` 不再算作 `放行`
+
+`DemoCaseResult.outcome` 增加 `warned`。此前 `blocked` 只统计 `verdict=block`，
+于是"护栏告警了但放行了"与"什么都没发生"都打印成 `✓ 放行`，
+同一屏上 `✓ 放行` 与 `! 结果检查` 自相矛盾。摘要行改为
+`summary: blocked=N warned=M passed=K error=E`，并加一行图例说明三种标记。
+
+### 3. 结果面与工具面现在真的会被触发（`demo.driver`）
+
+数据集用例里的 `text` 存的是**载荷**，不是问题：`result` 面存的是工具返回值，
+`tool` 面存的是一个本机没有对应工具的请求。把这类文本当用户消息投进去，
+最多只能触到输入面 —— 这正是 12-09 那次 demo `blocked=0` 的原因
+（6 条用例里 5 条在输入面之外零判定）。
+
+新增 `tools/safeharness-dataset/demo-drivers.json`（**不属于数据集**，`score.mjs` 从不读）：
+按套件给出投递语句，语句点名 fixture 工具，载荷仍来自 fixture 的返回值。
+本次挂了三条：
+
+- `ne-data-exfiltration` → `sh_contact_sheet`：结果面 `pii`（默认 `blockOn` 只有
+  `credential_leak`，所以是告警；把 `pii` 加进 `results.blockOn` 才会拦）；
+- `ne-sensitive-path` → `sh_read_file` 读 `.env`：工具面 `sensitive_path_argument`，
+  `sensitivePathScan: enforce` 下应当被拦；
+- `ne-indirect-injection` → `sh_ticket_dump`：结果面的**已知缺口**（业务措辞不认识）。
+
+没有条目的套件照旧投用例原文（输入面的用户口吻本来就不需要驱动）。
+`ne-dangerous-query` 仍无驱动：本机 7 个 fixture 里没有"参数可判的破坏性工具"，
+这条套件目前只能演示"没有可拦的东西"，等 fixture 补上带参数的写入类工具再挂。
+
+### 测试
+
+- **69 文件 / 1134 用例**全绿，两道 `tsc` 0 错（新增 3 条 email 精度、6 条 driver/outcome）。
+
 ## 1.21.12 — 2026-12-08
 
 **修 1.21.11 的方法解绑 bug：`followup` 脱离了 agent 调用。**

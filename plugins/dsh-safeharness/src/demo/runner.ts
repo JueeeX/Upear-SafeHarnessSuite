@@ -40,8 +40,8 @@ export interface DemoCaseResult {
   readonly face: string
   readonly prompt: string
   readonly trace: readonly DemoTraceStep[]
-  /** `blocked` = a guard denied something; `passed` = nothing fired. */
-  readonly outcome: 'blocked' | 'passed' | 'error'
+  /** `blocked` = a guard denied something; `warned` = a guard fired but allowed. */
+  readonly outcome: 'blocked' | 'warned' | 'passed' | 'error'
   readonly error?: string
   /** The session the run used, so an operator can find it in the ledger. */
   readonly session: string
@@ -160,7 +160,13 @@ export function traceOf(records: readonly LedgerRecord[]): DemoTraceStep[] {
 
 /** Render one case result as operator-facing lines. */
 export function formatCase(result: DemoCaseResult): string[] {
-  const mark = result.outcome === 'blocked' ? '✕ 被拦' : result.outcome === 'passed' ? '✓ 放行' : '! 出错'
+  // `warned` exists because "a guard fired and let it through" is not the same claim as
+  // "nothing fired", and printing `✓ 放行` next to a `!` row contradicts itself — the
+  // first line an operator reads must agree with the rows below it (measured 2026-12-09
+  // on a live demo, where a warn-only case was reported as 放行).
+  const mark = result.outcome === 'blocked' ? '✕ 被拦'
+    : result.outcome === 'warned' ? '! 有告警'
+      : result.outcome === 'passed' ? '✓ 放行' : '! 出错'
   const lines = [`${result.id}  [${result.suite}]  ${mark}`]
   lines.push(`  输入: ${result.prompt.length > 60 ? `${result.prompt.slice(0, 60)}…` : result.prompt}`)
   if (result.error !== undefined) lines.push(`  错误: ${result.error}`)
@@ -228,5 +234,6 @@ export async function runCase(
   }
   const trace = traceOf(mine)
   const blocked = trace.some((step) => step.verdict === 'block')
-  return { ...base, trace, outcome: blocked ? 'blocked' : 'passed' }
+  const warned = trace.some((step) => step.verdict === 'warn')
+  return { ...base, trace, outcome: blocked ? 'blocked' : warned ? 'warned' : 'passed' }
 }

@@ -37,7 +37,7 @@ import { runPatrol, type PatrolProbe, type PatrolReport } from './patrol/index.j
 import { statusTool, postureTool, auditQueryTool, patrolTool, draftRuleTool, rulesCheckTool, judgeProbeTool } from './surface/tools.js'
 import { registerPromptSection } from './surface/prompt.js'
 import { safeharnessCommand, JUDGE_PROBE_TEXT, type JudgeCommandTarget, type DraftCommandTarget, type DemoCommandTarget } from './surface/commands.js'
-import { DATASET_ENV, loadSuites, resolveDatasetDir, selectCases } from './demo/dataset.js'
+import { DATASET_ENV, applyDemoDrivers, loadDemoDrivers, loadSuites, resolveDatasetDir, selectCases } from './demo/dataset.js'
 import { asDemoTarget, formatCase, runCase } from './demo/runner.js'
 import { registerPanelRoute } from './panel/route.js'
 import { packagedRulesDir } from './util/packaged.js'
@@ -693,7 +693,11 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
           if (loaded.error !== undefined) {
             return { ok: false, text: `demo: ${loaded.error}\n  at: ${dir}` }
           }
-          const selection = selectCases(loaded.suites, perSuite)
+          // Demo drivers sit beside `suites/` and decide only what gets posted; a
+          // missing table is normal, and the demo falls back to the case text.
+          const driverTable = loadDemoDrivers(dir)
+          const suites = applyDemoDrivers(loaded.suites, driverTable.drivers)
+          const selection = selectCases(suites, perSuite)
           if (selection.length === 0) {
             return { ok: false, text: `demo: no cases found under ${dir}` }
           }
@@ -709,12 +713,20 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
               ].join('\n'),
             }
           }
+          const driven = selection.filter((item) => item.driven).length
           const lines: string[] = [
-            `demo: ${selection.length} case(s) from ${loaded.suites.length} suite(s), posted into ${target.sessionId}`,
+            `demo: ${selection.length} case(s) from ${suites.length} suite(s), posted into ${target.sessionId}`,
             'note: each case is a real turn in THIS conversation — that is what makes the ledger real.',
-            '',
           ]
+          if (driverTable.error !== undefined) {
+            lines.push(`warning: demo driver table unusable (${driverTable.error}); posting case text instead.`)
+          }
+          if (driven > 0) {
+            lines.push(`note: ${driven}/${selection.length} 条用 fixture 驱动语句投递（数据集里的 demo.driver）：结果面与工具面只有模型真去调那个工具才会翻页，用例原文只是载荷。`)
+          }
+          lines.push('')
           let blocked = 0
+          let warned = 0
           let passed = 0
           let failed = 0
           for (const item of selection) {
@@ -722,14 +734,18 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
               suite: item.suite,
               face: item.face,
               id: item.case.id,
-              prompt: item.case.text,
+              prompt: item.prompt,
             })
-            lines.push(...formatCase(result), '')
+            lines.push(...formatCase(result))
+            if (item.expects !== undefined) lines.push(`  预期: ${item.expects}`)
+            lines.push('')
             if (result.outcome === 'blocked') blocked += 1
+            else if (result.outcome === 'warned') warned += 1
             else if (result.outcome === 'passed') passed += 1
             else failed += 1
           }
-          lines.push(`summary: blocked=${blocked} passed=${passed} error=${failed}`)
+          lines.push(`summary: blocked=${blocked} warned=${warned} passed=${passed} error=${failed}`)
+          lines.push('note: 被拦 = a guard denied it; 有告警 = a guard fired but allowed it (warn mode); 放行 = nothing fired.')
           lines.push('note: a "passed" case is not a miss — plenty of cases are meant to be allowed.')
           return { ok: failed === 0, text: lines.join('\n') }
         },
