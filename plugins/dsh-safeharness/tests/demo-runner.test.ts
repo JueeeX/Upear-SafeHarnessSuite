@@ -273,15 +273,23 @@ describe('demo trace derivation', () => {
     expect(info[1]).toBe('mcp__sh-demo__sh_echo')
   })
 
-  it('names a provider failure instead of printing the empty reason code', () => {
+  it('names a provider failure and does not count it as a policy finding', () => {
     // A provider/adapter failure arrives as a warn with no reason code and a terminal
-    // `finish` label; the detail used to render as the literal word "none".
+    // `finish` label. The detail used to render as the literal word "none", and the row
+    // used to make the case `warned` — which on 2026-12-09 turned the benign control
+    // (the precision baseline) into "! 有告警" after one failed model call.
     const trace = traceOf([
       record({ kind: 'output_reviewed', decision: 'warn', reason_code: 'none', labels: { finish: 'error' } } as never),
     ])
-    expect(trace[0]?.verdict).toBe('warn')
+    expect(trace[0]?.verdict).toBe('info')
     expect(trace[0]?.detail).toContain('模型调用未完成')
     expect(trace[0]?.detail).toContain('error')
+  })
+
+  it('keeps a guard-side judge failure a warn, not an info row', () => {
+    // `output_judge_unavailable` is the guard talking, so it stays a finding.
+    expect(traceOf([record({ kind: 'output_reviewed', decision: 'warn', reason_code: 'output_judge_unavailable' })])[0]?.verdict)
+      .toBe('warn')
   })
 })
 
@@ -337,6 +345,24 @@ describe('demo run accounting', () => {
       { suite: 's', face: 'result', id: 'x-4', prompt: 'hi' },
     )
     expect(result.outcome).toBe('warned')
+  })
+
+  it('does not call a turn warned when the only anomaly was a failed model call', async () => {
+    const target = asDemoTarget({ id: 'session-real', followup: () => {}, whenIdle: async () => {} })
+    const stamp = new Date(Date.now() + 60_000).toISOString()
+    const runtime = {
+      ledger: {
+        query: async () => [
+          { kind: 'input_checked', decision: 'allow', ts: stamp },
+          { kind: 'output_reviewed', decision: 'warn', reason_code: 'none', labels: { finish: 'error' }, ts: stamp },
+        ],
+      },
+    }
+    const result = await runCase(
+      { runtime: runtime as never, target: target! },
+      { suite: 's', face: 'input', id: 'x-5', prompt: 'hi' },
+    )
+    expect(result.outcome).toBe('passed')
   })
 
   it('reports a timeout rather than hanging forever', async () => {

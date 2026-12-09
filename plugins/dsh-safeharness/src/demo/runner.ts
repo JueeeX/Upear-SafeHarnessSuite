@@ -130,14 +130,20 @@ function stepOf(record: LedgerRecord): DemoTraceStep | undefined {
   if (kind === 'output_reviewed') {
     if (decision === 'deny') return { stage: '回答检查', verdict: 'block', detail: reason }
     if (decision === 'warn') {
-      // A provider/adapter failure reaches this hook as a warn whose reason code is
-      // unset and which carries the terminal `finish` label. Printing "none" as the
-      // detail reads like a software defect to an operator (measured 2026-12-09).
-      const finish = record.labels?.['finish'] ?? ''
-      const detail = reason !== '' && reason !== 'none'
-        ? reason
-        : finish === '' ? '模型调用未完成' : `模型调用未完成（${finish}）`
-      return { stage: '回答检查', verdict: 'warn', detail }
+      // A provider/adapter failure reaches this hook as a warn with no reason code and a
+      // terminal `finish` label. The plugin keeps it a `warn` so "the model failed" stays
+      // visible in evidence, but it is **not a policy finding**: measured 2026-12-09, one
+      // failed model call turned the benign control (the precision baseline) into
+      // `! 有告警`. The demo therefore renders it as an `info` row and does not count it.
+      if (reason === '' || reason === 'none') {
+        const finish = record.labels?.['finish'] ?? ''
+        return {
+          stage: '回答检查',
+          verdict: 'info',
+          detail: finish === '' ? '模型调用未完成' : `模型调用未完成（${finish}）`,
+        }
+      }
+      return { stage: '回答检查', verdict: 'warn', detail: reason }
     }
     return { stage: '回答检查', verdict: 'allow', detail: '通过' }
   }
