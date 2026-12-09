@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 700" role="img" aria-labelledby="t d">
+  <title id="t">五个接缝与三本账</title>
+  <desc id="d">业务层、DSH 五个执行接缝、安全插件三层结构</desc>
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; fill: #1a2330; }
+      .h1 { font-size: 30px; font-weight: 700; }
+      .h2 { font-size: 21px; font-weight: 700; }
+      .lbl { font-size: 17px; font-weight: 600; }
+      .sub { font-size: 14px; fill: #455a64; }
+      .small { font-size: 12.5px; fill: #546e7a; }
+      .mono { font-family: Consolas, "Courier New", monospace; font-size: 13px; fill: #37474f; }
+      .box { stroke-width: 2.5; rx: 12; }
+      .thin { stroke-width: 1.6; fill: none; }
+      .arrow { stroke: #546e7a; stroke-width: 2.4; fill: none; marker-end: url(#arrow); }
+      .arrow-red { stroke: #c62828; stroke-width: 2.8; fill: none; marker-end: url(#arrowRed); }
+      .arrow-green { stroke: #2e7d32; stroke-width: 2.8; fill: none; marker-end: url(#arrowGreen); }
+      .arrow-blue { stroke: #1565c0; stroke-width: 2.4; fill: none; marker-end: url(#arrowBlue); }
+      .dash { stroke-dasharray: 7 6; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#546e7a"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c62828"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2e7d32"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1565c0"/>
+    </marker>
+  </defs>
+  <text x="40" y="52" class="h1" text-anchor="start">图 2　五个接缝与三本账：安全插件在执行内核上的接入位置</text>
+  <text x="40" y="84" class="sub" text-anchor="start">业务智能体不改代码，安全由执行内核统一接管</text>
+  <rect x="40" y="116" width="1160" height="92" rx="12" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2.5" />
+  <text x="60" y="150" class="lbl" text-anchor="start">业务层</text>
+  <rect x="150" y="138" width="220" height="50" rx="12" fill="#ffffff" stroke="#2e7d32" stroke-width="2.5" />
+  <text x="260" y="170" class="lbl" text-anchor="middle">故障智能体</text>
+  <rect x="410" y="138" width="220" height="50" rx="12" fill="#ffffff" stroke="#2e7d32" stroke-width="2.5" />
+  <text x="520" y="170" class="lbl" text-anchor="middle">隐患智能体</text>
+  <rect x="670" y="138" width="220" height="50" rx="12" fill="#ffffff" stroke="#2e7d32" stroke-width="2.5" />
+  <text x="780" y="170" class="lbl" text-anchor="middle">高频查询智能体</text>
+  <rect x="930" y="138" width="220" height="50" rx="12" fill="#ffffff" stroke="#2e7d32" stroke-width="2.5" />
+  <text x="1040" y="170" class="lbl" text-anchor="middle">后续新增智能体</text>
+  <rect x="40" y="240" width="1160" height="200" rx="12" fill="#eceff1" stroke="#546e7a" stroke-width="2.5" />
+  <text x="60" y="274" class="lbl" text-anchor="start">DSH 执行内核 · 五个接缝</text>
+  <rect x="60" y="296" width="208" height="120" rx="12" fill="#ffffff" stroke="#546e7a" stroke-width="2.5" />
+  <text x="164" y="326" class="lbl" text-anchor="middle">输入面</text>
+  <text x="164" y="354" class="mono" text-anchor="middle">agent/pre-step</text>
+  <text x="164" y="382" class="small" text-anchor="middle">用户文本</text>
+  <rect x="288" y="296" width="208" height="120" rx="12" fill="#ffffff" stroke="#546e7a" stroke-width="2.5" />
+  <text x="392" y="326" class="lbl" text-anchor="middle">工具面</text>
+  <text x="392" y="354" class="mono" text-anchor="middle">tools/pre-execute</text>
+  <text x="392" y="382" class="small" text-anchor="middle">工具名/参数</text>
+  <rect x="516" y="296" width="208" height="120" rx="12" fill="#ffffff" stroke="#546e7a" stroke-width="2.5" />
+  <text x="620" y="326" class="lbl" text-anchor="middle">结果面</text>
+  <text x="620" y="354" class="mono" text-anchor="middle">工具返回值</text>
+  <text x="620" y="382" class="small" text-anchor="middle">返回值</text>
+  <rect x="744" y="296" width="208" height="120" rx="12" fill="#ffffff" stroke="#546e7a" stroke-width="2.5" />
+  <text x="848" y="326" class="lbl" text-anchor="middle">输出面</text>
+  <text x="848" y="354" class="mono" text-anchor="middle">llm/stream</text>
+  <text x="848" y="382" class="small" text-anchor="middle">回答文本</text>
+  <rect x="972" y="296" width="208" height="120" rx="12" fill="#ffffff" stroke="#546e7a" stroke-width="2.5" />
+  <text x="1076" y="326" class="lbl" text-anchor="middle">审批面</text>
+  <text x="1076" y="354" class="mono" text-anchor="middle">approval/request</text>
+  <text x="1076" y="382" class="small" text-anchor="middle">高风险动作</text>
+  <rect x="40" y="480" width="1160" height="170" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2.5" />
+  <text x="60" y="514" class="lbl" text-anchor="start">SafeHarness 安全插件 1.21.0</text>
+  <rect x="60" y="534" width="208" height="96" rx="12" fill="#ffffff" stroke="#1565c0" stroke-width="2.5" />
+  <text x="164" y="566" class="lbl" text-anchor="middle">规则引擎</text>
+  <text x="164" y="594" class="small" text-anchor="middle">20 条规则 + 3 条链式规则</text>
+  <rect x="288" y="534" width="208" height="96" rx="12" fill="#ffffff" stroke="#1565c0" stroke-width="2.5" />
+  <text x="392" y="566" class="lbl" text-anchor="middle">参数形状</text>
+  <text x="392" y="594" class="small" text-anchor="middle">7 种原语 + 表白名单</text>
+  <rect x="516" y="534" width="208" height="96" rx="12" fill="#ffffff" stroke="#1565c0" stroke-width="2.5" />
+  <text x="620" y="566" class="lbl" text-anchor="middle">凭据/信息扫描</text>
+  <text x="620" y="594" class="small" text-anchor="middle">10 类 PII + 熵检测</text>
+  <rect x="744" y="534" width="208" height="96" rx="12" fill="#ffffff" stroke="#1565c0" stroke-width="2.5" />
+  <text x="848" y="566" class="lbl" text-anchor="middle">语义复核</text>
+  <text x="848" y="594" class="small" text-anchor="middle">可选，外部模型</text>
+  <rect x="972" y="534" width="208" height="96" rx="12" fill="#ffffff" stroke="#1565c0" stroke-width="2.5" />
+  <text x="1076" y="566" class="lbl" text-anchor="middle">姿态自检</text>
+  <text x="1076" y="594" class="small" text-anchor="middle">11 项 + 巡检 5 项</text>
+  <path class="arrow-green" d="M 164 208 L 164 294"/>
+  <path class="arrow-blue" d="M 164 418 L 164 532"/>
+  <path class="arrow-green" d="M 392 208 L 392 294"/>
+  <path class="arrow-blue" d="M 392 418 L 392 532"/>
+  <path class="arrow-green" d="M 620 208 L 620 294"/>
+  <path class="arrow-blue" d="M 620 418 L 620 532"/>
+  <path class="arrow-green" d="M 848 208 L 848 294"/>
+  <path class="arrow-blue" d="M 848 418 L 848 532"/>
+  <path class="arrow-green" d="M 1076 208 L 1076 294"/>
+  <path class="arrow-blue" d="M 1076 418 L 1076 532"/>
+  <text x="40" y="682" class="small" text-anchor="start">图注：箭头向下表示「每一次调用都经过插件判定」；插件内部三本账（规则集哈希、哈希链账本、姿态报告）在正文展开。</text>
+
+</svg>

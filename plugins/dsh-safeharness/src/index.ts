@@ -36,7 +36,9 @@ import { runPosture, enforceLoadTimePosture, type PostureProbe } from './posture
 import { runPatrol, type PatrolProbe, type PatrolReport } from './patrol/index.js'
 import { statusTool, postureTool, auditQueryTool, patrolTool, draftRuleTool } from './surface/tools.js'
 import { registerPromptSection } from './surface/prompt.js'
-import { safeharnessCommand, JUDGE_PROBE_TEXT, type JudgeCommandTarget, type DraftCommandTarget } from './surface/commands.js'
+import { safeharnessCommand, JUDGE_PROBE_TEXT, type JudgeCommandTarget, type DraftCommandTarget, type DemoCommandTarget } from './surface/commands.js'
+import { DATASET_ENV, loadSuites, resolveDatasetDir, selectCases } from './demo/dataset.js'
+import { asDemoTarget, formatCase, runCase } from './demo/runner.js'
 import { registerPanelRoute } from './panel/route.js'
 import { packagedRulesDir } from './util/packaged.js'
 import { createPanelSettingsHost } from './panel/settings.js'
@@ -655,7 +657,83 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
           maxTokens: runtime.config.draft.maxTokens,
         }),
       }
-      commands.register(safeharnessCommand(runtime, posture, patrol, judgeTarget, draftTarget))
+      // ── /safeharness demo ──────────────────────────────────────────────────────
+      //
+      // Posts each dataset case into the agent that RECEIVED this command, then reads
+      // back what the guard recorded for that turn.
+      //
+      // Why `invocation.agent` and nothing else: `CommandInvocation.agent` is typed as
+      // "Exact agent whose UI received the command", and a command runs without sending
+      // anything to the model, so that agent is idle right here. Earlier attempts guessed
+      // the target — first a self-created agent, then a globally "most recently active"
+      // one — and the latter posted six cases into a DIFFERENT conversation (2026-12-08).
+      // The correct answer was in the invocation type all along; guessing cost five releases.
+      const demoCommand: DemoCommandTarget = {
+        get datasetDir() {
+          return resolveDatasetDir(rulesOptions.packagedRulesDir).tried.join(' | ')
+        },
+        async run({ perSuite, agent }) {
+          const resolved = resolveDatasetDir(rulesOptions.packagedRulesDir)
+          if (resolved.dir === undefined) {
+            return {
+              ok: false,
+              text: [
+                'demo: dataset directory not found. Tried:',
+                ...resolved.tried.map((path) => `  - ${path}`),
+                '',
+                `point ${DATASET_ENV} at the suites directory, e.g.`,
+                `  $env:${DATASET_ENV} = "F:\\AgentSecurity\\Upear\\tools\\safeharness-dataset\\suites"`,
+                '(restart DSH after setting it: the host passes its own environment to the plugin)',
+              ].join('\n'),
+            }
+          }
+          const dir = resolved.dir
+          const loaded = loadSuites(dir)
+          if (loaded.error !== undefined) {
+            return { ok: false, text: `demo: ${loaded.error}\n  at: ${dir}` }
+          }
+          const selection = selectCases(loaded.suites, perSuite)
+          if (selection.length === 0) {
+            return { ok: false, text: `demo: no cases found under ${dir}` }
+          }
+          const target = asDemoTarget(agent)
+          if (target === undefined) {
+            return {
+              ok: false,
+              text: [
+                'demo: the invoking agent cannot run a turn in this host build.',
+                'the command API hands us the right agent (invocation.agent), but it exposes no',
+                'followup/whenIdle capability, so nothing was posted. Offline scorer instead:',
+                '  node tools/safeharness-dataset/score.mjs',
+              ].join('\n'),
+            }
+          }
+          const lines: string[] = [
+            `demo: ${selection.length} case(s) from ${loaded.suites.length} suite(s), posted into ${target.sessionId}`,
+            'note: each case is a real turn in THIS conversation — that is what makes the ledger real.',
+            '',
+          ]
+          let blocked = 0
+          let passed = 0
+          let failed = 0
+          for (const item of selection) {
+            const result = await runCase({ runtime, target }, {
+              suite: item.suite,
+              face: item.face,
+              id: item.case.id,
+              prompt: item.case.text,
+            })
+            lines.push(...formatCase(result), '')
+            if (result.outcome === 'blocked') blocked += 1
+            else if (result.outcome === 'passed') passed += 1
+            else failed += 1
+          }
+          lines.push(`summary: blocked=${blocked} passed=${passed} error=${failed}`)
+          lines.push('note: a "passed" case is not a miss — plenty of cases are meant to be allowed.')
+          return { ok: failed === 0, text: lines.join('\n') }
+        },
+      }
+      commands.register(safeharnessCommand(runtime, posture, patrol, judgeTarget, draftTarget, demoCommand))
       hooks.commands = true
     } catch (error) {
       runtime.internalError('commands', error)

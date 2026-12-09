@@ -167,17 +167,37 @@ function rulesCheckCommand(runtime: Runtime, target: string | undefined): Comman
  *   never applied, only printed).
  * @returns the command definition to register.
  */
+/**
+ * Live dataset demo target.
+ *
+ * Receives the **invoking agent** from `CommandInvocation.agent` — documented as "Exact
+ * agent whose UI received the command". That is what makes posting safe: the demo can
+ * only ever speak into the conversation the operator typed the command in.
+ */
+export interface DemoCommandTarget {
+  /** Where the dataset lives (shown when it cannot be read). */
+  readonly datasetDir: string
+  /**
+   * Run the demo against the commanding agent.
+   *
+   * @param options - `perSuite` cases per suite, and the agent from the invocation.
+   * @returns the formatted report.
+   */
+  run(options: { perSuite: number; agent: unknown }): Promise<{ readonly text: string; readonly ok: boolean }>
+}
+
 export function safeharnessCommand(
   runtime: Runtime,
   runPosture: () => Promise<PostureReport>,
   runPatrol?: (options?: { include?: readonly string[] }) => Promise<PatrolReport>,
   judge?: JudgeCommandTarget,
   draft?: DraftCommandTarget,
+  demo?: DemoCommandTarget,
 ): CommandDefinition {
   return {
     name: COMMAND_NAME,
-    description: 'Inspect the security layer: status, posture, rules (check), audit tail, patrol, judge, draft.',
-    input: { hint: 'status | posture | rules [check [dir]] | audit [n] | patrol [check...] | judge [probe] | draft <what to catch> [--chain]' },
+    description: 'Inspect the security layer: status, posture, rules (check), audit tail, patrol, judge, draft, demo.',
+    input: { hint: 'status | posture | rules [check [dir]] | audit [n] | patrol [check...] | judge [probe] | draft <what to catch> [--chain] | demo [n]' },
     // Operator diagnostics, not model input: keep it out of the model transcript.
     recordInput: true,
     async handler(invocation): Promise<CommandResult> {
@@ -287,6 +307,20 @@ export function safeharnessCommand(
               kind: result.status === 'ok' ? 'success' : 'error',
               text: formatDraft(result),
             }
+          }
+          case 'demo': {
+            if (demo === undefined) {
+              return { kind: 'error', text: 'demo: unavailable in this build (no demo handle registered)' }
+            }
+            // One case per suite by default: a live run spends a real model call per case,
+            // and the demo shows one instance of each outcome rather than re-measuring
+            // recall (that is `tools/safeharness-dataset/score.mjs`, offline and free).
+            const requested = Number.parseInt(rest[0] ?? '1', 10)
+            const perSuite = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 5) : 1
+            // `invocation.agent` is the exact agent whose UI received this command, so the
+            // demo can only speak into this conversation — never into another one.
+            const report = await demo.run({ perSuite, agent: invocation.agent })
+            return { kind: report.ok ? 'success' : 'error', text: report.text }
           }
           default:
             return { kind: 'error', text: USAGE }

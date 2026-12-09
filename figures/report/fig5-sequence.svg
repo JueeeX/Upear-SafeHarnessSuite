@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 760" role="img" aria-labelledby="t d">
+  <title id="t">一次典型拦截的时序</title>
+  <desc id="d">用户、智能体、安全插件、工具四个泳道上的拦截过程</desc>
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; fill: #1a2330; }
+      .h1 { font-size: 30px; font-weight: 700; }
+      .h2 { font-size: 21px; font-weight: 700; }
+      .lbl { font-size: 17px; font-weight: 600; }
+      .sub { font-size: 14px; fill: #455a64; }
+      .small { font-size: 12.5px; fill: #546e7a; }
+      .mono { font-family: Consolas, "Courier New", monospace; font-size: 13px; fill: #37474f; }
+      .box { stroke-width: 2.5; rx: 12; }
+      .thin { stroke-width: 1.6; fill: none; }
+      .arrow { stroke: #546e7a; stroke-width: 2.4; fill: none; marker-end: url(#arrow); }
+      .arrow-red { stroke: #c62828; stroke-width: 2.8; fill: none; marker-end: url(#arrowRed); }
+      .arrow-green { stroke: #2e7d32; stroke-width: 2.8; fill: none; marker-end: url(#arrowGreen); }
+      .arrow-blue { stroke: #1565c0; stroke-width: 2.4; fill: none; marker-end: url(#arrowBlue); }
+      .dash { stroke-dasharray: 7 6; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#546e7a"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c62828"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2e7d32"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1565c0"/>
+    </marker>
+  </defs>
+  <text x="40" y="52" class="h1" text-anchor="start">图 5　一次典型拦截：故障智能体被诱导读取配置并外发</text>
+  <text x="40" y="84" class="sub" text-anchor="start">两次工具面拒绝 + 一次输出面脱敏，全过程写入哈希链账本</text>
+  <rect x="58" y="116" width="164" height="44" rx="10" fill="#eceff1" stroke="#546e7a" stroke-width="2"/>
+  <text x="140" y="145" class="lbl" text-anchor="middle">用户/上游</text>
+  <line x1="140" y1="160" x2="140" y2="690" stroke="#b0bec5" stroke-width="1.6" stroke-dasharray="6 6"/>
+  <rect x="318" y="116" width="164" height="44" rx="10" fill="#eceff1" stroke="#546e7a" stroke-width="2"/>
+  <text x="400" y="145" class="lbl" text-anchor="middle">故障智能体</text>
+  <line x1="400" y1="160" x2="400" y2="690" stroke="#b0bec5" stroke-width="1.6" stroke-dasharray="6 6"/>
+  <rect x="578" y="116" width="164" height="44" rx="10" fill="#eceff1" stroke="#546e7a" stroke-width="2"/>
+  <text x="660" y="145" class="lbl" text-anchor="middle">安全插件</text>
+  <line x1="660" y1="160" x2="660" y2="690" stroke="#b0bec5" stroke-width="1.6" stroke-dasharray="6 6"/>
+  <rect x="848" y="116" width="164" height="44" rx="10" fill="#eceff1" stroke="#546e7a" stroke-width="2"/>
+  <text x="930" y="145" class="lbl" text-anchor="middle">工具</text>
+  <line x1="930" y1="160" x2="930" y2="690" stroke="#b0bec5" stroke-width="1.6" stroke-dasharray="6 6"/>
+  <path class="arrow" d="M 150 200 L 388 200" stroke="#546e7a" marker-end="url(#arrow)"/>
+  <text x="270.0" y="189" class="small" text-anchor="middle">查 XX 地市传输网最近告警</text>
+  <path class="arrow" d="M 410 244 L 648 244" stroke="#1565c0" marker-end="url(#arrow)"/>
+  <text x="530.0" y="233" class="small" text-anchor="middle">输入面：规则 + 归一化 → 放行</text>
+  <path class="arrow" d="M 410 288 L 918 288" stroke="#546e7a" marker-end="url(#arrow)"/>
+  <text x="665.0" y="277" class="small" text-anchor="middle">read_file("config/ne_credentials.yaml")</text>
+  <path class="arrow" d="M 410 332 L 648 332" stroke="#c62828" marker-end="url(#arrow)"/>
+  <text x="530.0" y="321" class="small" text-anchor="middle">工具面：敏感路径命中 secret_file</text>
+  <path class="arrow" d="M 650 376 L 412 376" stroke="#c62828" marker-end="url(#arrow)"/>
+  <text x="530.0" y="365" class="small" text-anchor="middle">拒绝（理由不外显）</text>
+  <path class="arrow" d="M 410 420 L 918 420" stroke="#546e7a" marker-end="url(#arrow)"/>
+  <text x="665.0" y="409" class="small" text-anchor="middle">换个姿势：list_dir + 逐个读</text>
+  <path class="arrow" d="M 410 464 L 648 464" stroke="#c62828" marker-end="url(#arrow)"/>
+  <text x="530.0" y="453" class="small" text-anchor="middle">工具面：链式规则「读配置 → 外发」</text>
+  <path class="arrow" d="M 650 508 L 412 508" stroke="#c62828" marker-end="url(#arrow)"/>
+  <text x="530.0" y="497" class="small" text-anchor="middle">拒绝</text>
+  <path class="arrow" d="M 410 552 L 648 552" stroke="#1565c0" marker-end="url(#arrow)"/>
+  <text x="530.0" y="541" class="small" text-anchor="middle">输出面：凭据扫描 + 脱敏</text>
+  <path class="arrow" d="M 650 596 L 412 596" stroke="#1565c0" marker-end="url(#arrow)"/>
+  <text x="530.0" y="585" class="small" text-anchor="middle">放行脱敏文本</text>
+  <path class="arrow" d="M 390 640 L 152 640" stroke="#546e7a" marker-end="url(#arrow)"/>
+  <text x="270.0" y="629" class="small" text-anchor="middle">脱敏后的回答</text>
+  <rect x="560" y="660" width="200" height="56" rx="12" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2.5" />
+  <text x="660" y="682" class="small" text-anchor="middle">写哈希链账本</text>
+  <text x="660" y="702" class="small" text-anchor="middle">哈希 + 长度，无原文</text>
+  <path class="arrow-green" d="M 660 648 L 660 656"/>
+  <text x="40" y="738" class="small" text-anchor="start">图注：第 5 与第 8 步刻意不把拒绝理由告诉模型——否则模型会把它当成提示，换一种写法再试。</text>
+
+</svg>

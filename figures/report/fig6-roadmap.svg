@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 430" role="img" aria-labelledby="t d">
+  <title id="t">三阶段路线</title>
+  <desc id="d">阶段一已成型、阶段二业务规则包、阶段三多智能体生态</desc>
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; fill: #1a2330; }
+      .h1 { font-size: 30px; font-weight: 700; }
+      .h2 { font-size: 21px; font-weight: 700; }
+      .lbl { font-size: 17px; font-weight: 600; }
+      .sub { font-size: 14px; fill: #455a64; }
+      .small { font-size: 12.5px; fill: #546e7a; }
+      .mono { font-family: Consolas, "Courier New", monospace; font-size: 13px; fill: #37474f; }
+      .box { stroke-width: 2.5; rx: 12; }
+      .thin { stroke-width: 1.6; fill: none; }
+      .arrow { stroke: #546e7a; stroke-width: 2.4; fill: none; marker-end: url(#arrow); }
+      .arrow-red { stroke: #c62828; stroke-width: 2.8; fill: none; marker-end: url(#arrowRed); }
+      .arrow-green { stroke: #2e7d32; stroke-width: 2.8; fill: none; marker-end: url(#arrowGreen); }
+      .arrow-blue { stroke: #1565c0; stroke-width: 2.4; fill: none; marker-end: url(#arrowBlue); }
+      .dash { stroke-dasharray: 7 6; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#546e7a"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c62828"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2e7d32"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1565c0"/>
+    </marker>
+  </defs>
+  <text x="40" y="52" class="h1" text-anchor="start">图 6　三阶段路线</text>
+  <text x="40" y="84" class="sub" text-anchor="start">阶段一已成型；阶段二是接下来的主战场；阶段三依赖前两阶段的落地质量</text>
+  <rect x="60" y="130" width="330" height="210" rx="12" fill="#e8f5e9" stroke="#2e7d32" stroke-width="2.5" />
+  <text x="225" y="170" class="lbl" text-anchor="middle">阶段一 · 已成型</text>
+  <text x="225" y="198" class="h2" text-anchor="middle">安全插件 1.21.0</text>
+  <text x="225" y="238" class="small" text-anchor="middle">· 五面接缝全部接管</text>
+  <text x="225" y="266" class="small" text-anchor="middle">· 哈希链账本 + 姿态自检</text>
+  <text x="225" y="294" class="small" text-anchor="middle">· 41 个版本迭代</text>
+  <rect x="440" y="130" width="330" height="210" rx="12" fill="#fff3e0" stroke="#ef6c00" stroke-width="2.5" />
+  <text x="605" y="170" class="lbl" text-anchor="middle">阶段二 · 4–6 周</text>
+  <text x="605" y="198" class="h2" text-anchor="middle">业务规则包</text>
+  <text x="605" y="238" class="small" text-anchor="middle">· 网元操作 / 数据分级 / 外发管控</text>
+  <text x="605" y="266" class="small" text-anchor="middle">· 工具标签映射</text>
+  <text x="605" y="294" class="small" text-anchor="middle">· observe 两周 → balanced</text>
+  <rect x="820" y="130" width="330" height="210" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2.5" />
+  <text x="985" y="170" class="lbl" text-anchor="middle">阶段三 · 随平台</text>
+  <text x="985" y="198" class="h2" text-anchor="middle">多智能体与二开生态</text>
+  <text x="985" y="238" class="small" text-anchor="middle">· 智能体接入规范</text>
+  <text x="985" y="266" class="small" text-anchor="middle">· 按智能体下发规则子集</text>
+  <text x="985" y="294" class="small" text-anchor="middle">· 与工单/审批打通</text>
+  <path class="arrow" d="M 396 235 L 436 235"/>
+  <path class="arrow" d="M 776 235 L 816 235"/>
+  <text x="40" y="386" class="small" text-anchor="start">图注：阶段二的三条具体动作见正文，其中「红线清单」需要业务部门签字，是唯一的非技术依赖。</text>
+
+</svg>

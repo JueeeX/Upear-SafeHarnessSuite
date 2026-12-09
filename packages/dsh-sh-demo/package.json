@@ -1,0 +1,20 @@
+{
+  "name": "@upear/dsh-sh-demo",
+  "version": "1.0.0",
+  "description": "Synthetic MCP tool server used to demo the dsh-safeharness guard surfaces.",
+  "type": "module",
+  "main": "./nodes.mjs",
+  "bin": {
+    "dsh-sh-demo": "./nodes.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "private": true,
+  "license": "UNLICENSED",
+  "files": [
+    "nodes.mjs",
+    "lib/",
+    "README.md"
+  ]
+}

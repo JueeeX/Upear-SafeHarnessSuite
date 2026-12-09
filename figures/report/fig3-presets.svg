@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 470" role="img" aria-labelledby="t d">
+  <title id="t">三个预设的灰度路径</title>
+  <desc id="d">observe、balanced、hardened 三级严格度与升级判据</desc>
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; fill: #1a2330; }
+      .h1 { font-size: 30px; font-weight: 700; }
+      .h2 { font-size: 21px; font-weight: 700; }
+      .lbl { font-size: 17px; font-weight: 600; }
+      .sub { font-size: 14px; fill: #455a64; }
+      .small { font-size: 12.5px; fill: #546e7a; }
+      .mono { font-family: Consolas, "Courier New", monospace; font-size: 13px; fill: #37474f; }
+      .box { stroke-width: 2.5; rx: 12; }
+      .thin { stroke-width: 1.6; fill: none; }
+      .arrow { stroke: #546e7a; stroke-width: 2.4; fill: none; marker-end: url(#arrow); }
+      .arrow-red { stroke: #c62828; stroke-width: 2.8; fill: none; marker-end: url(#arrowRed); }
+      .arrow-green { stroke: #2e7d32; stroke-width: 2.8; fill: none; marker-end: url(#arrowGreen); }
+      .arrow-blue { stroke: #1565c0; stroke-width: 2.4; fill: none; marker-end: url(#arrowBlue); }
+      .dash { stroke-dasharray: 7 6; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#546e7a"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c62828"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2e7d32"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1565c0"/>
+    </marker>
+  </defs>
+  <text x="40" y="52" class="h1" text-anchor="start">图 3　三个预设：把「安全上线」变成可管理的灰度流程</text>
+  <text x="40" y="84" class="sub" text-anchor="start">同一套代码、同一套规则，严格度可逐级提升；每一步都有账本作为升级依据</text>
+  <rect x="70" y="140" width="320" height="210" rx="12" fill="#eceff1" stroke="#546e7a" stroke-width="2.5" />
+  <text x="230" y="180" class="h2" text-anchor="middle">observe</text>
+  <text x="230" y="212" class="lbl" text-anchor="middle">只记录，不拦截</text>
+  <text x="230" y="250" class="small" text-anchor="middle">· 上线前灰度</text>
+  <text x="230" y="278" class="small" text-anchor="middle">· 累积误报基线</text>
+  <text x="230" y="306" class="small" text-anchor="middle">· 规则调优</text>
+  <rect x="440" y="140" width="320" height="210" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2.5" />
+  <text x="600" y="180" class="h2" text-anchor="middle">balanced</text>
+  <text x="600" y="212" class="lbl" text-anchor="middle">输入/工具拦截</text>
+  <text x="600" y="250" class="small" text-anchor="middle">· 默认推荐</text>
+  <text x="600" y="278" class="small" text-anchor="middle">· 结果面告警</text>
+  <text x="600" y="306" class="small" text-anchor="middle">· 凭据类可拦</text>
+  <rect x="810" y="140" width="320" height="210" rx="12" fill="#ffebee" stroke="#c62828" stroke-width="2.5" />
+  <text x="970" y="180" class="h2" text-anchor="middle">hardened</text>
+  <text x="970" y="212" class="lbl" text-anchor="middle">全拦截 + 审批</text>
+  <text x="970" y="250" class="small" text-anchor="middle">· 网元下发等高风险</text>
+  <text x="970" y="278" class="small" text-anchor="middle">· 无结论即拒</text>
+  <text x="970" y="306" class="small" text-anchor="middle">· 姿态门禁</text>
+  <path class="arrow" d="M 390 245 L 434 245"/>
+  <path class="arrow" d="M 760 245 L 804 245"/>
+  <text x="40" y="396" class="sub" text-anchor="start">升级判据（写进流程，而不是靠感觉）：observe 期误报率达标 → 切 balanced；只对写操作开拦截 → 观察两周 → 再评估 hardened。</text>
+  <text x="40" y="432" class="small" text-anchor="start">图注：预设可以逐字段覆盖，不必整体切换；灰度期用的规则集哈希会写进账本，事后能复现当时到底判了什么。</text>
+
+</svg>

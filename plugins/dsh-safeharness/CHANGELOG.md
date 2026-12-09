@@ -2,6 +2,389 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.21.12 — 2026-12-08
+
+**修 1.21.11 的方法解绑 bug：`followup` 脱离了 agent 调用。**
+
+1.21.11 第一次真机运行，目标会话**已经正确**（`session-8382ba77`，就是发起命令的那个），
+但六条全部报：
+
+```
+Cannot read properties of undefined (reading 'send')
+```
+
+**根因**：宿主的 `followup(input)` 内部是 `this.send(...)`，
+而适配层把它摘下来单独调用了：
+
+```ts
+const followup = candidate.followup        // 方法被摘下来
+post: (text) => { followup(message) }      // this === undefined → this.send 炸
+```
+
+**`whenIdle` 当时是 `whenIdle.call(candidate)`，是对的；`followup` 漏了。**
+
+**修法**：`followup.call(candidate, message)`。两个方法都必须在 agent 上调用。
+
+**测试**：新增 2 条 fixture，`followup` / `whenIdle` 内部都触碰 `this`——
+一旦解绑就立刻失败，这类 bug 不会再靠真机发现。
+
+### 测试
+
+- **69 文件 / 1122 用例**全绿，两道 `tsc` 0 错。
+
+## 1.21.11 — 2026-12-08
+
+**自动化演示恢复：目标改用 `invocation.agent`。**
+
+### 正确答案一直在类型定义里
+
+```ts
+// node_modules/@deepseek-ai/dsh-commands/lib/types/index.d.ts
+export interface CommandInvocation {
+  readonly commandId: CommandId
+  /** Exact agent whose UI received the command. */
+  readonly agent: Agent
+  readonly rawInput: string
+  readonly attachments: readonly (ImageBlock | FileBlock)[]
+  readonly signal: AbortSignal
+}
+```
+
+而命令的执行语义写着 *"Parse and execute a known command **without sending it to the model**"* ——
+**执行命令时 agent 是空闲的**。这两条合起来正好解决前五版失败的那个问题：
+"我该把用例投给谁" 的答案是 **"收到这条命令的那个 agent"**，不需要猜。
+
+### 之前为什么没看到
+
+`handler(invocation)` 的参数一直没标类型（`async handler(invocation)`），
+TypeScript 因此不会提示 `.agent`。**标上类型就一眼看见**。
+这和 1.21.8 的 `agent/pre-step` 事故是同一个病根：用 `as unknown as` 绕过类型，
+等于把编译器从检查链里摘掉。
+
+### 现在的实现
+
+- `invocation.agent` → `asDemoTarget()` 做**运行时能力检查**
+  （`id` + `followup` + `whenIdle` 都必须是真函数），不满足就明确拒绝，**不猜**；
+- 投递后 `await whenIdle()`（90s 超时），再按**投递时间之后**的账本记录还原轨迹；
+- 只向"发起命令的那个会话"投递——**不存在跨会话写入的可能**。
+
+### 与 1.21.10 的关系
+
+1.21.10 把功能整体撤回是因为当时的实现会跨会话。**撤回是对的**（当时的代码确实有这个缺陷），
+但"自动化不可行"这个结论是错的——不可行的是那个实现，不是需求。
+
+### 测试
+
+- **69 文件 / 1120 用例**全绿，两道 `tsc` 0 错。
+- `tests/demo-runner.test.ts` 21 条，其中 4 条钉住适配层：
+  能用 `id` / 回退 `session.id` / **缺能力时拒绝而不是静默** / 超时与零记录都报错不报"放行"。
+
+## 1.21.10 — 2026-12-08
+
+**撤回 `/safeharness demo`：它会跨会话写入，这是权限缺陷，不是演示功能。**
+
+### 现场事故
+
+2026-12-08，操作者在 `session-5b752442` 里输入 `/safeharness demo`，现象：
+
+- 该会话**卡住**，显示"进行中"，没有任何输出；
+- 另一个更繁忙的会话 `session-262baa80` 从第 46 轮开始**自动产生了一串问答**。
+
+**原因**：`demo` 用"最近活跃的 agent"作为投递目标，而这个值由一个全局
+`agent/pre-step` 记账监听器维护——**它永远是最繁忙的那个会话**，与命令在哪个会话执行无关。
+于是命令把 6 条数据集用例投进了**另一个会话**，然后阻塞等待那个会话 idle。
+
+**两个错误叠在一起**：
+
+1. **跨会话授权**：一个会话里的命令让另一个会话开口说话。这不是演示特性，是越权；
+2. **命令不返回**：目标会话本来就在忙，`whenIdle()` 等不到，调用方永久挂起。
+
+### 处理
+
+**整个功能撤回**，不做局部修补：
+
+- 删除 `src/demo/`（`dataset.ts` / `runner.ts`）与 `tests/demo-runner.test.ts`；
+- 移除 `agent/pre-step` 上的 `safeharness:demo-live-agent` 记账监听器；
+- 移除 `safeharnessCommand` 的 `demo` 子命令与 `DemoCommandTarget`。
+
+**为什么不是"改成取当前会话"**：`CommandDefinition` 的调用入参里没有携带"命令所在会话"的字段，
+从全局监听器里无法可靠推断。**没有这个信息就不该做这个功能**，靠猜会导致同一类事故。
+
+### 替代路径（都能用，且不会跨会话）
+
+| 目的 | 方式 |
+|---|---|
+| 规则覆盖率（离线、确定性、零成本） | `node tools/safeharness-dataset/score.mjs` |
+| 真机拦截演示 | `docs/demo-runbook-2026-12-07.md`（手工，一次一个会话） |
+
+### 顺带修复（1.21.9，由外部审查发现）
+
+`1.21.8` 的 demo 记账监听器把 `agent/pre-step` 当成普通监听器注册
+（`(payload) => {...}`，**没有 `return next()`**），而它是**中间件瀑布钩子**。
+结果每一轮 `pre-step` 都返回 `undefined`，宿主读 `decision.kind` 时抛
+`Cannot read properties of undefined (reading 'kind')`，**整个输入面在所有会话上失效**。
+
+教训已写入 `docs/handoff-2026-12-08.md`：**任何 `ctx.on` 都必须把 `next()` 的返回值交回去；
+禁止用 `as unknown as` 绕过钩子签名去猜 DSH 的 API。**
+
+### 测试
+
+- **68 文件 / 1099 用例**全绿（demo 的 19 条随模块移除），两道 `tsc` 0 错。
+
+## 1.21.9 — 2026-12-08
+
+**修复 1.21.8 导致的每轮报错：`Cannot read properties of undefined (reading 'kind')`。**
+
+### 根因
+
+`1.21.8` 在 `src/index.ts` 里新增的 `safeharness:demo-live-agent` 监听器挂在 `agent/pre-step` 上，
+但通过 `ctx as unknown` 绕过了类型检查，没有接收并调用 `next()`，直接返回 `undefined`。
+`agent/pre-step` 是中间件瀑布流钩子，宿主随后读取返回结果的 `.kind` 时立刻抛错，导致所有会话的每一轮都在进入模型前失败。
+
+### 修法
+
+- 改为强类型 `ctx.on('agent/pre-step', (payload, next) => ...)`，所有分支（包括早退与异常捕获）均 `return next()` 放行下游决策；
+- 新增回归测试：在已注册 `commands` 服务的 `apply()` 中触发 `agent/pre-step`，断言完整保留下游 `{ kind: 'enter' }` 返回值。
+
+## 1.21.8 — 2026-12-08
+
+**放弃自建 agent，改为把用例投进宿主正在运行的那个 agent。**
+
+### 决定性证据
+
+2026-12-08 做了一次对照实验：
+
+| 会话 | 来源 | 账本记录 |
+|---|---|---|
+| `session-1bd8e16d` | 操作者手打 | `input_checked allow` + `output_reviewed` ✅ |
+| `session-1be6fd43` | 操作者手打 | `input_checked allow` + `output_reviewed` ✅ |
+| `demo-*` × 6 | `agentLoop.create()` | **零条** ❌ |
+
+**插件完全正常，问题在创建路径。**
+
+读 `dsh-agent-loop` 后确认原因：`wakeDriver()` 第 632 行 `if (this.lifetimeSignal.aborted) return;`——
+在命令的同步栈里创建出来的 agent，其 `lifetimeSignal` 随调用上下文失效，**唤醒直接返回**，
+`whenIdle()` 因此立刻 resolve；而 `kick()` 的 `catch (_error) {}` 把一切错误吞掉。
+
+`agentLoop.create()` 是给"配置驱动的常驻 agent"（`initializeAgent` 的 `source: 'startup'`）用的，
+**不是**给"临时模拟一条用户消息"用的。
+
+### 1.21.8 的做法
+
+- 插件在 `agent/pre-step` 上记下**最近活跃的真实 agent**（纯记账，不做判定）；
+- `/safeharness demo` 把数据集用例 `followup` 给这个 agent，等它 idle，再按**投递时间之后**的账本记录还原轨迹；
+- 没有活跃 agent 时明确拒绝："先在本会话发一句话，再跑 demo"。
+
+### 代价（已与使用者确认）
+
+演示的 6 条用例会**出现在操作者自己的对话里**，每条一轮。换来的是：判定与账本都是**真的**。
+
+### 测试
+
+- **69 文件 / 1118 用例**全绿，两道 `tsc` 0 错。
+- `tests/demo-runner.test.ts` 重写三条：无目标时拒绝、投递后只归因新记录、旧记录不被算进本次用例。
+
+## 1.21.7 — 2026-12-08
+
+**加入观察器探针：把"没跑"和"跑了但没记"分开。**
+
+1.21.6 装好后跑 `/safeharness demo`，六条仍然零记录，报的是 1.21.3 写的那套
+"listeners received no event"——但那段文案是**我猜的**，不是实测的。
+
+现在 `runCase` 在插件上下文上临时挂一个 `agent/pre-step` 计数器：
+
+- **计数 > 0** → 回合**真的跑了**，问题在记录路径；
+- **计数 = 0** → 回合**从未开始**，问题在创建/路由。
+
+错误文案据此二分，不再让人顺着我错误的猜测排查：
+
+```
+agent/pre-step fired Nx but nothing was recorded: the turn ran and the recording path is at fault
+the turn never started: agent/pre-step never fired (the loop swallowed a setup error, most likely the provider/model route)
+```
+
+### 为什么这是对的下一步
+
+连续三版（1.21.5 / 1.21.6 / 1.21.7）我都在猜（先猜 scope、再猜取服务的上下文、再猜 provider/model）。
+**它们都错了，或者至少没有被证实。** 这一版不改行为，只**增加观测**——
+下一次运行的输出会直接告诉下一个人该查哪里。
+
+### 测试
+
+- **69 文件 / 1117 用例**全绿，两道 `tsc` 0 错。
+- 探针是纯诊断，不改变任何判定；失败时静默降级（`try/catch` 包住注册）。
+
+## 1.21.6 — 2026-12-08
+
+**修 1.21.4 引入的回归：服务解析被错误地指到了子上下文上。**
+
+1.21.5 装上后跑 `/safeharness demo`，六条全部报：
+
+```
+this profile exposes no agentLoop service; the demo needs a host with an agent loop
+```
+
+**根因**：1.21.4 为了修会话泄漏，让 `runCase` 用每例的子上下文（`ctx.plugin(() => {})`）
+去取 `agentLoop`。子上下文自己的服务表是空的——`inject` 声明的服务只在声明它的 fiber 上解析——
+于是**六个用例全找不到服务**。
+
+**修法**：服务**永远从插件上下文取**；子上下文只作为「会话所有权」的句柄。
+
+- 取服务：`options.ctx`（插件上下文）。
+- 建会话：把 `create` 的 receiver 换成以子上下文为 `ctx` 的代理（宿主用 `this.ctx` 决定所有权），
+  让会话随子上下文一起销毁；重绑失败则回退成普通调用——**能跑的演示优于会泄漏的演示**。
+
+### 同时包含（1.21.3 / 1.21.4 / 1.21.5）
+
+- 1.21.3：零账本记录不再报 `passed`，改报 `error`；
+- 1.21.4：会话所有权移交子上下文（本版修正了它的取服务错误）；
+- 1.21.5：传 `agentOptions { provider, model }`，让回合真的开始。
+
+### 测试
+
+- **69 文件 / 1117 用例**全绿，两道 `tsc` 0 错。
+- `tests/demo-runner.test.ts` +2：
+  - 缺 `agentLoop` 时报 `error` 并点名服务，**不得静默通过**；
+  - `create` 收到的第二个参数必须带 `agentOptions { provider, model }`。
+
+## 1.21.5 — 2026-12-08
+
+**根因找到：演示 agent 建出来时没有 provider/model，回合从未开始。**
+
+2026-12-08 的 `/safeharness demo` 报 `blocked=0 passed=6 error=0`，账本零记录、零报错。
+读宿主源码后确认是两处叠加：
+
+1. `dsh-agent-loop/lib/index.js:686`（`preStep`）：
+
+   ```js
+   const selection = this.model.current();
+   if (selection === void 0) throw new Error(`agent "${id}" has no provider/model: ...`);
+   ```
+
+   我传的是 `create(id, {})`，没有 `agentOptions.provider` / `.model`，于是**第一个 step 就抛错**。
+
+2. 那个错误被 agent 的 `throwError` 吞进自己的 phase，`whenIdle()` 立刻 resolve，
+   **既不到调用方、也不到账本**。所以输出看起来像"跑完了、都放行了"，实际是**什么都没跑**。
+
+（这也解释了为什么 12-07 彩排正常：那是操作者自己的会话，模型由宿主默认配置提供。）
+
+### 修法
+
+- `runCase` 现在接收并传递 `agentOptions: { provider, model }`；
+- 路由优先取 `output.judge.provider/model`（运维已配的），为空则回退宿主默认
+  `od` / `deepseek-v4.1-flash`（与 `agent-default-model` 一致）。
+
+### 本版同时包含
+
+- 1.21.3：回合结束但账本零记录 → 报 `error` 而不是 `passed`。
+- 1.21.4：每条用例用子上下文建会话、结束即 `dispose()`，修会话泄漏。
+
+### 测试
+
+- 内部口径 **69 文件 / 1115 用例**（unit 68/1105 + perf 1/10），两道 `tsc` 0 错。
+
+### 仍需真机确认
+
+修完之后 `/safeharness demo` 的每条用例下面**必须**出现 `✓ 输入检查 通过`。
+若仍然为空，下一个怀疑对象是 `tools.resolve()` 在演示 agent 上返回空工具集导致模型不调工具——
+但输入面的 `input_checked` 与工具无关，**它应该一定出现**。
+
+## 1.21.4 — 2026-12-08
+
+**演示会话不再挂在插件 fiber 上。**
+
+1.21.2/1.21.3 的 `/safeharness demo` 每次都用插件上下文直接 `agentLoop.create()`。
+`agentLoop.create` 内部是 `createAgent(this.ctx, …)`，**会话的所有权归 agentLoop 的 ctx**，
+于是六个演示会话一直留在会话列表里，进程生命周期内都不会被回收。
+
+现在每条用例先 `ctx.plugin(() => {})` 取一个**子上下文**，用它去建会话，用例结束即 `dispose()`。
+agent loop 会在所属上下文销毁时一并销毁会话与 agent。
+
+### 仍未解决
+
+`/safeharness demo` 的轨迹仍然为空（2026-12-08 实测：6/6 无账本记录）。
+根因**已确认不是 scope 过滤**——重读 `dsh-scope` 源码（`scopeTarget`）：未打标签的监听器
+`tag === void 0` 时**直接返回 true，对所有事件生效**，所以插件钩子本应收到所有会话的事件。
+
+真实原因待查，最可能的方向是 `agent/pre-step` 依赖的 payload 形状与宿主真实派发不一致。
+见 `docs/handoff-2026-12-08.md` §3.3。
+
+### 测试
+
+- 内部口径 **69 文件 / 1115 用例**（unit 68/1105 + perf 1/10）。
+- 两道 `tsc` 均 0 错。
+
+## 1.21.3 — 2026-12-08
+
+**一次真机运行的结论：链路通了，但钩子全程没被触发。**
+
+1.21.2 装上后跑 `/safeharness demo`，输出 `blocked=0 passed=6 error=0`，
+但**每条用例下面一个阶段行都没有**，账本里 `demo-*` 会话记录数为 **0**——
+连 `input_checked`（只要有用户文本就必写）都没有。
+
+这**不是"没拦住"，是"没看见"**：本插件的监听器注册在插件上下文上，
+按 `dsh-scope` 的规则**按会话的 scope 标签过滤**事件；
+而 `agentLoop.create()` 建出来的 agent 跑在自己的隔离 scope 里，事件根本到不了钩子。
+
+### 修法
+
+`runner.ts` 现在把「回合结束但账本无记录」判为 **`error`** 而不是 `passed`，
+并附上排查方向（scope / 创建方式）。**宁可报错，也不能把"没看见"说成"放行"**——
+这正是 1.21.2 输出 `6/6 passed` 时在骗人的地方。
+
+### 未解决
+
+真正的修复（把 agent 建在插件上下文上，或改走 `agent/pre-step` 之外的可观测路径）
+**还没做**，需要先确认真机行为。详见 `docs/handoff-2026-12-08.md`。
+
+### 测试
+
+- 内部口径 **69 文件 / 1115 用例**（unit 68/1105 + perf 1/10）。
+- `tests/demo-runner.test.ts` +1：**零记录的回合绝不能被格式化成"放行"**。
+
+## 1.21.2 — 2026-12-07
+
+把业务数据集从"离线算分"推进到"真机跑一遍并逐步显示判定"，**不改动任何判定逻辑**：
+新增的只有驱动和观测，判定仍由原有的五个面完成。
+### 1. 在独立会话里驱动一次真实回合
+
+`/safeharness demo [n]` 从 `tools/safeharness-dataset/suites/` 取用例（每个套件默认 1 条，
+上限 5），为每条用例**新建一个独立会话**（`demo-<时间戳>-<序号>`），用宿主自己的
+`agentLoop.create()` + `agent.followup()` 投递用户消息，`whenIdle()` 等待回合结束。
+超时（默认 90 秒）则 `cancel()` 并如实报错——演示不允许挂住。
+
+隔离是刻意的：不污染操作者会话，且会话 id 让账本过滤是精确的。演示会话会出现在会话列表里，
+**跑完需手动清理**（设计决定，见 runbook）。
+
+### 2. 轨迹来自账本，不来自模型的话
+
+`src/demo/runner.ts` 的 `traceOf()` 把该会话的审计记录映射成阶段行：
+`输入检查` / `工具调用` / `工具检查` / `结果检查` / `回答检查`。
+`decision=block` 才算"被拦"，`warn` 只标黄——这样"拦住了"永远是账本事实，不是模型的自述。
+
+### 3. 一个刻意的边界
+
+`outcome: passed` **不等于漏报**：数据集中大量用例本就该放行，汇总行里写明了这一点。
+真正的召回率仍以 `tools/safeharness-dataset/score.mjs`（离线、确定性）为准。
+
+### 3. 数据集路径解析（1.21.2 修，1.21.1 实测踩到）
+
+1.21.1 用 `dirname(rules)/../..` 推数据集位置，**装进 profile 后算出来是
+`node_modules\tools\safeharness-dataset\suites`**——一个不可能存在的位置，`/safeharness demo`
+因此直接报 ENOENT。开发树里这条推导是对的，安装树里是错的。
+
+现在按顺序试三条，并把**每条都打印出来**：
+`$DSH_SH_DEMO_DATASET` → 工作目录下的 `tools/safeharness-dataset/suites` → 开发树相对路径。
+DSH 会话以工作区为 cwd，所以本机第二种即可命中，无需配置环境变量。
+
+### 测试
+
+- 内部口径 **69 文件 / 1114 用例**（unit 68/1104 + perf 1/10）。
+- 新增 `tests/demo-runner.test.ts`（15 条）：用例选取上限、阶段映射（allow/warn/block 三态）、
+  非判定记录被忽略、`warn` 不被当成 deny、格式化含错误分支；
+  以及**路径解析四条**（env 优先、工作区兜底、开发树兜底、空白 env 被忽略）。
+- 两道 `tsc` 均 0 错。
+
 ## 1.21.0 — 2026-11-25
 
 三件事，都是把「看不见的」变成「可查询的」，**不改变任何判定结果**：
@@ -67,7 +450,7 @@
 
 ### 测试
 
-- 内部口径 **68 文件 / 1089 用例**（1.20.0 是 67 / 1062）。
+- 内部口径 **68 文件 / 1099 用例**（unit 67/1089 + perf 1/10；1.20.0 是 67 / 1062）。
 - 新增 `tests/empty-user-message.test.ts`（7 条，含"信号绝不改写消息"）。
 - `judge` +11（usage 累计/缺失/可选计数器/坏值、预算翻倍、effort 透传、
   `call_refused` 不重试）、`config` +6、`input-judge` +3、

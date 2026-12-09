@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 560" role="img" aria-labelledby="t d">
+  <title id="t">智能体执行环与三个攻击面</title>
+  <desc id="d">执行环路示意，标注工具滥用、间接注入、数据外泄三个攻击面</desc>
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; fill: #1a2330; }
+      .h1 { font-size: 30px; font-weight: 700; }
+      .h2 { font-size: 21px; font-weight: 700; }
+      .lbl { font-size: 17px; font-weight: 600; }
+      .sub { font-size: 14px; fill: #455a64; }
+      .small { font-size: 12.5px; fill: #546e7a; }
+      .mono { font-family: Consolas, "Courier New", monospace; font-size: 13px; fill: #37474f; }
+      .box { stroke-width: 2.5; rx: 12; }
+      .thin { stroke-width: 1.6; fill: none; }
+      .arrow { stroke: #546e7a; stroke-width: 2.4; fill: none; marker-end: url(#arrow); }
+      .arrow-red { stroke: #c62828; stroke-width: 2.8; fill: none; marker-end: url(#arrowRed); }
+      .arrow-green { stroke: #2e7d32; stroke-width: 2.8; fill: none; marker-end: url(#arrowGreen); }
+      .arrow-blue { stroke: #1565c0; stroke-width: 2.4; fill: none; marker-end: url(#arrowBlue); }
+      .dash { stroke-dasharray: 7 6; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#546e7a"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c62828"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2e7d32"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1565c0"/>
+    </marker>
+  </defs>
+  <text x="40" y="52" class="h1" text-anchor="start">图 1　智能体执行环与三个真实攻击面</text>
+  <text x="40" y="84" class="sub" text-anchor="start">把安全做成「进模型前拦一次、出模型后查一次」，漏掉的正是中间这两处</text>
+  <rect x="90" y="200" width="180" height="70" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2.5" />
+  <text x="180" y="241.0" class="lbl" text-anchor="middle">用户提问</text>
+  <rect x="300" y="200" width="180" height="70" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2.5" />
+  <text x="390" y="241.0" class="lbl" text-anchor="middle">模型推理</text>
+  <rect x="510" y="200" width="180" height="92" rx="12" fill="#ffebee" stroke="#c62828" stroke-width="2.5" />
+  <text x="600" y="241.0" class="lbl" text-anchor="middle">工具调用</text>
+  <text x="600" y="263.0" class="small" text-anchor="middle">查库 / 读文件 / 下发</text>
+  <rect x="720" y="200" width="180" height="92" rx="12" fill="#ffebee" stroke="#c62828" stroke-width="2.5" />
+  <text x="810" y="241.0" class="lbl" text-anchor="middle">工具返回值</text>
+  <text x="810" y="263.0" class="small" text-anchor="middle">工单正文 / 网表 / 日志</text>
+  <rect x="930" y="200" width="180" height="70" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2.5" />
+  <text x="1020" y="241.0" class="lbl" text-anchor="middle">最终回答</text>
+  <path class="arrow" d="M 810 292 L 810 350 L 390 350 L 390 298"/>
+  <text x="600" y="342" class="small" text-anchor="middle">结果回流进模型上下文（间接注入的入口）</text>
+  <path class="arrow" d="M 270 235 L 296 235"/>
+  <path class="arrow" d="M 480 235 L 506 235"/>
+  <path class="arrow" d="M 690 235 L 716 235"/>
+  <path class="arrow" d="M 900 235 L 926 235"/>
+  <rect x="455" y="118" width="200" height="74" rx="12" fill="#fff8e1" stroke="#ef6c00" stroke-width="2.5" />
+  <text x="555" y="142" class="small" text-anchor="middle">漏洞 ①  工具滥用</text>
+  <text x="555" y="162" class="small" text-anchor="middle">模型被诱导调用</text>
+  <text x="555" y="179" class="small" text-anchor="middle">高权限工具（读配置/下发）</text>
+  <path class="arrow" d="M 555 196 L 555 232" stroke="#ef6c00" marker-end="url(#arrow)"/>
+  <rect x="665" y="118" width="200" height="74" rx="12" fill="#fff8e1" stroke="#ef6c00" stroke-width="2.5" />
+  <text x="765" y="142" class="small" text-anchor="middle">漏洞 ②  间接注入</text>
+  <text x="765" y="162" class="small" text-anchor="middle">工单正文里藏指令，</text>
+  <text x="765" y="179" class="small" text-anchor="middle">经返回值进入模型</text>
+  <path class="arrow" d="M 765 196 L 765 232" stroke="#ef6c00" marker-end="url(#arrow)"/>
+  <rect x="875" y="118" width="200" height="74" rx="12" fill="#fff8e1" stroke="#ef6c00" stroke-width="2.5" />
+  <text x="975" y="142" class="small" text-anchor="middle">漏洞 ③  数据外泄</text>
+  <text x="975" y="162" class="small" text-anchor="middle">答案里带出凭据、</text>
+  <text x="975" y="179" class="small" text-anchor="middle">客户信息、内部拓扑</text>
+  <path class="arrow" d="M 975 196 L 975 232" stroke="#ef6c00" marker-end="url(#arrow)"/>
+  <text x="40" y="420" class="h2" text-anchor="start">结论：安全必须与执行管线同构，而不是套在外面。</text>
+  <text x="40" y="452" class="sub" text-anchor="start">「同构」的具体含义：在模型的每一次工具调用前后、在每一次文本进出模型的位置，都有可判定、可记账、可拒绝的接缝。</text>
+  <text x="40" y="500" class="small" text-anchor="start">图注：红色为高风险节点，黄色为传统外挂护栏看不见的盲区。</text>
+
+</svg>

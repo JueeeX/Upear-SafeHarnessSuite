@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 540" role="img" aria-labelledby="t d">
+  <title id="t">引擎能力与业务规则包的缺口</title>
+  <desc id="d">左侧已实现引擎能力，右侧待建设业务规则包</desc>
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; fill: #1a2330; }
+      .h1 { font-size: 30px; font-weight: 700; }
+      .h2 { font-size: 21px; font-weight: 700; }
+      .lbl { font-size: 17px; font-weight: 600; }
+      .sub { font-size: 14px; fill: #455a64; }
+      .small { font-size: 12.5px; fill: #546e7a; }
+      .mono { font-family: Consolas, "Courier New", monospace; font-size: 13px; fill: #37474f; }
+      .box { stroke-width: 2.5; rx: 12; }
+      .thin { stroke-width: 1.6; fill: none; }
+      .arrow { stroke: #546e7a; stroke-width: 2.4; fill: none; marker-end: url(#arrow); }
+      .arrow-red { stroke: #c62828; stroke-width: 2.8; fill: none; marker-end: url(#arrowRed); }
+      .arrow-green { stroke: #2e7d32; stroke-width: 2.8; fill: none; marker-end: url(#arrowGreen); }
+      .arrow-blue { stroke: #1565c0; stroke-width: 2.4; fill: none; marker-end: url(#arrowBlue); }
+      .dash { stroke-dasharray: 7 6; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#546e7a"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#c62828"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2e7d32"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#1565c0"/>
+    </marker>
+  </defs>
+  <text x="40" y="52" class="h1" text-anchor="start">图 4　能力的缺口不在引擎，在业务规则包</text>
+  <text x="40" y="84" class="sub" text-anchor="start">引擎侧已实现并有测试；业务侧需要把「绝对不能让智能体做的事」翻译成规则</text>
+  <rect x="60" y="130" width="460" height="330" rx="12" fill="#e3f2fd" stroke="#1565c0" stroke-width="2.5" />
+  <text x="290" y="172" class="h2" text-anchor="middle">引擎能力（已实现，有测试）</text>
+  <text x="100" y="222" class="small" text-anchor="start">● 规则目录 rules.dir（YAML，可热更新）</text>
+  <text x="100" y="260" class="small" text-anchor="start">● 链式规则：工具 A → 工具 B</text>
+  <text x="100" y="298" class="small" text-anchor="start">● 参数形状 argSchemas（7 种原语）</text>
+  <text x="100" y="336" class="small" text-anchor="start">● SQL 表白名单</text>
+  <text x="100" y="374" class="small" text-anchor="start">● 语义标签 tagOverrides</text>
+  <text x="100" y="412" class="small" text-anchor="start">● 规则编译校验 + 回滚</text>
+  <rect x="660" y="130" width="460" height="330" rx="12" fill="#fff3e0" stroke="#ef6c00" stroke-width="2.5" />
+  <text x="890" y="172" class="h2" text-anchor="middle">业务规则包（待建设）</text>
+  <text x="700" y="222" class="small" text-anchor="start">○ 网元操作规则包（禁止命令/需审批指令集）</text>
+  <text x="700" y="260" class="small" text-anchor="start">○ 数据分级规则包（哪些表属客户信息）</text>
+  <text x="700" y="298" class="small" text-anchor="start">○ 外发管控规则包（配置/告警不出内网）</text>
+  <text x="700" y="336" class="small" text-anchor="start">○ 工具标签映射（网管/工单/报表/只读库）</text>
+  <text x="700" y="374" class="small" text-anchor="start">○ 红线清单（由业务部门签字）</text>
+  <path class="arrow" d="M 524 295 L 652 295"/>
+  <text x="588" y="282" class="small" text-anchor="middle">翻译</text>
+  <text x="40" y="500" class="small" text-anchor="start">图注：这是路线图阶段二的主要工作量，也是最需要业务部门配合的部分——技术侧无法替业务定义红线。</text>
+
+</svg>

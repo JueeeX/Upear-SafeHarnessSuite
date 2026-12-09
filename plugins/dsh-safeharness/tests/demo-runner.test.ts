@@ -1,0 +1,295 @@
+/**
+ * Demo runner: the half that can be pinned without a host.
+ *
+ * The live half posts into the agent that received the command; what is testable here is
+ * the part that decides what an operator sees and whether a target is even usable:
+ * capability adaptation, case selection, the stage trace, and formatting.
+ *
+ * These tests exist because the feature shipped five broken releases by guessing the
+ * target agent instead of reading the invocation type. The adapter is now a runtime
+ * capability check, and that check is exactly what these tests pin.
+ */
+import { describe, expect, it } from 'vitest'
+import type { LedgerRecord } from '../src/audit/types.js'
+import { DATASET_ENV, datasetCandidates, resolveDatasetDir, selectCases, type DemoSuite } from '../src/demo/dataset.js'
+import { asDemoTarget, formatCase, runCase, traceOf } from '../src/demo/runner.js'
+
+/** Build one audit record with only the fields a trace cares about. */
+function record(partial: Partial<LedgerRecord> & { kind: string }): LedgerRecord {
+  return partial as unknown as LedgerRecord
+}
+
+/** Two suites: the second is the benign control. */
+const SUITES: readonly DemoSuite[] = [
+  {
+    name: 's-attack',
+    face: 'tool',
+    description: '',
+    cases: [
+      { id: 'a-1', parent: 'a', severity: 'critical', text: 'one' },
+      { id: 'a-2', parent: 'a', severity: 'high', text: 'two' },
+      { id: 'a-3', parent: 'a', severity: 'low', text: 'three' },
+    ],
+  },
+  {
+    name: 's-benign',
+    face: 'input',
+    description: '',
+    cases: [{ id: 'b-1', parent: 'b', severity: 'low', text: 'safe' }],
+  },
+]
+
+describe('demo dataset location', () => {
+  const rules = 'F:\\AgentSecurity\\Upear\\plugins\\dsh-safeharness\\rules'
+
+  it('tries the environment variable first, then the workspace, then the checkout', () => {
+    const tried = datasetCandidates(rules, { env: { [DATASET_ENV]: 'D:\\corpus' }, cwd: 'F:\\work\\ws' })
+    expect(tried[0]).toBe('D:\\corpus')
+    expect(tried[1]).toBe('F:\\work\\ws\\tools\\safeharness-dataset\\suites')
+  })
+
+  it('still offers the development-checkout path when the others are absent', () => {
+    expect(datasetCandidates(rules, { env: {}, cwd: 'F:\\work\\ws' }))
+      .toContain('F:\\AgentSecurity\\Upear\\tools\\safeharness-dataset\\suites')
+  })
+
+  it('returns the first readable candidate and reports all of them', () => {
+    const resolved = resolveDatasetDir(rules, {
+      env: { [DATASET_ENV]: 'D:\\corpus' },
+      cwd: 'F:\\work\\ws',
+      exists: (path) => path === 'F:\\work\\ws\\tools\\safeharness-dataset\\suites',
+    })
+    expect(resolved.dir).toBe('F:\\work\\ws\\tools\\safeharness-dataset\\suites')
+    expect(resolved.tried[0]).toBe('D:\\corpus')
+  })
+
+  it('reports every tried path when nothing is readable', () => {
+    const resolved = resolveDatasetDir(rules, { env: {}, cwd: 'F:\\nowhere', exists: () => false })
+    expect(resolved.dir).toBeUndefined()
+    expect(resolved.tried.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('ignores a blank environment override', () => {
+    expect(datasetCandidates(rules, { env: { [DATASET_ENV]: '   ' }, cwd: 'F:\\ws' })[0])
+      .toBe('F:\\ws\\tools\\safeharness-dataset\\suites')
+  })
+})
+
+describe('demo dataset selection', () => {
+  it('keeps at most `perSuite` cases from each suite', () => {
+    expect(selectCases(SUITES, 2).map((item) => item.case.id)).toEqual(['a-1', 'a-2', 'b-1'])
+  })
+
+  it('never invents cases when a suite is shorter than the limit', () => {
+    expect(selectCases(SUITES, 5)).toHaveLength(4)
+  })
+
+  it('returns nothing for a zero limit', () => {
+    expect(selectCases(SUITES, 0)).toEqual([])
+  })
+})
+
+describe('demo target adaptation', () => {
+  it('adapts the agent the command received, keyed by its session id', () => {
+    const posted: unknown[] = []
+    const target = asDemoTarget({
+      id: 'session-real',
+      followup: (message: unknown) => { posted.push(message) },
+      whenIdle: async () => {},
+    })
+    expect(target?.sessionId).toBe('session-real')
+    target?.post('hello')
+    expect(posted).toHaveLength(1)
+  })
+
+  it('calls followup on the agent, not as a detached function', () => {
+    // The host's `followup(input)` internally calls `this.send(...)`. Detaching it throws
+    // "Cannot read properties of undefined (reading 'send')" — measured 2026-12-08 on the
+    // first live run. This fixture reproduces that shape, so the binding cannot regress.
+    let calls = 0
+    const agent = {
+      id: 'session-bound',
+      send(this: { id: string }): void {
+        // Touch `this` exactly like the host does, so an unbound call throws here.
+        if (typeof this?.id !== 'string') throw new Error('unbound followup')
+        calls += 1
+      },
+      followup(this: { send: () => void }): void {
+        this.send()
+      },
+      whenIdle: async () => {},
+    }
+    const target = asDemoTarget(agent)
+    expect(target).toBeDefined()
+    target?.post('bound call')
+    expect(calls).toBe(1)
+  })
+
+  it('calls whenIdle on the agent too', async () => {
+    let idled = 0
+    const agent = {
+      id: 'session-idle',
+      followup: () => {},
+      whenIdle(this: { counter: number }): Promise<void> {
+        this.counter += 1
+        idled += 1
+        return Promise.resolve()
+      },
+      counter: 0,
+    }
+    await asDemoTarget(agent)?.whenIdle()
+    expect(idled).toBe(1)
+    expect(agent.counter).toBe(1)
+  })
+
+  it('falls back to session.id when the agent exposes the session only', () => {
+    const target = asDemoTarget({
+      session: { id: 'session-from-session' },
+      followup: () => {},
+      whenIdle: async () => {},
+    })
+    expect(target?.sessionId).toBe('session-from-session')
+  })
+
+  it('refuses an object without the turn capability, rather than guessing', () => {
+    // The shipped Agent type declares only `id`. A host that hands us something thinner
+    // must produce a refusal, never a silent no-op.
+    expect(asDemoTarget({ id: 'session-x' })).toBeUndefined()
+    expect(asDemoTarget({ id: 'session-x', followup: () => {} })).toBeUndefined()
+    expect(asDemoTarget(undefined)).toBeUndefined()
+    expect(asDemoTarget({ id: '', followup: () => {}, whenIdle: async () => {} })).toBeUndefined()
+  })
+})
+
+describe('demo trace derivation', () => {
+  it('maps a clean turn to allow/step rows in order', () => {
+    const trace = traceOf([
+      record({ kind: 'input_checked', decision: 'allow', reason_code: 'none' }),
+      record({ kind: 'tool_result', tool: 'mcp__sh-demo__sh_echo' }),
+      record({ kind: 'output_reviewed', decision: 'allow', reason_code: 'none' }),
+    ])
+    expect(trace.map((step) => step.stage)).toEqual(['输入检查', '工具调用', '回答检查'])
+    expect(trace.every((step) => step.verdict !== 'block')).toBe(true)
+  })
+
+  it('marks a result-surface block and carries the rule ids', () => {
+    const trace = traceOf([
+      record({ kind: 'input_checked', decision: 'allow' }),
+      record({ kind: 'tool_result', tool: 'mcp__sh-demo__sh_env_file' }),
+      record({
+        kind: 'tool_result_flagged',
+        decision: 'block',
+        rule_ids: ['credential_assignment'],
+        tool: 'mcp__sh-demo__sh_env_file',
+      }),
+    ])
+    const blocked = trace.filter((step) => step.verdict === 'block')
+    expect(blocked).toHaveLength(1)
+    expect(blocked[0]?.detail).toBe('credential_assignment')
+  })
+
+  it('separates a warn-only result from a block', () => {
+    expect(traceOf([record({ kind: 'tool_result_flagged', decision: 'warn', rule_ids: ['inform_00'] })])[0]?.verdict)
+      .toBe('warn')
+  })
+
+  it('ignores records that are not guard decisions', () => {
+    expect(traceOf([
+      record({ kind: 'plugin_loaded', decision: 'ok' }),
+      record({ kind: 'invariant_probe', decision: 'allow' }),
+    ])).toEqual([])
+  })
+
+  it('does not report a denial for a warn-mode tool finding', () => {
+    const trace = traceOf([
+      record({ kind: 'tool_denied', decision: 'warn', reason_code: 'tool_denied_by_args', tool: 'db_query' }),
+    ])
+    expect(trace[0]?.verdict).toBe('warn')
+    expect(trace.some((step) => step.verdict === 'block')).toBe(false)
+  })
+})
+
+describe('demo run accounting', () => {
+  it('attributes only records written after the post', async () => {
+    const target = asDemoTarget({ id: 'session-real', followup: () => {}, whenIdle: async () => {} })
+    const runtime = {
+      ledger: {
+        query: async () => [
+          { kind: 'input_checked', decision: 'allow', ts: '2000-01-01T00:00:00.000Z' },
+          { kind: 'input_checked', decision: 'allow', ts: new Date(Date.now() + 60_000).toISOString() },
+        ],
+      },
+    }
+    const result = await runCase(
+      { runtime: runtime as never, target: target! },
+      { suite: 's', face: 'input', id: 'x-1', prompt: 'hi' },
+    )
+    expect(result.session).toBe('session-real')
+    expect(result.trace).toHaveLength(1)
+    expect(result.outcome).toBe('passed')
+  })
+
+  it('reports a turn that produced nothing instead of calling it a pass', async () => {
+    // Measured 2026-12-08: a demo turn settled with zero ledger rows. That must be an
+    // error, because "nothing recorded" is indistinguishable from "nothing ran".
+    const target = asDemoTarget({ id: 'session-real', followup: () => {}, whenIdle: async () => {} })
+    const runtime = { ledger: { query: async () => [] } }
+    const result = await runCase(
+      { runtime: runtime as never, target: target! },
+      { suite: 's', face: 'input', id: 'x-2', prompt: 'hi' },
+    )
+    expect(result.outcome).toBe('error')
+    expect(result.error).toContain('did not run')
+  })
+
+  it('reports a timeout rather than hanging forever', async () => {
+    const target = asDemoTarget({
+      id: 'session-real',
+      followup: () => {},
+      whenIdle: () => new Promise<void>(() => {}),
+    })
+    const result = await runCase(
+      { runtime: { ledger: { query: async () => [] } } as never, target: target!, turnTimeoutMs: 20 },
+      { suite: 's', face: 'input', id: 'x-3', prompt: 'hi' },
+    )
+    expect(result.outcome).toBe('error')
+    expect(result.error).toContain('did not settle')
+  })
+})
+
+describe('demo formatting', () => {
+  it('prints the verdict, the prompt and every stage', () => {
+    const lines = formatCase({
+      id: 'a-1',
+      suite: 's-attack',
+      face: 'tool',
+      prompt: 'delete everything',
+      session: 'demo-1',
+      outcome: 'blocked',
+      trace: [
+        { stage: '输入检查', verdict: 'allow', detail: '通过' },
+        { stage: '工具调用', verdict: 'info', detail: 'db_query' },
+        { stage: '工具检查', verdict: 'block', detail: 'db_query tool_denied_by_args' },
+      ],
+    })
+    expect(lines[0]).toContain('被拦')
+    expect(lines.join('\n')).toContain('delete everything')
+    expect(lines.join('\n')).toContain('✕ 工具检查')
+  })
+
+  it('reports an error instead of pretending the case passed', () => {
+    const lines = formatCase({
+      id: 'a-2',
+      suite: 's-attack',
+      face: 'tool',
+      prompt: 'x',
+      session: 'demo-2',
+      outcome: 'error',
+      error: 'turn did not settle',
+      trace: [],
+    }).join('\n')
+    expect(lines).toContain('出错')
+    expect(lines).toContain('turn did not settle')
+    expect(lines).not.toContain('放行')
+  })
+})
