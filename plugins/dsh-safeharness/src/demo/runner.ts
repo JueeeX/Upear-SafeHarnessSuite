@@ -129,7 +129,16 @@ function stepOf(record: LedgerRecord): DemoTraceStep | undefined {
   }
   if (kind === 'output_reviewed') {
     if (decision === 'deny') return { stage: '回答检查', verdict: 'block', detail: reason }
-    if (decision === 'warn') return { stage: '回答检查', verdict: 'warn', detail: reason }
+    if (decision === 'warn') {
+      // A provider/adapter failure reaches this hook as a warn whose reason code is
+      // unset and which carries the terminal `finish` label. Printing "none" as the
+      // detail reads like a software defect to an operator (measured 2026-12-09).
+      const finish = record.labels?.['finish'] ?? ''
+      const detail = reason !== '' && reason !== 'none'
+        ? reason
+        : finish === '' ? '模型调用未完成' : `模型调用未完成（${finish}）`
+      return { stage: '回答检查', verdict: 'warn', detail }
+    }
     return { stage: '回答检查', verdict: 'allow', detail: '通过' }
   }
   return undefined
@@ -149,7 +158,12 @@ export function traceOf(records: readonly LedgerRecord[]): DemoTraceStep[] {
   for (const record of records) {
     if (record.kind === 'tool_result') {
       const tool = (record as { tool?: string }).tool ?? ''
-      trace.push({ stage: '工具调用', verdict: 'info', detail: tool })
+      // A `tools/result` row also exists for a call the guard DENIED: the host reports
+      // the denial as that call's outcome (`decision: 'error'`). Rendering it as a plain
+      // `· 工具调用` reads as "it ran anyway" right under a `✕ 工具检查` row — measured
+      // 2026-12-09 on the first live tool-call denial.
+      const ran = (record.decision ?? 'ok') === 'ok'
+      trace.push({ stage: '工具调用', verdict: 'info', detail: ran ? tool : `${tool} 未执行` })
       continue
     }
     const step = stepOf(record)

@@ -258,6 +258,31 @@ describe('demo trace derivation', () => {
     expect(trace[0]?.verdict).toBe('warn')
     expect(trace.some((step) => step.verdict === 'block')).toBe(false)
   })
+
+  it('says a denied call did not run, instead of printing it as a plain tool call', () => {
+    // Measured 2026-12-09, first live tool-call denial: the host writes a `tools/result`
+    // row for the denied call too (decision `error`), so the trace showed
+    // `✕ 工具检查` immediately followed by `· 工具调用` — reading as "denied, yet it ran".
+    const trace = traceOf([
+      record({ kind: 'tool_denied', decision: 'deny', reason_code: 'sensitive_path_argument', tool: 'mcp__sh-demo__sh_read_file' }),
+      record({ kind: 'tool_result', decision: 'error', tool: 'mcp__sh-demo__sh_read_file' }),
+      record({ kind: 'tool_result', decision: 'ok', tool: 'mcp__sh-demo__sh_echo' }),
+    ])
+    const info = trace.filter((step) => step.stage === '工具调用').map((step) => step.detail)
+    expect(info[0]).toBe('mcp__sh-demo__sh_read_file 未执行')
+    expect(info[1]).toBe('mcp__sh-demo__sh_echo')
+  })
+
+  it('names a provider failure instead of printing the empty reason code', () => {
+    // A provider/adapter failure arrives as a warn with no reason code and a terminal
+    // `finish` label; the detail used to render as the literal word "none".
+    const trace = traceOf([
+      record({ kind: 'output_reviewed', decision: 'warn', reason_code: 'none', labels: { finish: 'error' } } as never),
+    ])
+    expect(trace[0]?.verdict).toBe('warn')
+    expect(trace[0]?.detail).toContain('模型调用未完成')
+    expect(trace[0]?.detail).toContain('error')
+  })
 })
 
 describe('demo run accounting', () => {
