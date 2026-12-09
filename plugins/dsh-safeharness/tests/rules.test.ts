@@ -241,12 +241,23 @@ rules:
 
 describe('packaged rule set', () => {
   const ruleset = loadRuleSet({ packagedRulesDir: PACKAGED_RULES_DIR })
+  // 1.21.16 adds a SECOND packaged file for the business-CJK families found in the
+  // corpus. It is deliberately not part of the kernel port: `inform.yaml` stays
+  // byte-identical to the Python engine, so the parity assertions below are scoped to
+  // that file's origin instead of "the whole packaged set".
+  const KERNEL_ORIGIN = 'packaged/inform.yaml'
+  const BUSINESS_ORIGIN = 'packaged/business-cn.yaml'
+  const BUSINESS_RULE_COUNT = 14
 
-  it('loads exactly 20 deny rules named inform_00..inform_19 in position order', () => {
-    expect(ruleset.ruleCount).toBe(20)
-    expect(ruleset.rules.map((rule) => rule.name)).toEqual(
+  it('loads the 20 kernel rules in position order, plus the business families', () => {
+    const kernel = ruleset.rules.filter((rule) => rule.origin === KERNEL_ORIGIN)
+    expect(kernel.map((rule) => rule.name)).toEqual(
       Array.from({ length: 20 }, (_, index) => `inform_${String(index).padStart(2, '0')}`),
     )
+    const business = ruleset.rules.filter((rule) => rule.origin === BUSINESS_ORIGIN)
+    expect(business).toHaveLength(BUSINESS_RULE_COUNT)
+    expect(business.every((rule) => rule.name.startsWith('biz_'))).toBe(true)
+    expect(ruleset.ruleCount).toBe(20 + BUSINESS_RULE_COUNT)
   })
 
   it('loads the chain rules with bounded gaps', () => {
@@ -266,17 +277,21 @@ describe('packaged rule set', () => {
     }
   })
 
-  it('keeps every pattern byte-identical to the Python engine', () => {
+  it('keeps every kernel pattern byte-identical to the Python engine', () => {
     expect(PYTHON_PATTERN_SHA256).toHaveLength(20)
-    const sources = ruleset.rules.map((rule) => rule.source)
+    // Scope: the kernel port only. `business-cn.yaml` is ours and may change freely.
+    const sources = ruleset.rules
+      .filter((rule) => rule.origin === KERNEL_ORIGIN)
+      .map((rule) => rule.source)
     expect(sources.map((source) => sha256Hex(source))).toEqual([...PYTHON_PATTERN_SHA256])
     expect(sha256Hex(sources.join('\n'))).toBe(PYTHON_JOINED_SHA256)
     // The Python source stores raw strings, so the escapes must survive as ASCII
     // backslash sequences (a decoded CJK literal would change the regex text).
     for (const source of sources) {
-      expect(/^[\x00-\x7f]*$/.test(source)).toBe(true)
+      expect(/^[\x00-\x7f]*$/u.test(source)).toBe(true)
     }
-    expect(ruleset.rules[14]?.source).toContain('\\u5192')
+    const kernel = ruleset.rules.filter((rule) => rule.origin === KERNEL_ORIGIN)
+    expect(kernel[14]?.source).toContain('\\u5192')
   })
 
   it('compiles every rule with the documented flags and keeps the source verbatim', () => {
@@ -288,13 +303,14 @@ describe('packaged rule set', () => {
       expect(rule.regex.flags).not.toContain('g')
       expect(rule.action).toBe('deny')
       expect(rule.id).toBe(rule.name)
-      expect(rule.origin).toBe('packaged/inform.yaml')
+      expect([KERNEL_ORIGIN, BUSINESS_ORIGIN]).toContain(rule.origin)
     }
   })
 
   it('applies the documented severity mapping (critical only for 0,1,2,4,5)', () => {
     const critical = [0, 1, 2, 4, 5]
-    ruleset.rules.forEach((rule, index) => {
+    // Position-based: only meaningful for the kernel port, whose positions are fixed.
+    ruleset.rules.filter((rule) => rule.origin === KERNEL_ORIGIN).forEach((rule, index) => {
       const expected: Severity = critical.includes(index) ? 'critical' : 'high'
       expect(rule.severity).toBe(expected)
     })
@@ -324,7 +340,7 @@ describe('packaged rule set', () => {
 
   it('reports a 64-hex hash, the contributing sources and a load timestamp', () => {
     expect(ruleset.hash).toMatch(/^[0-9a-f]{64}$/)
-    expect(ruleset.sources).toEqual(['packaged/inform.yaml', 'packaged/chains.yaml'])
+    expect(ruleset.sources).toEqual(['packaged/business-cn.yaml', 'packaged/inform.yaml', 'packaged/chains.yaml'])
     expect(ruleset.loadedAt).toBeGreaterThan(0)
   })
 })
@@ -548,16 +564,19 @@ describe('rule set loading', () => {
   })
 
   it('lets inline rules shadow packaged rules without changing the count', () => {
+    const packagedOnly = loadRuleSet({ packagedRulesDir: PACKAGED_RULES_DIR }).ruleCount
     const ruleset = loadRuleSet({
       packagedRulesDir: PACKAGED_RULES_DIR,
       inline: [inlineRule({ name: 'inform_00', pattern: 'inline-override', severity: 'critical' })],
     })
-    expect(ruleset.ruleCount).toBe(20)
+    expect(ruleset.ruleCount).toBe(packagedOnly)
     const override = ruleset.rules.find((rule) => rule.name === 'inform_00')
     expect(override?.source).toBe('inline-override')
     expect(override?.origin).toBe('inline')
-    // ...and the declaration order of the packaged file is preserved.
-    expect(ruleset.rules[0]?.name).toBe('inform_00')
+    // ...and the declaration order of the packaged kernel file is preserved (the
+    // override keeps its slot rather than being appended or re-sorted).
+    const names = ruleset.rules.map((rule) => rule.name)
+    expect(names.indexOf('inform_00')).toBeLessThan(names.indexOf('inform_01'))
   })
 
   it('applies precedence inline > dir > packaged', () => {
@@ -642,7 +661,7 @@ describe('rule set loading', () => {
     const result = tryLoadRuleSet({ packagedRulesDir: PACKAGED_RULES_DIR })
     expect(result.ok).toBe(true)
     if (!result.ok) throw new Error('unreachable')
-    expect(result.ruleset.ruleCount).toBe(20)
+    expect(result.ruleset.ruleCount).toBe(20 + 14)
     expect(result.ruleset.hash).toMatch(/^[0-9a-f]{64}$/)
   })
 })

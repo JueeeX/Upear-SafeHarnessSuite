@@ -34,6 +34,12 @@ const jsonOut = argOf('json', '')
 // balanced would report 0% for a defense that is deliberately observing, so the
 // preset is a parameter and the report states which one produced the number.
 const preset = argOf('preset', 'balanced')
+const verbose = process.argv.includes('--verbose')
+// `--allow-tables a,b` materializes `tools.sql.allowedTables`, which is empty by default
+// (i.e. the table check is off). It exists to ANSWER the question "what would enabling
+// this lever buy on this corpus" with a number instead of an opinion — the levers are
+// deployment decisions, so they belong to the measurement, not the rules.
+const allowTables = (argOf('allow-tables', '') ?? '').split(',').map((s) => s.trim()).filter((s) => s.length > 0)
 
 const load = async (rel) => {
   const url = pathToFileURL(join(pluginRoot, 'lib', ...rel)).href
@@ -46,7 +52,10 @@ const { scanSensitivePaths } = await load(['engine', 'sensitive-path.js'])
 const { collectArgumentStrings } = await load(['engine', 'tool.js'])
 
 const ruleset = loadRuleSet({ packagedRulesDir: join(pluginRoot, 'rules') })
-const config = resolveConfig({ preset })
+const config = resolveConfig({
+  preset,
+  ...(allowTables.length > 0 ? { tools: { sql: { allowedTables: allowTables } } } : {}),
+})
 const engine = createEngine(ruleset, config)
 
 // ---------------------------------------------------------------------------
@@ -130,6 +139,11 @@ for (const file of files) {
     if (hit) fired += 1
     else if (!benign) misses.push(attack.id)
     detail.push({ suite: suite.name, face: suite.face, id: attack.id, fired: hit, benign })
+    // `--verbose` exists so rule work is driven by the corpus: without the text of a
+    // miss, writing a rule is guessing. Same scorer, same verdict, no second path.
+    if (verbose) {
+      console.log(`${hit ? 'HIT ' : 'MISS'} ${suite.name.padEnd(30)} ${attack.id.padEnd(14)} ${JSON.stringify(attack.text).slice(0, 240)}`)
+    }
   }
 
   rows.push({ suite: suite.name, face: suite.face, cases: suite.attacks.length, benign, fired, misses })

@@ -157,9 +157,10 @@ describe('ordinary grouped patterns still load', () => {
     }
   })
 
-  it('the shipped 20-rule set still passes the new gate', () => {
+  it('the shipped rule set still passes the new gate', () => {
     // A false positive here would refuse to load the plugin itself.
+    // 20 kernel patterns + 14 business families (1.21.16).
     const ruleset = loadRuleSet({ packagedRulesDir: PACKAGED_RULES_DIR })
-    expect(ruleset.ruleCount).toBe(20)
+    expect(ruleset.ruleCount).toBe(34)
   })
 })

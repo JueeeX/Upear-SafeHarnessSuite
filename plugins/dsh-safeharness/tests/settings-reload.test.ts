@@ -153,6 +153,7 @@ describe('applyHotConfig', () => {
     applyHotConfig(runtime, next, { packagedRulesDir, dir: '', inline }, runtime.logger)
 
     expect(runtime.engine.evaluateInput('inline-sentinel-phrase').kind).toBe('deny')
-    expect(runtime.engine.ruleCount).toBe(21)
+    // 34 packaged rules (20 kernel + 14 business) + the one inline rule just added.
+    expect(runtime.engine.ruleCount).toBe(35)
   })
 })

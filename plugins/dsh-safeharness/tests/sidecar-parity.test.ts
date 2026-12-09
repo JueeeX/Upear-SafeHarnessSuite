@@ -13,7 +13,8 @@
  * @module
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
@@ -70,7 +71,15 @@ describe.skipIf(!available)('sidecar parity: built-in engine vs real Python engi
         timeoutMs: 5000,
       },
     })
-    const ruleset = loadRuleSet({ packagedRulesDir: join(pluginRoot, 'rules') })
+    // The parity claim is about the KERNEL PORT (`inform.yaml`), which the Python engine
+    // also carries. 1.21.16 added `business-cn.yaml`, which the Python side does not
+    // know — comparing full packaged sets would measure that difference, not the port.
+    // So this test loads a temp directory holding only the kernel files.
+    const kernelDir = mkdtempSync(join(tmpdir(), 'sh-kernel-'))
+    for (const file of ['inform.yaml', 'chains.yaml']) {
+      copyFileSync(join(pluginRoot, 'rules', file), join(kernelDir, file))
+    }
+    const ruleset = loadRuleSet({ packagedRulesDir: kernelDir })
     expect(ruleset.ruleCount).toBe(20)
     const client = new Sidecar({
       command: config.engine.command,

@@ -834,7 +834,8 @@ describe('§8.4 fault injection list (behaviour level)', () => {
     expect(result.error.problems.length).toBeGreaterThan(0)
     expect(result.error.message).toMatch(/rule loading failed/u)
     // And the previous (packaged) set is untouched by the failed attempt.
-    expect(rules().ruleCount).toBe(20)
+    // 34 = 20 kernel patterns + 14 business families (1.21.16).
+    expect(rules().ruleCount).toBe(34)
   })
 
   it('§8.4 read-only ledger directory: createLedger throws when required, degrades when not', async () => {
