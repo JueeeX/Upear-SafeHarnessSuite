@@ -85,7 +85,9 @@ describe('M4: hardened load gate leaves no partial wiring (R36)', () => {
     try {
       await apply(host.ctx as never, { preset: 'hardened', audit: { dir: tempDir() } })
       expect(host.services.has('safeharness')).toBe(true)
-      expect(host.tools.size).toBe(5)
+      // 7 since 1.21.12 added the two read-only diagnostics (`rules_check`,
+      // `judge_probe`); the M3 wiring test pins their exact names.
+      expect(host.tools.size).toBe(7)
     } finally {
       __setHostSurfaceProbeForTests(undefined)
     }

@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
 import { createFakeHost, readLedger, type FakeHost } from './helpers/fake-host.js'
 import { apply } from '../src/index.js'
-import { patrolTool, statusTool } from '../src/surface/tools.js'
+import { patrolTool, statusTool, rulesCheckTool, judgeProbeTool } from '../src/surface/tools.js'
 import { safeharnessCommand, type JudgeCommandTarget } from '../src/surface/commands.js'
 import type { JudgeResult } from '../src/judge/client.js'
 import type { PatrolReport } from '../src/patrol/index.js'
@@ -245,7 +245,15 @@ describe('composition root wiring', () => {
     const { host } = createFakeHost({ config: { preset: 'balanced' } })
     await apply(host.ctx as never, { preset: 'balanced', audit: { dir: tempDir() } })
     const names = [...host.tools.keys()].sort()
-    expect(names).toEqual(['safeharness_audit_query', 'safeharness_draft_rule', 'safeharness_patrol', 'safeharness_posture', 'safeharness_status'])
+    expect(names).toEqual([
+      'safeharness_audit_query',
+      'safeharness_draft_rule',
+      'safeharness_judge_probe',
+      'safeharness_patrol',
+      'safeharness_posture',
+      'safeharness_rules_check',
+      'safeharness_status',
+    ])
     expect(host.listeners.get('approval/request')?.length).toBe(1)
     const status = await invoke(host.tools.get('safeharness_status')?.definition)
     expect((status.seams as Record<string, boolean>).approval).toBe(true)
@@ -270,5 +278,59 @@ describe('composition root wiring', () => {
     const runtime = (host.services.get('safeharness') as { handle: { runtime: Runtime } }).handle.runtime
     const ledger = await readLedger(runtime)
     expect(ledger.some((record) => record.kind === 'patrol_report')).toBe(true)
+  })
+})
+
+describe('safeharness_rules_check and safeharness_judge_probe tools', () => {
+  it('safeharness_rules_check validates configured rules.dir without loading or modifying state', async () => {
+    const dir = tempDir()
+    const { runtime } = createFakeHost({ config: { preset: 'balanced', rules: { dir } } })
+    const value = await invoke(rulesCheckTool(runtime))
+    expect(value.ok).toBe(true)
+    expect(value.status).toBe('ok')
+    expect(value.source).toBe('rules.dir')
+    expect(value.applied).toBe(false)
+    expect(typeof value.ruleCount).toBe('number')
+  })
+
+  it('safeharness_rules_check reports missing and unconfigured directories cleanly', async () => {
+    const { runtime } = createFakeHost({ config: { preset: 'balanced', rules: { dir: '' } } })
+    const unconfigured = await invoke(rulesCheckTool(runtime))
+    expect(unconfigured.ok).toBe(false)
+    expect(unconfigured.status).toBe('not_configured')
+
+    const missing = await invoke(rulesCheckTool(runtime), { dir: join(tempDir(), 'nope') })
+    expect(missing.ok).toBe(false)
+    expect(missing.status).toBe('not_found')
+  })
+
+  it('safeharness_judge_probe probes the route and handles unavailable llm service', async () => {
+    const okJudge: JudgeCommandTarget = {
+      state: () => ({ enabled: true, scope: 'always', provider: 'od', model: 'deepseek-v4.1-flash', available: true }),
+      probe: async () => ({
+        status: 'ok',
+        verdict: 'allow',
+        blocked: false,
+        labels: {},
+        metrics: { duration_ms: 19 },
+      }),
+    }
+    const okRes = await invoke(judgeProbeTool(okJudge))
+    expect(okRes.ok).toBe(true)
+    expect(okRes.status).toBe('ok')
+    expect(okRes.route).toBe('od/deepseek-v4.1-flash')
+
+    let calls = 0
+    const noLlm: JudgeCommandTarget = {
+      state: () => ({ enabled: true, scope: 'always', provider: 'od', model: 'deepseek-v4.1-flash', available: false }),
+      probe: async () => {
+        calls += 1
+        throw new Error('should not be called')
+      },
+    }
+    const unavailRes = await invoke(judgeProbeTool(noLlm))
+    expect(unavailRes.ok).toBe(false)
+    expect(unavailRes.status).toBe('unavailable')
+    expect(calls).toBe(0)
   })
 })

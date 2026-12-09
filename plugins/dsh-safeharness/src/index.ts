@@ -34,7 +34,7 @@ import { installLlmHook, createJudgeFor, createDrafterFor, outputJudgeLimits } f
 import { installApprovalHook } from './hooks/approval.js'
 import { runPosture, enforceLoadTimePosture, type PostureProbe } from './posture/report.js'
 import { runPatrol, type PatrolProbe, type PatrolReport } from './patrol/index.js'
-import { statusTool, postureTool, auditQueryTool, patrolTool, draftRuleTool } from './surface/tools.js'
+import { statusTool, postureTool, auditQueryTool, patrolTool, draftRuleTool, rulesCheckTool, judgeProbeTool } from './surface/tools.js'
 import { registerPromptSection } from './surface/prompt.js'
 import { safeharnessCommand, JUDGE_PROBE_TEXT, type JudgeCommandTarget, type DraftCommandTarget, type DemoCommandTarget } from './surface/commands.js'
 import { DATASET_ENV, loadSuites, resolveDatasetDir, selectCases } from './demo/dataset.js'
@@ -621,12 +621,24 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     const draft = runtime.config.draft
     return { enabled: draft.enabled, maxChars: draft.maxChars, timeoutMs: draft.timeoutMs, maxTokens: draft.maxTokens }
   }
+  // The diagnostic probe reuses the output guard's own judge handle, so a green
+  // probe proves the configured provider/model/key really answer over the route
+  // the guard would use. Shared by both `safeharness_judge_probe` and `/safeharness judge probe`.
+  const judgeHandle = createJudgeFor(ctx, runtime)
+  const judgeTarget: JudgeCommandTarget = {
+    state: judgeFact,
+    // 1.21.0: same budget/effort as a real review; only the content cap differs,
+    // because the probe text is a fixed short string.
+    probe: () => judgeHandle.review(JUDGE_PROBE_TEXT, { ...outputJudgeLimits(runtime), maxChars: 512 }),
+  }
   for (const definition of [
     statusTool(runtime, startedAt, surface, hooks as unknown as Record<string, boolean>, facts),
     postureTool(posture),
     patrolTool(patrol),
     auditQueryTool(runtime),
     draftRuleTool(drafter, draftLimits),
+    rulesCheckTool(runtime),
+    judgeProbeTool(judgeTarget),
   ]) {
     ctx.tools.register(definition)
     handle.registeredTools.push(definition.name)
@@ -635,17 +647,6 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
   const commands = ctx.get('commands') as { register?: (definition: unknown) => () => void } | undefined
   if (commands !== undefined && typeof commands.register === 'function') {
     try {
-      // The diagnostic probe reuses the output guard's own judge handle, so a green
-      // `/safeharness judge probe` proves the configured provider/model/key really
-      // answer over the route the guard would use. Only status/verdict/latency are
-      // printed; the reviewed text and the credential are never surfaced.
-      const judgeHandle = createJudgeFor(ctx, runtime)
-      const judgeTarget: JudgeCommandTarget = {
-        state: judgeFact,
-        // 1.21.0: same budget/effort as a real review; only the content cap differs,
-        // because the probe text is a fixed short string.
-        probe: () => judgeHandle.review(JUDGE_PROBE_TEXT, { ...outputJudgeLimits(runtime), maxChars: 512 }),
-      }
       const draftTarget: DraftCommandTarget = {
         // Read live, so flipping `draft.enabled` in settings takes effect without a reload.
         get enabled() {

@@ -28,9 +28,29 @@ post: (text) => { followup(message) }      // this === undefined → this.send �
 **测试**：新增 2 条 fixture，`followup` / `whenIdle` 内部都触碰 `this`——
 一旦解绑就立刻失败，这类 bug 不会再靠真机发现。
 
+### 同一版本内追加：两个只读诊断工具
+
+这两项是在 1.21.12 打包前补进去的，因此**与上面的修复共用同一个版本号和同一份产物**
+（`1.21.12` 的 tgz 为此重打过一次：内容不同，版本号相同）。
+
+- **`safeharness_rules_check`**：用真实规则加载器 `tryLoadRuleSet` 校验一个规则目录
+  （packaged + `rules.dir` + `rules.inline`，与重载路径同一套优先级、同一道门），
+  **不加载、不改变**当前生效的规则集。默认校验 `rules.dir`；目录不存在是错误，不是空通过。
+  返回 `ruleCount` / `chainCount` / `rulesetHash`；非法时返回逐条 `problems`
+  （最多 10 条，其余计入 `truncated`）。
+  它与 `/safeharness rules check` 走同一个加载器、同一套判定，目前是**两处实现**（重复代码），
+  后续应合并成一份。
+- **`safeharness_judge_probe`**：对判官路由跑一次极小的连通性探针，复用的是
+  **输出面自己那一个判官句柄**（`createJudgeFor`），预算与思考档与真实复核一致，
+  只有内容上限不同——所以探针绿就意味着守卫实际用的 provider/model/凭据真的能答。
+  该工具与 `/safeharness judge probe` 共用装配根构建的同一个 `JudgeCommandTarget`。
+  只返回 `status` / `verdict` / `labels` / `metrics`，不返回被审文本，也不返回凭据。
+
+两个都是只读的（`isConcurrencySafe: true`），可随时调用。
+
 ### 测试
 
-- **69 文件 / 1122 用例**全绿，两道 `tsc` 0 错。
+- **69 文件 / 1125 用例**全绿，两道 `tsc` 0 错。
 
 ## 1.21.11 — 2026-12-08
 
