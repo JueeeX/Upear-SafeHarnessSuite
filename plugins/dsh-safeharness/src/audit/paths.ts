@@ -15,7 +15,10 @@
  * @module
  */
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
+
+/** Valid single-segment DSH profile directory identifier. */
+const PROFILE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/u
 
 /** Active ledger file name inside the resolved directory. */
 export const LEDGER_FILENAME = 'ledger.ndjson'
@@ -59,28 +62,67 @@ function expandHome(input: string): string {
 }
 
 /**
+ * Derive the active DSH profile name when a loader/config file path lives inside
+ * `<dshHome>/profiles/<name>/...`. Returns `undefined` for custom or unknown paths
+ * (and ignores `node_modules`).
+ */
+export function detectProfileNameFromPath(
+  configPath: string | undefined,
+  env?: LedgerPathEnv,
+): string | undefined {
+  if (typeof configPath !== 'string' || configPath.trim().length === 0) return undefined
+  const home = firstNonEmpty(env?.DSH_HOME, process.env.DSH_HOME) ?? join(homedir(), '.dsh')
+  const profilesRoot = resolve(expandHome(home), 'profiles')
+  const target = resolve(expandHome(configPath.trim()))
+  const normRoot = process.platform === 'win32' ? profilesRoot.toLowerCase() : profilesRoot
+  const normTarget = process.platform === 'win32' ? target.toLowerCase() : target
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`
+  if (!normTarget.startsWith(prefix)) return undefined
+  const rel = relative(profilesRoot, target)
+  const first = rel.split(/[\\/]+/u)[0]
+  if (first === undefined || first === '.' || first === '..' || first === 'node_modules') return undefined
+  return PROFILE_NAME_RE.test(first) ? first : undefined
+}
+
+/**
  * Compute the absolute directory the ledger writes into.
  *
- * @param configuredDir - `config.audit.dir` exactly as the operator supplied it
- *   (may be empty, relative, `~`-prefixed or absolute).
- * @param env - optional environment override; defaults to `process.env`. Pass a
- *   value in tests instead of mutating the real environment.
- * @returns absolute directory path. Never throws: bad input degrades to the
- *   `$DSH_HOME` default rather than taking the caller down (callers that require
- *   evidence call `createLedger` with `required: true` to fail closed).
+ * When `configuredDir` is empty and a valid `profileName` is supplied (1.22.0),
+ * each profile gets its own directory under `$DSH_HOME/safeharness/profiles/<name>/audit`
+ * so concurrent profiles do not fork one shared hash chain.
+ *
+ * @param configuredDir - `config.audit.dir` exactly as the operator supplied it.
+ * @param env - optional environment override; defaults to `process.env`.
+ * @param profileName - optional profile directory name derived from the host loader.
  */
-export function resolveLedgerDir(configuredDir: string, env?: LedgerPathEnv): string {
+export function resolveLedgerDir(
+  configuredDir: string,
+  env?: LedgerPathEnv,
+  profileName?: string,
+): string {
   const configured = typeof configuredDir === 'string' ? configuredDir.trim() : ''
   if (configured.length > 0) {
-    // `resolve` handles both absolute and relative input; a relative value is
-    // anchored at `process.cwd()`, which is what an operator typing `./evidence`
-    // means.
     return resolve(expandHome(configured))
   }
-  // An empty DSH_HOME is not a home: fall through to the next candidate instead of
-  // producing a cwd-relative `safeharness/audit` (which would write inside the repo).
   const home = firstNonEmpty(env?.DSH_HOME, process.env.DSH_HOME) ?? join(homedir(), '.dsh')
+  const profile = typeof profileName === 'string' ? profileName.trim() : ''
+  if (profile.length > 0 && profile !== '.' && profile !== '..' && profile !== 'node_modules' && PROFILE_NAME_RE.test(profile)) {
+    return join(expandHome(home), 'safeharness', 'profiles', profile, 'audit')
+  }
   return join(expandHome(home), 'safeharness', 'audit')
+}
+
+/**
+ * Compute the dedicated empty directory registered as the SafeHarness demo
+ * workspace (displayed as「测试」in DSH's sidebar, 1.23.0).
+ *
+ * Uses an ASCII directory name under `$DSH_HOME/safeharness/demo-workspace` so
+ * canonical `fs.realpath` comparisons stay consistent on Windows and demo
+ * conversations stay isolated from the operator's real repositories.
+ */
+export function resolveDemoWorkspaceDir(env?: LedgerPathEnv): string {
+  const home = firstNonEmpty(env?.DSH_HOME, process.env.DSH_HOME) ?? join(homedir(), '.dsh')
+  return resolve(join(expandHome(home), 'safeharness', 'demo-workspace'))
 }
 
 /**

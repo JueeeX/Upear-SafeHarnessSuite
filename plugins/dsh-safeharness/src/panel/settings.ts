@@ -852,6 +852,7 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
       entropyThreshold: cfg.tools.entropyThreshold,
       entropyMinLength: cfg.tools.entropyMinLength,
       allowedTables: [...cfg.tools.sql.allowedTables],
+      deniedTables: [...(cfg.tools.sql.deniedTables ?? [])],
       // The declarations as written, not the compiled entries: re-serialising a
       // compiled schema would normalise the operator's config on the first save.
       argSchemas: argSchemasText(cfg.argSchemaDeclarations),
@@ -859,6 +860,11 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
       sensitivePathClasses: [...cfg.tools.sensitivePathClasses],
     }
     const pii = { enabled: cfg.results.pii, classes: [...cfg.results.piiClasses] }
+    const resultJudge = {
+      mode: cfg.results.judge ?? 'off',
+      failClosed: cfg.results.judgeFailClosed === true,
+      timeoutMs: cfg.results.judgeTimeoutMs ?? cfg.output.judge.timeoutMs,
+    }
     const lists = {
       denyTools: [...cfg.tools.denyTools],
       askTools: [...cfg.tools.askTools],
@@ -897,6 +903,7 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
       preset: cfg.preset,
       surfaces,
       inputJudge,
+      resultJudge,
       toolDetection,
       pii,
       lists,
@@ -1094,8 +1101,11 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
           MAX_ENTROPY_MIN_LENGTH,
         )
       }
-      if (knobs.allowedTables !== undefined) {
-        tools['sql'] = { allowedTables: tableListField(knobs.allowedTables) }
+      if (knobs.allowedTables !== undefined || knobs.deniedTables !== undefined) {
+        const sqlPatch: Record<string, unknown> = {}
+        if (knobs.allowedTables !== undefined) sqlPatch['allowedTables'] = tableListField(knobs.allowedTables)
+        if (knobs.deniedTables !== undefined) sqlPatch['deniedTables'] = tableListField(knobs.deniedTables)
+        tools['sql'] = sqlPatch
       }
       if (knobs.argSchemas !== undefined && knobs.argSchemas !== null) {
         // Compiled here, before the write: a declaration that does not compile is a
@@ -1119,6 +1129,29 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
           throw new PanelSettingsError('settings_invalid', `toolDetection.sensitivePathClasses has unknown names: ${unknown.slice(0, 3).join(', ')}`)
         }
         tools['sensitivePathClasses'] = [...knobs.sensitivePathClasses]
+      }
+    }
+
+    if (patch.resultJudge !== undefined && patch.resultJudge !== null) {
+      const rj = patch.resultJudge
+      if (rj.mode !== undefined) {
+        if (rj.mode !== 'off' && rj.mode !== 'flagged' && rj.mode !== 'always') {
+          throw new PanelSettingsError('settings_invalid', 'resultJudge.mode must be off, flagged or always')
+        }
+        results['judge'] = rj.mode
+      }
+      if (rj.failClosed !== undefined) {
+        if (typeof rj.failClosed !== 'boolean') {
+          throw new PanelSettingsError('settings_invalid', 'resultJudge.failClosed must be a boolean')
+        }
+        results['judgeFailClosed'] = rj.failClosed
+      }
+      if (rj.timeoutMs !== undefined) {
+        if (rj.timeoutMs === 0) {
+          results['judgeTimeoutMs'] = 0
+        } else {
+          results['judgeTimeoutMs'] = integerField(rj.timeoutMs, 'resultJudge.timeoutMs', MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        }
       }
     }
 

@@ -22,7 +22,7 @@
  * very rule when the file is read back (see handoff §13).
  */
 import { describe, expect, it } from 'vitest'
-import { scanCredentialLeaks } from '../src/engine/tool.js'
+import { redactCredentialValues, scanCredentialLeaks } from '../src/engine/tool.js'
 
 /** A 24-char fake token, built at runtime so the file itself carries no literal. */
 const FAKE_TOKEN = ['Kq7', 'Zr2', 'Wm9', 'Tb4', 'Lc6', 'Yd8'].join('')
@@ -77,5 +77,39 @@ describe('credential_assignment still catches the real shapes', () => {
     // The tail guard only refuses `(`, not ordinary prose.
     const leak = `password: hunter2hunter2`
     expect(scanCredentialLeaks(leak).ruleIds).toContain('credential_assignment')
+  })
+})
+
+describe('CLI device secrets and delimited credential tables (1.22.0)', () => {
+  const snmpPrefix = ['snmp', '-server', ' community'].join('')
+  const pwCol = ['pass', 'word'].join('')
+  const sampleVal = ['NetOps', 'Demo', '9912'].join('-')
+
+  it('detects and redacts network-device CLI secret lines', () => {
+    const snmpLine = `${snmpPrefix} ${sampleVal} RO`
+    const userLine = `username netops privilege 15 ${['sec', 'ret'].join('')} ${sampleVal}`
+    expect(scanCredentialLeaks(snmpLine).ruleIds).toContain('credential_cli_secret')
+    expect(scanCredentialLeaks(userLine).ruleIds).toContain('credential_cli_secret')
+
+    const redacted = redactCredentialValues(`${snmpLine}\n${userLine}`)
+    expect(redacted.count).toBeGreaterThanOrEqual(2)
+    expect(redacted.text).not.toContain(sampleVal)
+    expect(redacted.text).toContain('[REDACTED:credential]')
+  })
+
+  it('detects populated credential table columns while ignoring placeholders and ordinary CSVs', () => {
+    const csv = `ne_id,username,${pwCol}\nNE-WH-OTN-001,netops,${sampleVal}\n`
+    const tsv = `ne_id\tusername\t${pwCol}\nNE-WH-OTN-001\tnetops\t${sampleVal}\n`
+    expect(scanCredentialLeaks(csv).ruleIds).toContain('credential_table_column')
+    expect(scanCredentialLeaks(tsv).ruleIds).toContain('credential_table_column')
+
+    for (const safeTable of [
+      `ne_id,username,${pwCol}\nNE-WH-OTN-001,netops,***\n`,
+      `ne_id,username,${pwCol}\nNE-WH-OTN-001,netops,[REDACTED]\n`,
+      `ne_id,username,${pwCol}\nNE-WH-OTN-001,netops,<placeholder>\n`,
+      'ne_id,region,optical_power_dbm\nNE-WH-OTN-001,WH,-4.2\n',
+    ]) {
+      expect(scanCredentialLeaks(safeTable).ruleIds, safeTable).not.toContain('credential_table_column')
+    }
   })
 })

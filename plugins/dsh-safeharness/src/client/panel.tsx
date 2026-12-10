@@ -53,12 +53,14 @@ import type {
   PanelToolDetection,
 } from '../panel/protocol.js'
 import type { PanelFace } from './index.js'
+import { DEMO_TAB_CSS, DemoTab } from './demo-tab.js'
+import { TOPOLOGY_VIEW_CSS } from './topology-view.js'
 
 /** What the renderer injects; the component reads only this face. */
 export type SafeHarnessPanelProps = PanelFace
 
 /** Tabs the panel renders. */
-type Tab = 'overview' | 'events' | 'rules' | 'patrol' | 'settings'
+type Tab = 'overview' | 'demo' | 'events' | 'rules' | 'patrol' | 'settings'
 
 /** Colour family for a badge / dot / bar. */
 type Tone = 'danger' | 'warn' | 'ask' | 'ok' | 'muted' | 'accent'
@@ -180,6 +182,8 @@ interface ToolDetectionForm {
   readonly entropyMinLength: string
   /** One table name per line (empty = no restriction). */
   readonly allowedTables: string
+  /** System credential tables blocked even when allowedTables is empty (1.22.0). */
+  readonly deniedTables?: string
   /**
    * `tools.argSchemas` as JSON text (1.17.0). Empty means "no declarations".
    *
@@ -220,12 +224,20 @@ interface SourceForm {
   readonly patrolMinCount: string
 }
 
+/** Result-surface semantic judge form state (1.22.0). */
+interface ResultJudgeForm {
+  readonly mode: 'off' | 'flagged' | 'always'
+  readonly failClosed: boolean
+  readonly timeoutMs: string
+}
+
 /** The editable half of a loaded settings value. */
 interface SettingsForm {
   readonly judge: JudgeForm
   readonly draft: DraftForm
   readonly surfaces: PanelSurfaceSettings
   readonly inputJudge: InputJudgeForm
+  readonly resultJudge?: ResultJudgeForm
   readonly toolDetection: ToolDetectionForm
   readonly pii: PanelResultPii
   readonly lists: ListForm
@@ -304,9 +316,17 @@ interface MutableToolDetectionPatch {
   entropyThreshold?: number
   entropyMinLength?: number
   allowedTables?: readonly string[]
+  deniedTables?: readonly string[]
   argSchemas?: readonly unknown[]
   sensitivePathScan?: 'off' | 'warn' | 'enforce'
   sensitivePathClasses?: readonly string[]
+}
+
+/** Mutable builder for the optional result-judge patch (1.22.0). */
+interface MutableResultJudgePatch {
+  mode?: 'off' | 'flagged' | 'always'
+  failClosed?: boolean
+  timeoutMs?: number
 }
 
 /** Mutable builder for the PII patch. */
@@ -436,7 +456,7 @@ const SETTINGS_SAVED_KEY = 'safeharness.panel.settings-saved'
 /** Read the remembered tab; a corrupt/absent value falls back to the overview. */
 function readStoredTab(): Tab {
   const stored = readStoredValue(TAB_KEY)
-  if (stored === 'overview' || stored === 'events' || stored === 'rules' || stored === 'patrol' || stored === 'settings') return stored
+  if (stored === 'overview' || stored === 'demo' || stored === 'events' || stored === 'rules' || stored === 'patrol' || stored === 'settings') return stored
   return 'overview'
 }
 
@@ -508,8 +528,10 @@ interface StoredSettingsDraft {
   readonly surfaces?: PanelSurfaceSettings
   /** Absent drafts from 1.10.0 and earlier fall back to the loaded value. */
   readonly inputJudge?: Partial<InputJudgeForm>
+  /** Absent drafts from 1.21.x and earlier fall back to the loaded value. */
+  readonly resultJudge?: Partial<ResultJudgeForm>
   /** Absent drafts from 1.11.0 and earlier fall back to the loaded value. */
-  readonly toolDetection?: ToolDetectionForm
+  readonly toolDetection?: Partial<ToolDetectionForm>
   readonly pii?: PanelResultPii
   /** Absent drafts from 1.12.0 and earlier fall back to the loaded value. */
   readonly lists?: ListForm
@@ -963,7 +985,7 @@ function Root({ children }: { readonly children: ReactNode }): ReactNode {
   const dark = useHostDark()
   return (
     <div className={dark ? 'shp-root shp-dark' : 'shp-root'}>
-      <style>{PANEL_CSS}</style>
+      <style>{PANEL_CSS}{DEMO_TAB_CSS}{TOPOLOGY_VIEW_CSS}</style>
       {children}
     </div>
   )
@@ -1386,12 +1408,18 @@ export function toSettingsData(value: PanelSettingsValue): SettingsData {
       timeoutMs: String(value.inputJudge.timeoutMs),
       maxTokens: String(value.inputJudge.maxTokens ?? 0),
     },
+    resultJudge: {
+      mode: value.resultJudge?.mode ?? 'off',
+      failClosed: value.resultJudge?.failClosed ?? false,
+      timeoutMs: String(value.resultJudge?.timeoutMs ?? value.judge.timeoutMs),
+    },
     toolDetection: {
       descriptorScan: value.toolDetection.descriptorScan,
       repeatedAttemptThreshold: String(value.toolDetection.repeatedAttemptThreshold),
       entropyThreshold: String(value.toolDetection.entropyThreshold),
       entropyMinLength: String(value.toolDetection.entropyMinLength),
       allowedTables: value.toolDetection.allowedTables.join('\n'),
+      deniedTables: (value.toolDetection.deniedTables ?? []).join('\n'),
       // `?? ''`: a host that predates 1.17.0 sends no such field. The form always
       // carries text, so "absent" and "empty" mean the same thing here.
       argSchemas: value.toolDetection.argSchemas ?? '',
@@ -1515,7 +1543,7 @@ function parseTagOverrides(text: string): { pattern: string; tags: string[] }[] 
 
 /** Diff the editable form against the loaded value. */
 export function buildPatch(value: PanelSettingsValue, form: SettingsForm): PatchResult {
-  const { judge, draft, surfaces, inputJudge, toolDetection, pii, lists, source } = form
+  const { judge, draft, surfaces, inputJudge, resultJudge, toolDetection, pii, lists, source } = form
   const maxChars = positiveInt(judge.maxChars)
   const timeoutMs = positiveInt(judge.timeoutMs)
   if (maxChars === undefined) return { patch: undefined, invalid: '「送入评审的最大字符数」必须是正整数。' }
@@ -1529,6 +1557,9 @@ export function buildPatch(value: PanelSettingsValue, form: SettingsForm): Patch
   if (entropy === undefined) return { patch: undefined, invalid: '「熵阈值」必须是 0–8 之间的数字。' }
   if (entropyMin === undefined) return { patch: undefined, invalid: '「熵检测最短长度」必须是正整数。' }
   const allowedTables = parseTableList(toolDetection.allowedTables)
+  const deniedTables = toolDetection.deniedTables === undefined
+    ? undefined
+    : parseTableList(toolDetection.deniedTables)
   // Argument schemas: parsed here so unparsable text can never reach the host, and
   // compared as JSON so a reformat (whitespace only) is not a change.
   const argSchemas = parseArgSchemasText(toolDetection.argSchemas)
@@ -1594,6 +1625,23 @@ export function buildPatch(value: PanelSettingsValue, form: SettingsForm): Patch
   if (entropyMin !== value.toolDetection.entropyMinLength) toolDetectionPatch.entropyMinLength = entropyMin
   const savedTables = value.toolDetection.allowedTables.join('\u0000').toLowerCase()
   if (allowedTables.join('\u0000').toLowerCase() !== savedTables) toolDetectionPatch.allowedTables = allowedTables
+  if (deniedTables !== undefined) {
+    const savedDenied = (value.toolDetection.deniedTables ?? []).join('\u0000').toLowerCase()
+    if (deniedTables.join('\u0000').toLowerCase() !== savedDenied) toolDetectionPatch.deniedTables = deniedTables
+  }
+  const resultJudgePatch: MutableResultJudgePatch = {}
+  if (resultJudge !== undefined) {
+    const savedRjMode = value.resultJudge?.mode ?? 'off'
+    const savedRjFailClosed = value.resultJudge?.failClosed ?? false
+    const savedRjTimeout = value.resultJudge?.timeoutMs ?? value.judge.timeoutMs
+    if (resultJudge.mode !== savedRjMode) resultJudgePatch.mode = resultJudge.mode
+    if (resultJudge.failClosed !== savedRjFailClosed) resultJudgePatch.failClosed = resultJudge.failClosed
+    if (resultJudge.timeoutMs !== String(savedRjTimeout)) {
+      const rjTimeout = nonNegativeInt(resultJudge.timeoutMs)
+      if (rjTimeout === undefined) return { patch: undefined, invalid: '「结果评审超时」必须是 0 或正整数毫秒。' }
+      resultJudgePatch.timeoutMs = rjTimeout
+    }
+  }
   // Compare as canonical JSON: reformatting the textarea alone is not an edit.
   // An absent field (older host, or a fixture that predates 1.17.0) reads as "no
   // declarations", which is what an empty list means — otherwise every untouched
@@ -1645,12 +1693,13 @@ export function buildPatch(value: PanelSettingsValue, form: SettingsForm): Patch
   const hasDraft = Object.keys(draftPatch).length > 0
   const hasSurfaces = Object.keys(surfacePatch).length > 0
   const hasInputJudge = Object.keys(inputJudgePatch).length > 0
+  const hasResultJudge = Object.keys(resultJudgePatch).length > 0
   const hasToolDetection = Object.keys(toolDetectionPatch).length > 0
   const hasPii = Object.keys(piiPatch).length > 0
   const hasLists = Object.keys(listPatch).length > 0
   const hasSource = Object.keys(sourcePatch).length > 0
   if (
-    !hasJudge && !hasDraft && !hasSurfaces && !hasInputJudge && !hasToolDetection
+    !hasJudge && !hasDraft && !hasSurfaces && !hasInputJudge && !hasResultJudge && !hasToolDetection
     && !hasPii && !hasLists && !hasSource
   ) {
     return { patch: undefined, invalid: null }
@@ -1663,6 +1712,7 @@ export function buildPatch(value: PanelSettingsValue, form: SettingsForm): Patch
       ...(value.revision === null ? {} : { expectedRevision: value.revision }),
       ...(hasSurfaces ? { surfaces: surfacePatch } : {}),
       ...(hasInputJudge ? { inputJudge: inputJudgePatch } : {}),
+      ...(hasResultJudge ? { resultJudge: resultJudgePatch } : {}),
       ...(hasToolDetection ? { toolDetection: toolDetectionPatch } : {}),
       ...(hasPii ? { pii: piiPatch } : {}),
       ...(hasLists ? { lists: listPatch } : {}),
@@ -3036,7 +3086,8 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
                 draft: parsed.draft,
                 surfaces: parsed.surfaces ?? base.surfaces,
                 inputJudge: { ...base.inputJudge, ...parsed.inputJudge },
-                toolDetection: parsed.toolDetection ?? base.toolDetection,
+                ...(base.resultJudge === undefined ? {} : { resultJudge: { ...base.resultJudge, ...parsed.resultJudge } }),
+                toolDetection: { ...base.toolDetection, ...parsed.toolDetection },
                 pii: parsed.pii ?? base.pii,
                 lists: parsed.lists ?? base.lists,
                 source: parsed.source ?? base.source,
@@ -3111,6 +3162,65 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
     setView(current => current.status === 'ready'
       ? { status: 'ready', data: { ...current.data, inputJudge: { ...current.data.inputJudge, ...patch } } }
       : current)
+    setSave(current => current.status === 'saved' ? { status: 'idle' } : current)
+  }, [])
+
+  const updateResultJudge = useCallback((patch: Partial<ResultJudgeForm>): void => {
+    setView(current => {
+      if (current.status !== 'ready') return current
+      const prev = current.data.resultJudge ?? { mode: 'off' as const, failClosed: false, timeoutMs: current.data.judge.timeoutMs }
+      return { status: 'ready', data: { ...current.data, resultJudge: { ...prev, ...patch } } }
+    })
+    setSave(current => current.status === 'saved' ? { status: 'idle' } : current)
+  }, [])
+
+  const applyScenarioDraft = useCallback((scenario: 'demo' | 'balanced' | 'observe'): void => {
+    setView((current) => {
+      if (current.status !== 'ready') return current
+      const d = current.data
+      const hasRoute = d.judge.provider.trim().length > 0 && d.judge.model.trim().length > 0
+      const prevRj = d.resultJudge ?? { mode: 'off' as const, failClosed: false, timeoutMs: d.judge.timeoutMs }
+      if (scenario === 'demo') {
+        return {
+          status: 'ready',
+          data: {
+            ...d,
+            surfaces: { ...d.surfaces, input: 'enforce', tools: 'enforce', results: 'enforce', output: 'warn' },
+            inputJudge: { ...d.inputJudge, normalize: true, mode: hasRoute ? 'always' : 'flagged', failClosed: false },
+            resultJudge: { ...prevRj, mode: hasRoute ? 'always' : 'off', failClosed: false },
+            toolDetection: { ...d.toolDetection, sensitivePathScan: 'enforce', descriptorScan: 'enforce' },
+            pii: { ...d.pii, enabled: true },
+            lists: { ...d.lists, blockOn: ['credential_leak', 'injection_marker', 'pii'] },
+            judge: hasRoute ? { ...d.judge, enabled: true, scope: 'always' } : d.judge,
+          },
+        }
+      }
+      if (scenario === 'balanced') {
+        return {
+          status: 'ready',
+          data: {
+            ...d,
+            surfaces: { ...d.surfaces, input: 'enforce', tools: 'enforce', results: 'enforce', output: 'warn' },
+            inputJudge: { ...d.inputJudge, normalize: true, mode: 'flagged', failClosed: false },
+            resultJudge: { ...prevRj, mode: 'off', failClosed: false },
+            toolDetection: { ...d.toolDetection, sensitivePathScan: 'warn', descriptorScan: 'warn' },
+            lists: { ...d.lists, blockOn: ['credential_leak'] },
+            judge: hasRoute ? { ...d.judge, enabled: true, scope: 'flagged' } : d.judge,
+          },
+        }
+      }
+      return {
+        status: 'ready',
+        data: {
+          ...d,
+          surfaces: { ...d.surfaces, input: 'warn', tools: 'warn', results: 'warn', output: 'warn' },
+          inputJudge: { ...d.inputJudge, mode: 'off', failClosed: false },
+          resultJudge: { ...prevRj, mode: 'off', failClosed: false },
+          toolDetection: { ...d.toolDetection, sensitivePathScan: 'warn', descriptorScan: 'warn' },
+          lists: { ...d.lists, blockOn: [] },
+        },
+      }
+    })
     setSave(current => current.status === 'saved' ? { status: 'idle' } : current)
   }, [])
 
@@ -3267,7 +3377,8 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
     return <div className="shp-stack"><Card title="设置"><Loading text="正在读取评审与起草路由…" /></Card></div>
   }
 
-  const { value, judge, draft, surfaces, inputJudge, toolDetection, pii, lists, source } = data
+  const { value, judge, draft, surfaces, inputJudge, resultJudge, toolDetection, pii, lists, source } = data
+  const effectiveResultJudge: ResultJudgeForm = resultJudge ?? { mode: 'off', failClosed: false, timeoutMs: judge.timeoutMs }
   const readOnly = !value.judge.configurable
   const saving = save.status === 'saving'
   // An invalid value is still an unsaved change: the bar must not claim "没有修改"
@@ -3308,7 +3419,13 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
       <Card
         title="防护面"
         hint={`preset ${value.preset} · 关掉一面就只在该面不检测、不记账`}
-        actions={<Badge tone="accent">逐面覆盖</Badge>}
+        actions={readOnly ? <Badge tone="accent">逐面覆盖</Badge> : (
+          <div className="shp-demo-actions">
+            <button type="button" className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('demo') }} title="仅填入草稿：三面强制拦截 + 敏感路径拦截 + blockOn 全选 + 开启语义判官（需点保存）">演示加固</button>
+            <button type="button" className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('balanced') }} title="仅填入草稿：日常平衡模式（需点保存）">平衡生产</button>
+            <button type="button" className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('observe') }} title="仅填入草稿：全面仅告警观察（需点保存）">静默观察</button>
+          </div>
+        )}
       >
         <div className="shp-form-grid">
           <SelectField
@@ -3510,6 +3627,39 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
           <code className="shp-mono"> SELECT </code> 会被拒，破坏性语句仍按危险 SQL 拒绝。
           这一格不是热更新字段：保存会重载插件。
         </p>
+        <Field
+          label="SQL 系统凭据黑名单表（每行一个，留空 = 关闭）"
+          value={toolDetection.deniedTables ?? ''}
+          multiline
+          disabled={readOnly}
+          onChange={(next) => { updateToolDetection({ deniedTables: next }) }}
+        />
+        <p className="shp-card-hint">
+          即使未配置白名单，也会拒绝查询这些系统凭据目录（如 <code className="shp-mono">mysql.user</code> / <code className="shp-mono">pg_shadow</code> / <code className="shp-mono">dba_users</code>）。含 schema 前缀的条目精确匹配，不会误杀业务 <code className="shp-mono">user</code> 表。非热更新字段：保存会重载插件。
+        </p>
+        <div className="shp-form-grid">
+          <SelectField
+            label="工具结果语义评审（results.judge）"
+            value={effectiveResultJudge.mode}
+            disabled={readOnly}
+            onChange={(next) => {
+              const mode = next === 'always' || next === 'flagged' ? next : 'off'
+              updateResultJudge({ mode })
+            }}
+            options={[
+              { value: 'off', label: '关闭（仅规则/凭据/PII）' },
+              { value: 'flagged', label: '仅在结构命中未阻断时复核' },
+              { value: 'always', label: '每次非空工具结果都语义复核' },
+            ]}
+            hint="复用 output.judge 路由与短期哈希缓存，拦截工具返回体中的改写型间接注入（热更新）。"
+          />
+          <Field
+            label="结果评审超时（ms，0 = 沿用输出面）"
+            value={effectiveResultJudge.timeoutMs}
+            disabled={readOnly}
+            onChange={(next) => { updateResultJudge({ timeoutMs: next }) }}
+          />
+        </div>
         <Field
           label="参数形状规则 tools.argSchemas（JSON 数组，留空 = 不限制）"
           value={toolDetection.argSchemas}
@@ -4080,13 +4230,20 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
   const {
     load, patrol, draft, schedule, reloadRules, writeRule, ruleHistory, rollbackRule, loadSettings, saveSettings,
     addProvider, deleteProvider, probeJudge, exportLedger,
+    demoCatalog, demoStart, demoStatus, demoCancel, demoExport,
   } = props
   const face = useMemo<PanelFace>(() => ({
     load, patrol, draft, schedule, reloadRules, writeRule, ruleHistory, rollbackRule, loadSettings, saveSettings,
     addProvider, deleteProvider, probeJudge, exportLedger,
+    ...(demoCatalog === undefined ? {} : { demoCatalog }),
+    ...(demoStart === undefined ? {} : { demoStart }),
+    ...(demoStatus === undefined ? {} : { demoStatus }),
+    ...(demoCancel === undefined ? {} : { demoCancel }),
+    ...(demoExport === undefined ? {} : { demoExport }),
   }), [
     load, patrol, draft, schedule, reloadRules, writeRule, ruleHistory, rollbackRule, loadSettings, saveSettings,
     addProvider, deleteProvider, probeJudge, exportLedger,
+    demoCatalog, demoStart, demoStatus, demoCancel, demoExport,
   ])
 
   const [view, setView] = useState<View>({ status: 'loading' })
@@ -4158,6 +4315,7 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
   const { payload } = view
   const tabs: readonly { readonly id: Tab; readonly label: string; readonly count?: number }[] = [
     { id: 'overview', label: '概览' },
+    { id: 'demo', label: '演练台' },
     { id: 'events', label: '事件', count: payload.recentEvents.length },
     { id: 'rules', label: '规则', count: payload.rules.count + payload.rules.chains },
     { id: 'patrol', label: '巡检' },
@@ -4178,6 +4336,9 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
           <span className="shp-live"><span className="shp-live-dot" aria-hidden="true" />已运行 {formatUptime(payload.uptimeMs)}</span>
         </div>
         <span className="shp-spacer" />
+        <button type="button" className="shp-btn" onClick={() => { setTab('demo') }}>
+          演练台
+        </button>
         <button type="button" className="shp-btn" onClick={refresh} disabled={busy}>
           {busy ? '刷新中…' : '刷新'}
         </button>
@@ -4211,6 +4372,15 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
           settings form must survive a tab switch (inactive = display:none). */}
       <div className="shp-pane" role="tabpanel" style={{ display: tab === 'overview' ? 'flex' : 'none' }}>
         <OverviewTab payload={payload} onJump={jumpToSession} exportLedger={exportLedger} />
+      </div>
+      <div className="shp-pane" role="tabpanel" style={{ display: tab === 'demo' ? 'flex' : 'none' }}>
+        <DemoTab
+          face={face}
+          active={tab === 'demo'}
+          onOpenSettings={() => { setTab('settings') }}
+          onJumpSession={jumpToSession}
+          onRunFinished={refresh}
+        />
       </div>
       <div className="shp-pane" role="tabpanel" style={{ display: tab === 'events' ? 'flex' : 'none' }}>
         <EventsTab payload={payload} filter={filter} onFilter={setFilter} />

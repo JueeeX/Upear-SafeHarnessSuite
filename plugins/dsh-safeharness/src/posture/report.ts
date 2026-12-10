@@ -20,6 +20,7 @@ export interface PostureProbe {
   sandbox?(): PostureEnv['sandbox']
   approvalPolicy?(): 'ask' | 'never' | undefined
   hmrEnabled?(): boolean | undefined
+  hmrMode?(): 'active' | 'config-only' | 'off' | undefined
   /** DSH package versions that disagree with our pinned peers (empty = match). */
   versionMismatch?(): readonly string[]
   /** Configured input engine and its live status. */
@@ -47,20 +48,29 @@ async function collectEnv(runtime: Runtime, probe: PostureProbe): Promise<Postur
 
   const ledgerStats = runtime.ledger.stats
   let chainOk = true
+  let chainStatus: 'ok' | 'forked' | 'corrupted' | undefined
+  let chainForks: number | undefined
+  let chainLeaves: number | undefined
   try {
     // Verification is bounded: the last few hundred records are enough to prove
     // the chain is intact without reading a 64 MB file.
     const verification = await runtime.ledger.verifyChain(200)
     chainOk = verification.ok
+    chainStatus = verification.status
+    chainForks = verification.forks
+    chainLeaves = verification.leaves
   } catch (error) {
     runtime.internalError('posture:ledger_chain', error)
     chainOk = false
+    chainStatus = 'corrupted'
   }
 
+  const hmrMode = safe('hmrMode', probe.hmrMode)
   const env: PostureEnv = {
     sandbox: safe('sandbox', probe.sandbox),
     approvalPolicy: safe('approval', probe.approvalPolicy),
     hmrEnabled: safe('hmr', probe.hmrEnabled),
+    ...(hmrMode === undefined ? {} : { hmrMode }),
     versionMismatch: safe('version', probe.versionMismatch),
     engine: safe('engine', probe.engine),
     rules: {
@@ -71,6 +81,9 @@ async function collectEnv(runtime: Runtime, probe: PostureProbe): Promise<Postur
     ledger: {
       writable: ledgerStats.writable && ledgerStats.enabled,
       chainOk,
+      ...(chainStatus === undefined ? {} : { chainStatus }),
+      ...(chainForks === undefined ? {} : { chainForks }),
+      ...(chainLeaves === undefined ? {} : { chainLeaves }),
       ...(ledgerStats.lastWriteAt === undefined ? {} : { lastWriteAt: ledgerStats.lastWriteAt }),
     },
   }

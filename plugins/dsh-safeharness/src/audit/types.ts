@@ -125,12 +125,21 @@ export interface AuditQuery {
   readonly kind?: AuditKind
 }
 
+/** Coarse classification of hash-chain verification (1.22.0). */
+export type ChainStatus = 'ok' | 'forked' | 'corrupted'
+
 /** Chain verification result. */
 export interface ChainVerification {
   readonly ok: boolean
+  /** Distinguishes a healthy linear chain from concurrent multi-writer forks and actual tampering. */
+  readonly status?: ChainStatus
   readonly checked: number
-  /** Sequence of the first record whose chain link does not verify. */
+  /** Sequence of the first record whose chain link does not verify (or diverges). */
   readonly brokenAt?: number
+  /** Number of parent records with more than one child (present when `status === 'forked'`). */
+  readonly forks?: number
+  /** Number of active branch tails observed (present when `status === 'forked'`). */
+  readonly leaves?: number
 }
 
 /** The ledger surface hooks and tools use. */

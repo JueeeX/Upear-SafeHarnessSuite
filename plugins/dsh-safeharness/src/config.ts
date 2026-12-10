@@ -203,11 +203,11 @@ export interface SafeHarnessConfig {
      */
     sqlScan?: SqlScanScope
     /**
-     * SQL table allowlist for scanned arguments (kernel `SqlGuardPolicy`). Empty
-     * means "no table restriction"; any non-empty list denies a read that touches
-     * a table the list does not name.
+     * SQL table policy for scanned arguments. `allowedTables` (empty = unrestricted)
+     * mirrors kernel `SqlGuardPolicy`; `deniedTables` (1.22.0) blocks well-known
+     * database credential catalogs even when no allowlist is configured.
      */
-    sql?: { allowedTables?: string[] }
+    sql?: { allowedTables?: string[]; deniedTables?: string[] }
     /**
      * Tool-descriptor injection scan (kernel `mcp_guard`): `off`, `warn` (record
      * the hit and run the call) or `enforce` (deny the call).
@@ -253,6 +253,12 @@ export interface SafeHarnessConfig {
     pii?: boolean
     /** Enabled PII classes; absent means every class (see `PII_CLASS_NAMES`). */
     piiClasses?: string[]
+    /** Optional result-surface semantic judge: off (default), flagged, or always (1.22.0). */
+    judge?: InputJudgeScope
+    /** Treat an unusable result-judge verdict as an injection_marker finding (1.22.0). */
+    judgeFailClosed?: boolean
+    /** Wall-clock deadline for one result-judge call in ms; 0 reuses output.judge.timeoutMs (1.22.0). */
+    judgeTimeoutMs?: number
   }
   output?: {
     mode?: OutputMode
@@ -458,7 +464,9 @@ export const Config = z.object({
     sql: z.object({
       allowedTables: keepAbsent(z.array(z.string()))
         .description('SQL table allowlist for scanned arguments; empty means no restriction.'),
-    }).description('SQL table allowlist (kernel SqlGuardPolicy).'),
+      deniedTables: keepAbsent(z.array(z.string()))
+        .description('SQL table denylist for scanned arguments (defaults to system credential catalogs).'),
+    }).description('SQL table policy (allowlist and credential-catalog denylist).'),
     descriptorScan: z.union(['off', 'warn', 'enforce'] as const).volatile()
       .description('Tool-descriptor injection scan: off, warn-only (default) or deny the call.'),
     repeatedAttemptThreshold: z.number().min(0).step(1).volatile()
@@ -486,6 +494,12 @@ export const Config = z.object({
     pii: z.boolean().volatile().description('Scan tool results for the kernel PII classes.'),
     piiClasses: keepAbsent(z.array(z.string())).volatile()
       .description('Enabled PII classes; absent means every class.'),
+    judge: z.union(['off', 'flagged', 'always'] as const).volatile()
+      .description('Optional result-surface semantic judge for indirect injection: off (default), flagged, or always.'),
+    judgeFailClosed: z.boolean().volatile()
+      .description('Flag tool results when the result semantic judge returns no usable verdict.'),
+    judgeTimeoutMs: z.number().min(0).step(1).volatile()
+      .description('Result judge deadline in ms; 0 reuses output.judge.timeoutMs.'),
   }).description('Tool result guard (post-execute).'),
 
   output: z.object({
@@ -576,6 +590,22 @@ export const Config = z.object({
 /** One posture finding's severity vocabulary (mirrors the Python patrol). */
 export type { PostureSeverity } from './engine/types.js'
 
+/**
+ * Built-in system credential catalogs blocked by default in scanned SQL tool
+ * arguments (1.22.0). Dotted entries match schema-qualified names exactly so an
+ * ordinary application `user` table is never flagged; bare entries match with
+ * or without a schema prefix (e.g. `pg_catalog.pg_shadow`). Operators may
+ * override or set `tools.sql.deniedTables: []` to disable.
+ */
+export const DEFAULT_DENIED_SQL_TABLES: readonly string[] = [
+  'mysql.user',
+  'pg_shadow',
+  'pg_authid',
+  'dba_users',
+  'sys.sql_logins',
+  'information_schema.user_privileges',
+]
+
 /** Fully resolved config: every field present, deep-frozen, safe to share. */
 export interface ResolvedConfig {
   readonly preset: PresetId
@@ -623,8 +653,8 @@ export interface ResolvedConfig {
     readonly maxArgsBytes: number
     /** Dangerous-SQL scan scope (R42); see {@link SqlScanScope}. */
     readonly sqlScan: SqlScanScope
-    /** SQL table allowlist; empty means no restriction (kernel `SqlGuardPolicy`). */
-    readonly sql: { readonly allowedTables: readonly string[] }
+    /** SQL table policy: allowlist (empty = unrestricted) and credential-catalog denylist. */
+    readonly sql: { readonly allowedTables: readonly string[]; readonly deniedTables?: readonly string[] }
     /** Tool-descriptor injection scan; see {@link DescriptorScanScope}. */
     readonly descriptorScan: DescriptorScanScope
     /** Failed-attempt threshold per tool per session; 0 disables. */
@@ -653,6 +683,12 @@ export interface ResolvedConfig {
     readonly pii: boolean
     /** Enabled PII class names (kernel `memory/sanitizer.py` vocabulary). */
     readonly piiClasses: readonly string[]
+    /** Optional result-surface semantic judge scope (1.22.0). */
+    readonly judge?: InputJudgeScope
+    /** Whether unusable result-judge verdicts count as injection_marker findings (1.22.0). */
+    readonly judgeFailClosed?: boolean
+    /** Resolved wall-clock budget for one result-judge call, in ms (1.22.0). */
+    readonly judgeTimeoutMs?: number
   }
   readonly output: {
     readonly mode: OutputMode
@@ -824,7 +860,7 @@ const BASE_DEFAULTS: SafeHarnessConfig & Record<string, unknown> = {
     // 1.12.0: kernel parity — empty allowlist means "no table restriction", the
     // descriptor scan warns (as the kernel's mcp_guard does by default), and both
     // trajectory thresholds stay off until an operator sets them.
-    sql: { allowedTables: [] },
+    sql: { allowedTables: [], deniedTables: [...DEFAULT_DENIED_SQL_TABLES] },
     descriptorScan: 'warn',
     repeatedAttemptThreshold: 0,
     entropyThreshold: 0,
@@ -848,6 +884,9 @@ const BASE_DEFAULTS: SafeHarnessConfig & Record<string, unknown> = {
     // a kernel-class finding is evidence, not a verdict.
     pii: true,
     piiClasses: [...PII_CLASS_NAMES],
+    judge: 'off',
+    judgeFailClosed: false,
+    judgeTimeoutMs: 0,
   },
   output: {
     mode: 'warn',
@@ -1181,6 +1220,8 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
   const outputJudgeTimeoutMs = positive(judge.timeoutMs, 'output.judge.timeoutMs', problems, 4000)
   const inputJudgeTimeoutMs = nonNegative(input.judgeTimeoutMs, 'input.judgeTimeoutMs', problems, 0, { integer: true })
     || outputJudgeTimeoutMs
+  const resultJudgeTimeoutMs = nonNegative(results.judgeTimeoutMs, 'results.judgeTimeoutMs', problems, 0, { integer: true })
+    || outputJudgeTimeoutMs
   // 1.21.0, resolved the same way: `0` means "inherit", and the fallback lives here so
   // the hooks never have to decide what an unset budget means.
   const judgeBudgets = resolveJudgeBudgets(judge.maxTokens, input.judgeMaxTokens, problems)
@@ -1217,7 +1258,14 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
       denyTags: stringList(tools.denyTags, 'tools.denyTags', problems),
       maxArgsBytes: positive(tools.maxArgsBytes, 'tools.maxArgsBytes', problems, 65536),
       sqlScan: oneOf(tools.sqlScan ?? 'execution', ['execution', 'all'] as const, 'tools.sqlScan', problems),
-      sql: { allowedTables: stringList(sql.allowedTables, 'tools.sql.allowedTables', problems) },
+      sql: {
+        allowedTables: stringList(sql.allowedTables, 'tools.sql.allowedTables', problems),
+        deniedTables: stringList(
+          sql.deniedTables === undefined ? DEFAULT_DENIED_SQL_TABLES : sql.deniedTables,
+          'tools.sql.deniedTables',
+          problems,
+        ),
+      },
       descriptorScan: oneOf(tools.descriptorScan ?? 'warn', ['off', 'warn', 'enforce'] as const, 'tools.descriptorScan', problems),
       repeatedAttemptThreshold: nonNegative(
         tools.repeatedAttemptThreshold,
@@ -1244,6 +1292,9 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
       blockOn: codeList(results.blockOn, 'results.blockOn', RESULT_CATEGORIES, problems),
       pii: typeof results.pii === 'boolean' ? results.pii : true,
       piiClasses: codeList(results.piiClasses, 'results.piiClasses', PII_CLASS_NAMES, problems),
+      judge: oneOf(results.judge ?? 'off', ['off', 'flagged', 'always'] as const, 'results.judge', problems),
+      judgeFailClosed: typeof results.judgeFailClosed === 'boolean' ? results.judgeFailClosed : false,
+      judgeTimeoutMs: resultJudgeTimeoutMs,
     },
     output: {
       mode: oneOf(output.mode, ['off', 'warn', 'enforce-buffer'] as const, 'output.mode', problems),

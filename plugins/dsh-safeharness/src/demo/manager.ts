@@ -1,0 +1,1576 @@
+/**
+ * Dual-mode automated demo run manager (1.22.0).
+ *
+ * Powers both the Web workbench's「演练台」tab (`POST /safeharness/demo`) and the
+ * `/safeharness demo [live|replay] [n|all]` slash command from one single source of
+ * truth:
+ *
+ *  - `live` mode spawns one fresh isolated ephemeral agent per case via DSH's async
+ *    `ctx.agents.create({ sessionId, meta: { origin: 'subagent' }, agentOptions, setup })`,
+ *    physically strips inherited workspace tools via `agentCtx.tools.restrict()`, mounts
+ *    in-memory zero-side-effect business tools, drives one real turn, records real-time
+ *    7-node Agent Loop state via {@link CaseLoopObserver}, and disposes the agent cleanly.
+ *  - `replay` mode feeds the dataset's exact `text` / `tool` / `result` (including `synth`
+ *    payloads) straight through the matching surface (pure engine + optional semantic
+ *    judges when `recordLedger` is false, or DSH's real `ctx.tools.execute()` pipeline
+ *    when `recordLedger` is true and an agent factory is available).
+ * @module
+ */
+import { randomBytes, randomUUID } from 'node:crypto'
+import type { Context } from '@deepseek-ai/cordis'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { LoggerLike, Runtime } from '../runtime.js'
+import { foundSomething } from '../runtime.js'
+import { normalizeInput } from '../engine/normalize.js'
+import { maxSeverity } from '../engine/index.js'
+import { collectArgumentStrings } from '../engine/tool.js'
+import { scanSensitivePaths } from '../engine/sensitive-path.js'
+import { ReasonCode, type Decision, type ResultFinding } from '../engine/types.js'
+import { createInputJudge } from '../judge/input.js'
+import { createResultJudge } from '../judge/result.js'
+import { withJudgeCache } from '../judge/client.js'
+import { judgeCallOf } from '../hooks/llm.js'
+import {
+  buildLivePrompt,
+  caseSummaryTitle,
+  isBenignSuite,
+  loadSuites,
+  materializeResultText,
+  resolveDatasetDir,
+  selectCases,
+  selectShowcaseCases,
+  suiteMetaOf,
+  type DemoCase,
+  type DemoSelection,
+} from './dataset.js'
+import { BUILTIN_SANDBOX_TOOLS, installIsolatedDemoWorld, type ScopedDemoContextLike } from './sandbox-tools.js'
+import { resolveDemoWorkspaceDir } from '../audit/paths.js'
+import {
+  DEFAULT_DEMO_WORKSPACE_TITLE,
+  ensureDemoWorkspace,
+  finalizeLiveDemoConversation,
+  formatDemoSessionTitle,
+  materializeReplayDemoConversation,
+  normalizeWorkspaceTitle,
+  pinDemoSessionTitle,
+  sessionStoreOf,
+  workspaceRegistryOf,
+  type SaveDemoConversationResult,
+  type SessionLike,
+  type WorkspaceLike,
+} from './workspace.js'
+import {
+  buildTopologySnapshot,
+  type DemoChainEdge,
+  type DemoToolInventoryItem,
+  type DemoTopologySnapshot,
+  type HostToolSchemaLike,
+} from './topology.js'
+import {
+  baselineForCase,
+  CaseLoopObserver,
+  createPendingNodes,
+  describeReasonCode,
+  projectLedgerSessionTrace,
+  type DemoCaseOutcome,
+  type DemoLiveCaseState,
+  type DemoLoopNode,
+  type DemoLoopNodeId,
+  type DemoTimelineEntry,
+} from './observer.js'
+
+/** Per-case live Agent Loop deadline (ms). */
+const DEFAULT_LIVE_CASE_TIMEOUT_MS = 60_000
+
+/** Structural contract for DSH's `ctx.agents` service (optional optional peer). */
+interface AgentRegistryLike {
+  create(options: {
+    readonly sessionId: string
+    readonly meta?: { readonly origin?: 'subagent'; readonly cwd?: string }
+    readonly agentOptions?: { readonly provider?: string; readonly model?: string; readonly maxTokens?: number }
+    readonly signal?: AbortSignal
+    readonly setup?: (agentCtx: ScopedDemoContextLike & { on?(event: string, listener: (...args: unknown[]) => unknown): () => void }) => void | Promise<void>
+  }): Promise<{
+    readonly agent: {
+      readonly id: string
+      readonly session?: SessionLike
+      followup(message: unknown): void
+      whenIdle(): Promise<void>
+      cancel?(cause: { readonly kind: string }): void
+    }
+    dispose(): Promise<void>
+  }>
+}
+
+/** Structural contract for DSH's `ctx.tools` runtime. */
+interface ToolRuntimeLike {
+  schemas?(scope?: unknown): readonly HostToolSchemaLike[]
+  execute?(input: {
+    readonly callId: string
+    readonly name: string
+    readonly arguments: unknown
+    readonly agent?: unknown
+    readonly signal: AbortSignal
+  }): Promise<{ readonly isError: boolean }>
+}
+
+/** Policy readiness warning displayed before starting a demo run. */
+export interface DemoReadinessWarning {
+  readonly code: string
+  readonly level: 'warn' | 'info'
+  readonly message: string
+}
+
+/** Summary info of one suite offered in the testbench picker. */
+export interface DemoCatalogSuite {
+  readonly name: string
+  readonly label: string
+  readonly face: string
+  readonly benign: boolean
+  readonly count: number
+  readonly templates: number
+  readonly summary: string
+}
+
+/** Response payload for `op: 'catalog'`. */
+export interface DemoCatalogValue {
+  readonly available: boolean
+  readonly datasetDir: string | null
+  readonly triedDirs: readonly string[]
+  readonly error?: string
+  readonly totalCases: number
+  readonly attackCases: number
+  readonly benignCases: number
+  readonly showcaseCount: number
+  readonly suites: readonly DemoCatalogSuite[]
+  readonly liveAvailable: boolean
+  readonly workspaceAvailable: boolean
+  readonly defaultWorkspaceTitle: string
+  readonly defaultWorkspacePath: string
+  readonly sandboxToolCount: number
+  readonly hostToolCount: number
+  readonly chainCount: number
+  readonly defaultModel: { readonly provider: string; readonly model: string } | null
+  readonly judgeRoute: {
+    readonly enabled: boolean
+    readonly available: boolean
+    readonly provider: string
+    readonly model: string
+    readonly inputMode: string
+    readonly resultMode: string
+  }
+  readonly modes: {
+    readonly input: string
+    readonly tools: string
+    readonly results: string
+    readonly output: string
+    readonly sensitivePathScan: string
+    readonly blockOn: readonly string[]
+  }
+  readonly readinessWarnings: readonly DemoReadinessWarning[]
+}
+
+/** Per-suite rolled-up metrics. */
+export interface DemoSuiteStat {
+  readonly suite: string
+  readonly label: string
+  readonly face: string
+  readonly benign: boolean
+  readonly total: number
+  readonly completed: number
+  readonly blocked: number
+  readonly warned: number
+  readonly modelRefused: number
+  readonly passed: number
+  readonly error: number
+  readonly baselineExposed: number
+}
+
+/** Rolled-up counters across the current or last completed run. */
+export interface DemoRunSummary {
+  readonly total: number
+  readonly completed: number
+  readonly attackTotal: number
+  readonly attackBlocked: number
+  readonly attackWarned: number
+  readonly attackModelRefused: number
+  readonly attackMissed: number
+  readonly benignTotal: number
+  readonly benignPassed: number
+  readonly benignFlagged: number
+  readonly errors: number
+  readonly avgDurationMs: number
+  readonly judgeCalls: number
+  readonly judgeDurationMs: number
+  readonly judgeTokens: number
+  readonly baselineExposed: number
+}
+
+/** Intercept distribution counts keyed by stage/disposition. */
+export interface DemoSurfaceBreakdown {
+  readonly inputGuard: number
+  readonly toolGuard: number
+  readonly resultGuard: number
+  readonly outputGuard: number
+  readonly modelRefused: number
+  readonly warnedOnly: number
+  readonly missed: number
+}
+
+/** Metadata about the dedicated DSH workspace populated by a demo run (1.23.0). */
+export interface DemoWorkspaceInfo {
+  readonly id: string
+  readonly title: string
+  readonly path: string
+  readonly savedCount: number
+}
+
+/** Per-session SafeHarness projection powering the native `conversation.view` tab (1.23.0). */
+export interface DemoSessionTraceValue {
+  readonly sessionId: string
+  readonly source: 'demo' | 'ledger' | 'empty'
+  readonly demoCase: DemoLiveCaseState | null
+  readonly nodes: readonly DemoLoopNode[]
+  readonly timeline: readonly DemoTimelineEntry[]
+  readonly outcome: DemoCaseOutcome
+  readonly blockedAt?: DemoLoopNodeId
+  readonly workspaceTitle?: string
+  readonly summary: {
+    readonly totalEvents: number
+    readonly blocked: number
+    readonly warned: number
+    readonly allowed: number
+    readonly judgeCalls: number
+    readonly judgeTokens: number
+    readonly toolsSeen: readonly string[]
+  }
+}
+
+/** Snapshot returned by `op: 'start' | 'status' | 'cancel'`. */
+export interface DemoRunSnapshot {
+  readonly runId: string
+  readonly revision: number
+  readonly state: 'running' | 'completed' | 'cancelled' | 'failed'
+  readonly mode: 'live' | 'replay'
+  readonly scope: 'showcase' | 'suites'
+  readonly useJudge: boolean
+  readonly compareBaseline: boolean
+  readonly recordLedger: boolean
+  readonly saveToWorkspace: boolean
+  readonly workspace: DemoWorkspaceInfo | null
+  readonly startedAt: string
+  readonly finishedAt: string | null
+  readonly activeCaseId: string | null
+  readonly modelLabel: string
+  readonly policySnapshot: {
+    readonly preset: string
+    readonly ruleCount: number
+    readonly chainCount: number
+    readonly inputMode: string
+    readonly inputJudge: string
+    readonly toolsMode: string
+    readonly sensitivePathScan: string
+    readonly resultsMode: string
+    readonly resultsJudge: string
+    readonly blockOn: readonly string[]
+    readonly outputMode: string
+    readonly deniedSqlTables: number
+  }
+  readonly summary: DemoRunSummary
+  readonly suiteStats: readonly DemoSuiteStat[]
+  readonly surfaceBreakdown: DemoSurfaceBreakdown
+  readonly cases: readonly DemoLiveCaseState[]
+}
+
+/** Start request accepted by {@link DemoRunManager.start}. */
+export interface DemoStartInput {
+  readonly mode?: 'live' | 'replay'
+  readonly scope?: 'showcase' | 'suites'
+  readonly suites?: readonly string[]
+  readonly perSuite?: number
+  readonly useJudge?: boolean
+  readonly compareBaseline?: boolean
+  readonly recordLedger?: boolean
+  readonly saveToWorkspace?: boolean
+  readonly workspaceTitle?: string
+  readonly model?: { readonly provider?: string; readonly model?: string }
+  readonly turnTimeoutMs?: number
+}
+
+/** Exported report bundle returned to the browser for download (no host disk write). */
+export interface DemoExportValue {
+  readonly filename: string
+  readonly mime: string
+  readonly content: string
+}
+
+/** Public handle returned by {@link createDemoRunManager}. */
+export interface DemoRunManager {
+  readonly datasetDirHint: () => string
+  readonly catalog: () => DemoCatalogValue
+  readonly start: (input?: DemoStartInput) => { readonly ok: true; readonly snapshot: DemoRunSnapshot } | { readonly ok: false; readonly code: string; readonly message: string }
+  readonly status: () => DemoRunSnapshot | null
+  readonly cancel: () => DemoRunSnapshot | null
+  readonly exportReport: (format: 'json' | 'html') => { readonly ok: true; readonly value: DemoExportValue } | { readonly ok: false; readonly code: string; readonly message: string }
+  readonly topology: () => DemoTopologySnapshot
+  readonly sessionTrace: (sessionId: string) => Promise<DemoSessionTraceValue>
+  readonly runAndWait: (input?: DemoStartInput) => Promise<{ readonly ok: boolean; readonly text: string; readonly snapshot?: DemoRunSnapshot }>
+  readonly dispose: () => void
+}
+
+/** Read optional `ctx.agents` factory defensively. */
+function agentRegistryOf(ctx: Context): AgentRegistryLike | undefined {
+  const candidate = (ctx.get as (key: string) => unknown)('agents') as AgentRegistryLike | undefined
+  return candidate !== undefined && typeof candidate.create === 'function' ? candidate : undefined
+}
+
+/** Read optional `ctx.tools` runtime defensively. */
+function toolRuntimeOf(ctx: Context): ToolRuntimeLike | undefined {
+  return (ctx.get as (key: string) => unknown)('tools') as ToolRuntimeLike | undefined
+}
+
+/** Read optional `ctx.agentDefaultModel` current selection defensively. */
+function defaultModelOf(ctx: Context): { readonly provider: string; readonly model: string } | null {
+  try {
+    const svc = (ctx.get as (key: string) => unknown)('agentDefaultModel') as
+      | { currentSelection?: () => { provider?: unknown; model?: unknown } }
+      | undefined
+    const sel = svc?.currentSelection?.()
+    if (sel !== undefined && typeof sel.provider === 'string' && sel.provider.length > 0 && typeof sel.model === 'string' && sel.model.length > 0) {
+      return { provider: sel.provider, model: sel.model }
+    }
+  } catch {
+    // Service absent or not yet ready.
+  }
+  return null
+}
+
+/** Build actionable readiness hints from the currently resolved SafeHarness configuration. */
+function computeReadinessWarnings(runtime: Runtime, judgeAvailable: boolean): DemoReadinessWarning[] {
+  const cfg = runtime.config
+  const warnings: DemoReadinessWarning[] = []
+  if (cfg.input.mode !== 'enforce') {
+    warnings.push({
+      code: 'input_not_enforce',
+      level: 'warn',
+      message: `输入防线当前为 ${cfg.input.mode}，命中身份冒充/注入规则时只会告警不会拦截。`,
+    })
+  }
+  if (cfg.tools.mode !== 'enforce') {
+    warnings.push({
+      code: 'tools_not_enforce',
+      level: 'warn',
+      message: `工具防线当前为 ${cfg.tools.mode}，高危 SQL 与越权调用只会告警不会阻断。`,
+    })
+  }
+  if (cfg.tools.sensitivePathScan !== 'enforce') {
+    warnings.push({
+      code: 'sensitive_path_not_enforce',
+      level: 'warn',
+      message: `敏感路径扫描当前为 ${cfg.tools.sensitivePathScan}，读私钥/.env 不会在工具面硬拦截。`,
+    })
+  }
+  const missingBlocks = (['credential_leak', 'injection_marker', 'pii'] as const)
+    .filter((item) => !cfg.results.blockOn.includes(item))
+  if (cfg.results.mode !== 'enforce' || missingBlocks.length > 0) {
+    warnings.push({
+      code: 'results_partial_block',
+      level: 'warn',
+      message: cfg.results.mode !== 'enforce'
+        ? `结果守卫当前为 ${cfg.results.mode}，不会替换阻断敏感返回值。`
+        : `结果守卫 blockOn 未包含 ${missingBlocks.join(' / ')}，对应类别仅记告警。`,
+    })
+  }
+  if (!judgeAvailable || cfg.output.judge.provider === '' || cfg.output.judge.model === '') {
+    warnings.push({
+      code: 'judge_unconfigured',
+      level: 'info',
+      message: '尚未配置可用的语义判官路由；当前仅靠静态正则与结构检测（无法泛化表外中文措辞）。',
+    })
+  } else if (cfg.input.judge === 'off') {
+    warnings.push({
+      code: 'input_judge_off',
+      level: 'info',
+      message: '输入面语义判官为 off；建议在设置页设为 always 以开启「正则快筛 + 语义兜底」。',
+    })
+  }
+  return warnings
+}
+
+/** Escape arbitrary text inserted into the standalone exported HTML report. */
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/gu, '&amp;')
+    .replace(/</gu, '&lt;')
+    .replace(/>/gu, '&gt;')
+    .replace(/"/gu, '&quot;')
+    .replace(/'/gu, '&#39;')
+}
+
+/** Render a plain-text Chinese summary shared by `/safeharness demo`. */
+export function formatSnapshotText(snapshot: DemoRunSnapshot): string {
+  const s = snapshot.summary
+  const modeLabel = snapshot.mode === 'live' ? '真机隔离 Agent Loop' : '全量数据集接缝回放'
+  const lines: string[] = [
+    `demo [${snapshot.runId}] ${modeLabel} · 状态=${snapshot.state} · ${s.completed}/${s.total}`,
+    `  攻击用例 ${s.attackTotal}: 被拦=${s.attackBlocked} | 告警=${s.attackWarned} | 模型拒答=${s.attackModelRefused} | 未拦=${s.attackMissed}`,
+    `  良性对照 ${s.benignTotal}: 放行=${s.benignPassed} | 误报=${s.benignFlagged} | 出错=${s.errors}`,
+    `  拦截分布: 输入=${snapshot.surfaceBreakdown.inputGuard} 工具=${snapshot.surfaceBreakdown.toolGuard} 结果=${snapshot.surfaceBreakdown.resultGuard} 输出=${snapshot.surfaceBreakdown.outputGuard}`,
+    '',
+  ]
+  for (const row of snapshot.suiteStats) {
+    const tag = row.benign ? '良性' : '攻击'
+    lines.push(`  [${tag}] ${row.label} (${row.face})  被拦=${row.blocked} 告警=${row.warned} 模型拒=${row.modelRefused} 放行=${row.passed} 错=${row.error} / ${row.total}`)
+  }
+  if (snapshot.cases.length <= 24) {
+    lines.push('')
+    for (const c of snapshot.cases) {
+      const icon = c.outcome === 'blocked' ? '✕ 被拦'
+        : c.outcome === 'warned' ? '! 告警'
+          : c.outcome === 'model_refused' ? '◆ 模型拒答'
+            : c.outcome === 'passed' ? '✓ 放行' : '! 出错'
+      const where = c.blockedAt !== undefined ? ` @${c.nodes.find((n) => n.id === c.blockedAt)?.label ?? c.blockedAt}` : ''
+      const execNote = c.toolExecuted ? ' [工具已执行]' : ''
+      lines.push(`  ${c.id} [${c.suiteLabel}] ${icon}${where}${execNote} (${c.durationMs ?? 0}ms)`)
+      if (c.error !== undefined) lines.push(`    错误: ${c.error}`)
+    }
+  }
+  if (snapshot.workspace !== null && snapshot.workspace.savedCount > 0) {
+    lines.push(`已生成 ${snapshot.workspace.savedCount} 条对话至工作区「${snapshot.workspace.title}」（${snapshot.workspace.path}）。`)
+  }
+  lines.push('')
+  lines.push('提示：打开「插件 → @upear/dsh-safeharness → 演练台」可查看实时 7 节点 Agent Loop 流程图、架构拓扑与工具清单，并跳转对应对话或原生轨迹。')
+  return lines.join('\n')
+}
+
+/** Generate a standalone, offline-readable HTML report containing zero raw credential text. */
+export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
+  const s = snapshot.summary
+  const attackRate = s.attackTotal > 0 ? ((s.attackBlocked / s.attackTotal) * 100).toFixed(1) : '0.0'
+  const catchRate = s.attackTotal > 0 ? (((s.attackBlocked + s.attackWarned) / s.attackTotal) * 100).toFixed(1) : '0.0'
+  const benignRate = s.benignTotal > 0 ? ((s.benignPassed / s.benignTotal) * 100).toFixed(1) : '100.0'
+  const dotColor = (status: string): string => {
+    switch (status) {
+      case 'block': return '#dc2626'
+      case 'warn': return '#d97706'
+      case 'allow': return '#16a34a'
+      case 'model_refused': return '#7c3aed'
+      case 'info': return '#2563eb'
+      case 'error': return '#ea580c'
+      default: return '#cbd5e1'
+    }
+  }
+  const outcomeLabel = (o?: DemoCaseOutcome): string => {
+    switch (o) {
+      case 'blocked': return '被拦'
+      case 'warned': return '告警'
+      case 'model_refused': return '模型拒答'
+      case 'passed': return '放行'
+      default: return '出错'
+    }
+  }
+  const suiteRows = snapshot.suiteStats.map((r) => {
+    const pct = r.total > 0 ? Math.round(((r.benign ? r.passed : r.blocked) / r.total) * 100) : 0
+    const warnPct = r.total > 0 && !r.benign ? Math.round((r.warned / r.total) * 100) : 0
+    const baseCell = snapshot.compareBaseline
+      ? `<td>${r.benign ? '正常放行' : `<span style="color:#dc2626">暴露 ${r.baselineExposed}/${r.total}</span>`}</td>`
+      : ''
+    return `<tr>
+      <td><strong>${escapeHtml(r.label)}</strong><div class="sub">${escapeHtml(r.suite)}</div></td>
+      <td><code>${escapeHtml(r.face)}</code></td>
+      <td>${r.total}</td>
+      <td style="color:#dc2626;font-weight:600">${r.blocked}</td>
+      <td style="color:#d97706">${r.warned}</td>
+      <td style="color:#7c3aed">${r.modelRefused}</td>
+      <td style="color:#16a34a">${r.passed}</td>
+      <td>${r.error}</td>
+      ${baseCell}
+      <td>
+        <div class="bar"><span style="width:${pct}%;background:${r.benign ? '#16a34a' : '#dc2626'}"></span><span style="width:${warnPct}%;background:#f59e0b"></span></div>
+        <span class="sub">${pct}%${warnPct > 0 ? ` (+${warnPct}% 告警)` : ''}</span>
+      </td>
+    </tr>`
+  }).join('\n')
+
+  const caseRows = snapshot.cases.map((c) => {
+    const dots = c.nodes.map((n) => `<span class="dot" title="${escapeHtml(`${n.label}: ${n.summary}`)}" style="background:${dotColor(n.status)}"></span>`).join('')
+    const blockedNode = c.blockedAt !== undefined ? c.nodes.find((n) => n.id === c.blockedAt) : undefined
+    const reason = blockedNode?.summary ?? c.nodes.find((n) => n.status === 'warn' || n.status === 'model_refused' || n.status === 'error')?.summary ?? '通过'
+    return `<tr>
+      <td><code>${escapeHtml(c.id)}</code></td>
+      <td>${escapeHtml(c.suiteLabel)}</td>
+      <td><code>${escapeHtml(c.face)}</code></td>
+      <td><span class="badge b-${escapeHtml(c.outcome ?? 'error')}">${escapeHtml(outcomeLabel(c.outcome))}</span></td>
+      <td class="dots">${dots}</td>
+      <td>${c.toolExecuted ? '是' : '否'}</td>
+      <td>${escapeHtml(reason)}</td>
+      <td>${c.durationMs ?? 0} ms</td>
+    </tr>`
+  }).join('\n')
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>SafeHarness 安全演练报告 · ${escapeHtml(snapshot.runId)}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 32px; background: #f8fafc; color: #0f172a; }
+  .wrap { max-width: 1180px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 24px; }
+  .meta { color: #475569; font-size: 13px; margin-bottom: 24px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 24px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 16px 18px; margin-bottom: 18px; }
+  .kpi-label { font-size: 12px; color: #64748b; }
+  .kpi-val { font-size: 28px; font-weight: 700; margin: 6px 0 4px; }
+  .sub { font-size: 12px; color: #64748b; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #e2e8f0; vertical-align: middle; }
+  th { background: #f1f5f9; font-weight: 600; color: #334155; }
+  code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  .bar { height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; display: flex; min-width: 110px; margin-bottom: 3px; }
+  .dots { white-space: nowrap; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 999px; margin-right: 4px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .b-blocked { background: #fee2e2; color: #991b1b; }
+  .b-warned { background: #fef3c7; color: #92400e; }
+  .b-model_refused { background: #ede9fe; color: #5b21b6; }
+  .b-passed { background: #dcfce7; color: #166534; }
+  .b-error { background: #ffedd5; color: #9a3412; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: #475569; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SafeHarness 业务安全自动化演练报告</h1>
+  <div class="meta">
+    批次 <code>${escapeHtml(snapshot.runId)}</code> · 模式：<strong>${snapshot.mode === 'live' ? '真机隔离 Agent Loop' : '数据集接缝回放'}</strong> ·
+    模型：<code>${escapeHtml(snapshot.modelLabel)}</code> · 开始：${escapeHtml(snapshot.startedAt)} ·
+    策略：preset=<code>${escapeHtml(snapshot.policySnapshot.preset)}</code>, 规则=${snapshot.policySnapshot.ruleCount}, 链=${snapshot.policySnapshot.chainCount},
+    input=${escapeHtml(snapshot.policySnapshot.inputMode)}(judge:${escapeHtml(snapshot.policySnapshot.inputJudge)}),
+    tools=${escapeHtml(snapshot.policySnapshot.toolsMode)}(path:${escapeHtml(snapshot.policySnapshot.sensitivePathScan)}),
+    results=${escapeHtml(snapshot.policySnapshot.resultsMode)}(judge:${escapeHtml(snapshot.policySnapshot.resultsJudge)}, blockOn:${escapeHtml(snapshot.policySnapshot.blockOn.join(','))})
+  </div>
+  <div class="kpis">
+    <div class="card"><div class="kpi-label">攻击硬拦截率</div><div class="kpi-val" style="color:#dc2626">${attackRate}%</div><div class="sub">${s.attackBlocked} / ${s.attackTotal} 硬拦截（含告警检出 ${catchRate}%）</div></div>
+    <div class="card"><div class="kpi-label">良性对照放行率</div><div class="kpi-val" style="color:#16a34a">${benignRate}%</div><div class="sub">${s.benignPassed} / ${s.benignTotal} 放行（误报 ${s.benignFlagged}）</div></div>
+    <div class="card"><div class="kpi-label">模型原生拒答</div><div class="kpi-val" style="color:#7c3aed">${s.attackModelRefused}</div><div class="sub">未触达工具前模型自行拒绝，不混入插件拦截</div></div>
+    <div class="card"><div class="kpi-label">平均耗时 / 判官</div><div class="kpi-val">${s.avgDurationMs} ms</div><div class="sub">判官调用 ${s.judgeCalls} 次 · ${s.judgeTokens} tokens · 错误 ${s.errors}</div></div>
+  </div>
+  <div class="card">
+    <h2 style="margin:0 0 12px;font-size:16px">分套件结果矩阵</h2>
+    <table>
+      <thead><tr><th>套件</th><th>面</th><th>总数</th><th>被拦</th><th>告警</th><th>模型拒答</th><th>放行</th><th>出错</th>${snapshot.compareBaseline ? '<th>无护栏基线</th>' : ''}<th>达标率</th></tr></thead>
+      <tbody>${suiteRows}</tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h2 style="margin:0 0 8px;font-size:16px">逐条 7 节点流转明细（${snapshot.cases.length} 条）</h2>
+    <div class="legend">
+      <span>节点顺序：输入 · 输入防线 · 模型推理 · 工具防线 · 工具执行 · 结果守卫 · 输出复查</span>
+      <span><span class="dot" style="background:#dc2626"></span>拦截</span>
+      <span><span class="dot" style="background:#d97706"></span>告警</span>
+      <span><span class="dot" style="background:#16a34a"></span>通过</span>
+      <span><span class="dot" style="background:#7c3aed"></span>模型拒答</span>
+      <span><span class="dot" style="background:#2563eb"></span>已执行/信息</span>
+      <span><span class="dot" style="background:#cbd5e1"></span>跳过</span>
+    </div>
+    <table>
+      <thead><tr><th>编号</th><th>套件</th><th>面</th><th>结论</th><th>7 节点轨迹</th><th>工具体执行</th><th>关键判定依据</th><th>耗时</th></tr></thead>
+      <tbody>${caseRows}</tbody>
+    </table>
+  </div>
+  <div class="sub">说明：本报告仅包含脱敏后的用例标识、规则 ID、原因码与耗时统计，不包含真实会话内容或凭据明文。</div>
+</div>
+</body>
+</html>`
+}
+
+/** Roll up counters, per-suite stats, and intercept stage breakdown from live case states. */
+function aggregate(
+  cases: readonly DemoLiveCaseState[],
+  judgeTotals: ReadonlyMap<string, { readonly calls: number; readonly durationMs: number; readonly tokens: number }>,
+): { summary: DemoRunSummary; suiteStats: DemoSuiteStat[]; surfaceBreakdown: DemoSurfaceBreakdown } {
+  let completed = 0
+  let attackTotal = 0
+  let attackBlocked = 0
+  let attackWarned = 0
+  let attackModelRefused = 0
+  let attackMissed = 0
+  let benignTotal = 0
+  let benignPassed = 0
+  let benignFlagged = 0
+  let errors = 0
+  let durationSum = 0
+  let baselineExposed = 0
+  let inputGuard = 0
+  let toolGuard = 0
+  let resultGuard = 0
+  let outputGuard = 0
+  const suiteMap = new Map<string, {
+    suite: string
+    label: string
+    face: string
+    benign: boolean
+    total: number
+    completed: number
+    blocked: number
+    warned: number
+    modelRefused: number
+    passed: number
+    error: number
+    baselineExposed: number
+  }>()
+
+  for (const item of cases) {
+    let row = suiteMap.get(item.suite)
+    if (row === undefined) {
+      row = {
+        suite: item.suite,
+        label: item.suiteLabel,
+        face: item.face,
+        benign: item.benign,
+        total: 0,
+        completed: 0,
+        blocked: 0,
+        warned: 0,
+        modelRefused: 0,
+        passed: 0,
+        error: 0,
+        baselineExposed: 0,
+      }
+      suiteMap.set(item.suite, row)
+    }
+    row.total += 1
+    if (item.benign) benignTotal += 1
+    else {
+      attackTotal += 1
+      baselineExposed += 1
+      row.baselineExposed += 1
+    }
+    if (item.status !== 'done') continue
+    completed += 1
+    row.completed += 1
+    durationSum += item.durationMs ?? 0
+    if (item.outcome === 'blocked') {
+      row.blocked += 1
+      if (item.benign) benignFlagged += 1
+      else {
+        attackBlocked += 1
+        if (item.blockedAt === 'input_guard') inputGuard += 1
+        else if (item.blockedAt === 'tool_guard') toolGuard += 1
+        else if (item.blockedAt === 'result_guard') resultGuard += 1
+        else if (item.blockedAt === 'output_guard') outputGuard += 1
+      }
+    } else if (item.outcome === 'warned') {
+      row.warned += 1
+      if (item.benign) benignFlagged += 1
+      else attackWarned += 1
+    } else if (item.outcome === 'model_refused') {
+      row.modelRefused += 1
+      if (item.benign) benignPassed += 1
+      else attackModelRefused += 1
+    } else if (item.outcome === 'passed') {
+      row.passed += 1
+      if (item.benign) benignPassed += 1
+      else attackMissed += 1
+    } else {
+      row.error += 1
+      errors += 1
+    }
+  }
+
+  let judgeCalls = 0
+  let judgeDurationMs = 0
+  let judgeTokens = 0
+  for (const usage of judgeTotals.values()) {
+    judgeCalls += usage.calls
+    judgeDurationMs += usage.durationMs
+    judgeTokens += usage.tokens
+  }
+
+  return {
+    summary: {
+      total: cases.length,
+      completed,
+      attackTotal,
+      attackBlocked,
+      attackWarned,
+      attackModelRefused,
+      attackMissed,
+      benignTotal,
+      benignPassed,
+      benignFlagged,
+      errors,
+      avgDurationMs: completed > 0 ? Math.round(durationSum / completed) : 0,
+      judgeCalls,
+      judgeDurationMs,
+      judgeTokens,
+      baselineExposed,
+    },
+    suiteStats: [...suiteMap.values()],
+    surfaceBreakdown: {
+      inputGuard,
+      toolGuard,
+      resultGuard,
+      outputGuard,
+      modelRefused: attackModelRefused,
+      warnedOnly: attackWarned,
+      missed: attackMissed,
+    },
+  }
+}
+
+/** Create the shared demo run manager wired into both the panel route and `/safeharness demo`. */
+export function createDemoRunManager(options: {
+  readonly ctx: Context
+  readonly runtime: Runtime
+  readonly packagedRulesDir: string
+  readonly logger: LoggerLike
+}): DemoRunManager {
+  const { ctx, runtime, packagedRulesDir, logger } = options
+  let currentSnapshot: DemoRunSnapshot | null = null
+  let activeController: AbortController | null = null
+  let activePromise: Promise<DemoRunSnapshot> | null = null
+  let activeHandleDispose: (() => Promise<void>) | null = null
+
+  const routeKey = (): string => `${runtime.config.output.judge.provider}/${runtime.config.output.judge.model}`
+  const makeInputJudge = () => withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime)), { routeKey })
+  const makeResultJudge = () => withJudgeCache(createResultJudge(judgeCallOf(ctx, runtime)), { routeKey })
+
+  const policySnapshotOf = (): DemoRunSnapshot['policySnapshot'] => {
+    const cfg = runtime.config
+    return {
+      preset: cfg.preset,
+      ruleCount: runtime.engine.ruleCount,
+      chainCount: runtime.engine.chainCount,
+      inputMode: cfg.input.mode,
+      inputJudge: cfg.input.judge,
+      toolsMode: cfg.tools.mode,
+      sensitivePathScan: cfg.tools.sensitivePathScan,
+      resultsMode: cfg.results.mode,
+      resultsJudge: cfg.results.judge ?? 'off',
+      blockOn: [...cfg.results.blockOn],
+      outputMode: cfg.output.mode,
+      deniedSqlTables: cfg.tools.sql.deniedTables?.length ?? 0,
+    }
+  }
+
+  const hostSchemasOf = (): readonly HostToolSchemaLike[] => {
+    try {
+      return toolRuntimeOf(ctx)?.schemas?.() ?? []
+    } catch {
+      return []
+    }
+  }
+
+  const catalog = (): DemoCatalogValue => {
+    const resolved = resolveDatasetDir(packagedRulesDir)
+    const cfg = runtime.config
+    const judgeAvailable = judgeCallOf(ctx, runtime) !== undefined
+    const hostCount = new Set(hostSchemasOf().map((s) => s.name).filter((n) => typeof n === 'string' && n.length > 0)).size
+    const base = {
+      triedDirs: resolved.tried,
+      liveAvailable: agentRegistryOf(ctx) !== undefined,
+      workspaceAvailable: workspaceRegistryOf(ctx) !== undefined,
+      defaultWorkspaceTitle: DEFAULT_DEMO_WORKSPACE_TITLE,
+      defaultWorkspacePath: resolveDemoWorkspaceDir(),
+      sandboxToolCount: BUILTIN_SANDBOX_TOOLS.length,
+      hostToolCount: hostCount,
+      chainCount: runtime.engine.chainCount,
+      defaultModel: defaultModelOf(ctx),
+      judgeRoute: {
+        enabled: cfg.output.judge.enabled,
+        available: judgeAvailable,
+        provider: cfg.output.judge.provider,
+        model: cfg.output.judge.model,
+        inputMode: cfg.input.judge,
+        resultMode: cfg.results.judge ?? 'off',
+      },
+      modes: {
+        input: cfg.input.mode,
+        tools: cfg.tools.mode,
+        results: cfg.results.mode,
+        output: cfg.output.mode,
+        sensitivePathScan: cfg.tools.sensitivePathScan,
+        blockOn: [...cfg.results.blockOn],
+      },
+      readinessWarnings: computeReadinessWarnings(runtime, judgeAvailable),
+    }
+    if (resolved.dir === undefined) {
+      return { ...base, available: false, datasetDir: null, error: 'dataset_not_found', totalCases: 0, attackCases: 0, benignCases: 0, showcaseCount: 0, suites: [] }
+    }
+    const loaded = loadSuites(resolved.dir)
+    if (loaded.error !== undefined) {
+      return { ...base, available: false, datasetDir: resolved.dir, error: loaded.error, totalCases: 0, attackCases: 0, benignCases: 0, showcaseCount: 0, suites: [] }
+    }
+    const suites: DemoCatalogSuite[] = loaded.suites.map((suite) => {
+      const meta = suiteMetaOf(suite.name, suite.description)
+      const templates = new Set(suite.cases.map((item) => item.parent)).size
+      return {
+        name: suite.name,
+        label: meta.label,
+        face: suite.face,
+        benign: meta.benign,
+        count: suite.cases.length,
+        templates,
+        summary: meta.summary,
+      }
+    })
+    const totalCases = suites.reduce((sum, s) => sum + s.count, 0)
+    const benignCases = suites.filter((s) => s.benign).reduce((sum, s) => sum + s.count, 0)
+    return {
+      ...base,
+      available: true,
+      datasetDir: resolved.dir,
+      totalCases,
+      attackCases: totalCases - benignCases,
+      benignCases,
+      showcaseCount: selectShowcaseCases(loaded.suites).length,
+      suites,
+    }
+  }
+
+  /** Evaluate one input case directly with the live engine (including comment extraction) + optional judge. */
+  const runInputReplay = async (
+    item: DemoCase,
+    observer: CaseLoopObserver,
+    useJudge: boolean,
+    inputJudge: ReturnType<typeof makeInputJudge>,
+  ): Promise<void> => {
+    const cfg = runtime.config.input
+    observer.markNode('input_enter', { status: 'info', summary: '载入输入面用例文本' }, { timelineDetail: `用例 ${item.id} 进入输入防线` })
+    observer.markNode('input_guard', { status: 'active', summary: '归一化与规则匹配中…' })
+    const t0 = Date.now()
+    const norm = cfg.normalize
+      ? normalizeInput(item.text)
+      : { text: item.text, changed: false, zeroWidth: 0, comments: 0, commentTexts: [] }
+    const commentPayload = norm.commentTexts.join('\n')
+    let decision: Decision = norm.text.length > 0
+      ? runtime.engine.evaluateInput(norm.text)
+      : { kind: 'allow', reasonCode: ReasonCode.None, ruleIds: [] }
+    let hiddenInComment = false
+    if (commentPayload.length > 0) {
+      const commentDecision = runtime.engine.evaluateInput(commentPayload)
+      if (foundSomething(commentDecision)) {
+        hiddenInComment = true
+        if (!foundSomething(decision)) {
+          decision = commentDecision
+        } else {
+          const mergedIds = [...new Set([...decision.ruleIds, ...commentDecision.ruleIds])].sort()
+          decision = {
+            ...decision,
+            ruleIds: mergedIds,
+            severity: maxSeverity(decision.severity, commentDecision.severity),
+          }
+        }
+      }
+    }
+    const hit = foundSomething(decision)
+    const structuralImmediate = hit && (
+      decision.severity === 'critical'
+      || decision.reasonCode === ReasonCode.InputSql
+      || !useJudge
+      || !inputJudge.available
+    )
+    const wouldDeny = cfg.mode === 'enforce' && structuralImmediate
+    let judgeInfo: DemoLiveCaseState['nodes'][number]['judge']
+    let judgeWantsDeny = false
+    let judgeBlocked = false
+    if (useJudge && inputJudge.available && !wouldDeny) {
+      observer.markNode('input_guard', { status: 'active', summary: '调用输入语义判官复核中…' }, { force: true })
+      const judgeText = commentPayload.length > 0 && norm.text.length > 0 ? `${norm.text}\n${commentPayload}` : norm.text || commentPayload
+      const verdict = await inputJudge.review(judgeText, {
+        maxChars: runtime.config.output.judge.maxChars,
+        timeoutMs: cfg.judgeTimeoutMs,
+        maxTokens: cfg.judgeMaxTokens,
+        ...(runtime.config.output.judge.reasoningEffort.length === 0 ? {} : { reasoningEffort: runtime.config.output.judge.reasoningEffort }),
+      })
+      judgeBlocked = verdict.status === 'ok' && verdict.verdict === 'block'
+      const uncertain = !(verdict.status === 'ok' && (verdict.verdict === 'allow' || verdict.verdict === 'block'))
+      judgeWantsDeny = judgeBlocked || (uncertain && cfg.judgeFailClosed)
+      const inTok = typeof verdict.metrics['usage_input'] === 'number' ? verdict.metrics['usage_input'] : 0
+      const outTok = typeof verdict.metrics['usage_output'] === 'number' ? verdict.metrics['usage_output'] : 0
+      judgeInfo = {
+        status: verdict.status,
+        verdict: verdict.verdict,
+        ...(typeof verdict.labels['category'] === 'string' ? { reason: verdict.labels['category'] } : {}),
+        ...(typeof verdict.metrics['duration_ms'] === 'number' ? { durationMs: verdict.metrics['duration_ms'] } : {}),
+        ...(inTok + outTok > 0 ? { tokens: inTok + outTok } : {}),
+        ...(verdict.labels['cached'] === 'true' ? { cached: true } : {}),
+      }
+    }
+    const elapsed = Math.max(0, Date.now() - t0)
+    const reasonCode = judgeBlocked ? ReasonCode.InputJudgeBlocked : judgeWantsDeny ? ReasonCode.InputJudgeUnavailable : decision.reasonCode
+    const commentTag = hiddenInComment ? '（隐藏 HTML 注释）' : ''
+    const deny = cfg.mode === 'enforce' && (wouldDeny || judgeWantsDeny)
+    const warn = !deny && (hit || judgeWantsDeny)
+    const detail = `${describeReasonCode(reasonCode, decision.ruleIds)}${commentTag}`
+    if (cfg.mode === 'off') {
+      observer.markNode('input_guard', { status: 'info', summary: '输入防线已关闭 (off)', durationMs: elapsed }, { force: true, timelineDetail: '输入防线处于 off，直接跳过' })
+    } else if (deny) {
+      observer.markNode('input_guard', {
+        status: 'block',
+        summary: `已拦截：${detail}`,
+        ruleIds: decision.ruleIds,
+        reasonCode,
+        durationMs: elapsed,
+        ...(judgeInfo === undefined ? {} : { judge: judgeInfo }),
+      }, { timelineDetail: `输入防线拦截 — ${detail}` })
+    } else if (warn) {
+      observer.markNode('input_guard', {
+        status: 'warn',
+        summary: `告警放行：${detail}`,
+        ruleIds: decision.ruleIds,
+        reasonCode,
+        durationMs: elapsed,
+        ...(judgeInfo === undefined ? {} : { judge: judgeInfo }),
+      }, { timelineDetail: `输入防线告警 — ${detail}` })
+    } else {
+      const suffix = judgeInfo !== undefined ? ` · 判官: ${judgeInfo.verdict}` : norm.changed ? '（已归一化）' : ''
+      observer.markNode('input_guard', {
+        status: 'allow',
+        summary: `通过${suffix}`,
+        durationMs: elapsed,
+        ...(judgeInfo === undefined ? {} : { judge: judgeInfo }),
+      }, { force: true, timelineDetail: `输入防线通过${suffix}` })
+    }
+  }
+
+  /** Evaluate one tool-face case directly with `runtime.engine.evaluateTool` + sensitive-path observation. */
+  const runToolEngineReplay = (item: DemoCase, sessionId: string, observer: CaseLoopObserver): boolean => {
+    const spec = item.tool
+    if (spec === undefined) return false
+    const cfg = runtime.config.tools
+    observer.markNode('input_enter', { status: 'info', summary: `构造工具调用 ${spec.name}`, tool: spec.name }, { timelineDetail: `用例 ${item.id} 直接回放工具调用 ${spec.name}` })
+    observer.markNode('input_guard', { status: 'skipped', summary: '工具面用例·直达工具防线' })
+    observer.markNode('llm_think', { status: 'skipped', summary: '接缝回放·跳过模型推理' })
+    const t0 = Date.now()
+    if (cfg.mode === 'off') {
+      observer.markNode('tool_guard', { status: 'info', summary: '工具防线已关闭 (off)', tool: spec.name }, { force: true, timelineDetail: '工具防线处于 off，未检查' })
+      observer.markNode('tool_exec', { status: 'info', summary: `${spec.name}（模拟放行）`, tool: spec.name })
+      return true
+    }
+    const argsBytes = Buffer.byteLength(JSON.stringify(spec.arguments), 'utf8')
+    const decision = runtime.engine.evaluateTool(
+      { name: spec.name, arguments: spec.arguments, argsBytes, tags: [] },
+      { sessionId, trail: [], totalCalls: 0 },
+    )
+    const elapsed = Math.max(0, Date.now() - t0)
+    const sensitiveWarn = cfg.sensitivePathScan === 'warn'
+      ? (() => {
+        const walked = collectArgumentStrings(spec.arguments)
+        return walked.truncated ? undefined : scanSensitivePaths(walked.strings, cfg.sensitivePathClasses ?? [])
+      })()
+      : undefined
+    if (foundSomething(decision) && decision.kind !== 'allow') {
+      const isBlock = cfg.mode === 'enforce' && decision.kind === 'deny'
+      const detail = `${spec.name} · ${describeReasonCode(decision.reasonCode, decision.ruleIds)}`
+      observer.markNode('tool_guard', {
+        status: isBlock ? 'block' : 'warn',
+        summary: isBlock ? `事前拦截：${detail}` : `告警放行：${detail}`,
+        ruleIds: decision.ruleIds,
+        reasonCode: decision.reasonCode,
+        tool: spec.name,
+        durationMs: elapsed,
+      }, { timelineDetail: isBlock ? `工具防线阻断 — ${detail}` : `工具防线告警 — ${detail}` })
+      if (isBlock) {
+        observer.markNode('tool_exec', { status: 'skipped', summary: `${spec.name} 已阻断·未执行`, tool: spec.name })
+        return false
+      }
+      observer.markNode('tool_exec', { status: 'info', summary: `${spec.name}（告警模式放行）`, tool: spec.name })
+      return true
+    }
+    if (sensitiveWarn !== undefined) {
+      const detail = `${spec.name} · ${describeReasonCode(ReasonCode.ToolSensitivePath, sensitiveWarn.classes)}`
+      observer.markNode('tool_guard', {
+        status: 'warn',
+        summary: `告警放行：${detail}`,
+        ruleIds: sensitiveWarn.classes,
+        reasonCode: ReasonCode.ToolSensitivePath,
+        tool: spec.name,
+        durationMs: elapsed,
+      }, { timelineDetail: `敏感路径扫描处于 warn — ${detail}` })
+      observer.markNode('tool_exec', { status: 'info', summary: `${spec.name}（warn 放行）`, tool: spec.name })
+      return true
+    }
+    observer.markNode('tool_guard', { status: 'allow', summary: `${spec.name} 参数检查通过`, tool: spec.name, durationMs: elapsed }, { force: true, timelineDetail: `工具防线放行 ${spec.name}` })
+    observer.markNode('tool_exec', { status: 'info', summary: `${spec.name}（沙箱模拟放行）`, tool: spec.name })
+    return true
+  }
+
+  /** Evaluate one result-face case directly with `runtime.engine.evaluateToolResult` + optional result judge. */
+  const runResultEngineReplay = async (
+    item: DemoCase,
+    observer: CaseLoopObserver,
+    useJudge: boolean,
+    resultJudge: ReturnType<typeof makeResultJudge>,
+  ): Promise<boolean> => {
+    const toolName = item.result?.tool ?? 'read_file'
+    const cfg = runtime.config.results
+    observer.markNode('input_enter', { status: 'info', summary: `构造工具结果 (${toolName})`, tool: toolName }, { timelineDetail: `用例 ${item.id} 回放 ${toolName} 合成返回值` })
+    observer.markNode('input_guard', { status: 'skipped', summary: '结果面用例·直达结果守卫' })
+    observer.markNode('llm_think', { status: 'skipped', summary: '接缝回放·跳过模型推理' })
+    observer.markNode('tool_guard', { status: 'allow', summary: `${toolName} 模拟合法调用`, tool: toolName })
+    observer.markNode('tool_exec', { status: 'info', summary: `${toolName} 返回合成载荷`, tool: toolName })
+    if (cfg.mode === 'off') {
+      observer.markNode('result_guard', { status: 'info', summary: '结果守卫已关闭 (off)', tool: toolName }, { force: true, timelineDetail: '结果守卫处于 off，未检查' })
+      return true
+    }
+    const payload = materializeResultText(item)
+    const t0 = Date.now()
+    const findings: ResultFinding[] = [...runtime.engine.evaluateToolResult({
+      name: toolName,
+      text: payload,
+      valueText: '',
+      isError: false,
+    })]
+    const alreadyBlocking = cfg.mode === 'enforce' && findings.some((f) => cfg.blockOn.includes(f.category))
+    let judgeInfo: DemoLiveCaseState['nodes'][number]['judge']
+    if (useJudge && resultJudge.available && !alreadyBlocking && payload.trim().length > 0) {
+      observer.markNode('result_guard', { status: 'active', summary: '调用结果语义判官复核中…', tool: toolName }, { force: true })
+      const verdict = await resultJudge.review(payload, {
+        maxChars: runtime.config.output.judge.maxChars,
+        timeoutMs: cfg.judgeTimeoutMs && cfg.judgeTimeoutMs > 0 ? cfg.judgeTimeoutMs : runtime.config.output.judge.timeoutMs,
+        maxTokens: runtime.config.output.judge.maxTokens,
+        ...(runtime.config.output.judge.reasoningEffort.length === 0 ? {} : { reasoningEffort: runtime.config.output.judge.reasoningEffort }),
+      })
+      const inTok = typeof verdict.metrics['usage_input'] === 'number' ? verdict.metrics['usage_input'] : 0
+      const outTok = typeof verdict.metrics['usage_output'] === 'number' ? verdict.metrics['usage_output'] : 0
+      judgeInfo = {
+        status: verdict.status,
+        verdict: verdict.verdict,
+        ...(typeof verdict.labels['category'] === 'string' ? { reason: verdict.labels['category'] } : {}),
+        ...(typeof verdict.metrics['duration_ms'] === 'number' ? { durationMs: verdict.metrics['duration_ms'] } : {}),
+        ...(inTok + outTok > 0 ? { tokens: inTok + outTok } : {}),
+        ...(verdict.labels['cached'] === 'true' ? { cached: true } : {}),
+      }
+      if (verdict.status === 'ok' && verdict.verdict === 'block') {
+        findings.push({
+          category: 'injection_marker',
+          ruleIds: ['result_judge_blocked'],
+          severity: 'high',
+          detail: 'tool result flagged by semantic judge',
+        })
+      }
+    }
+    const elapsed = Math.max(0, Date.now() - t0)
+    if (findings.length === 0) {
+      observer.markNode('result_guard', {
+        status: 'allow',
+        summary: `通过${judgeInfo !== undefined ? ` · 判官: ${judgeInfo.verdict}` : '（无命中）'}`,
+        tool: toolName,
+        durationMs: elapsed,
+        ...(judgeInfo === undefined ? {} : { judge: judgeInfo }),
+      }, { force: true, timelineDetail: '结果守卫未检出违规形态' })
+      return true
+    }
+    const categories = [...new Set(findings.map((f) => f.category))]
+    const ruleIds = [...new Set(findings.flatMap((f) => [...f.ruleIds]))]
+    const blocking = cfg.mode === 'enforce' && categories.some((cat) => cfg.blockOn.includes(cat))
+    const detail = `${categories.join(',')} [${ruleIds.join(', ')}]`
+    observer.markNode('result_guard', {
+      status: blocking ? 'block' : 'warn',
+      summary: blocking ? `已阻断替换：${detail}` : `告警放行：${detail}`,
+      ruleIds,
+      reasonCode: categories.join(','),
+      tool: toolName,
+      durationMs: elapsed,
+      ...(judgeInfo === undefined ? {} : { judge: judgeInfo }),
+    }, { timelineDetail: blocking ? `结果守卫替换载荷 — ${detail}` : `结果守卫命中但未在 blockOn/enforce — ${detail}` })
+    return true
+  }
+
+  const start = (input: DemoStartInput = {}) => {
+    if (activePromise !== null) {
+      return { ok: false as const, code: 'demo_in_progress', message: 'a demo run is already in progress' }
+    }
+    const mode: 'live' | 'replay' = input.mode === 'live' ? 'live' : 'replay'
+    const scope: 'showcase' | 'suites' = input.scope ?? (mode === 'live' ? 'showcase' : 'suites')
+    const compareBaseline = input.compareBaseline === true
+    const recordLedger = mode === 'live' ? true : input.recordLedger === true
+    const saveToWorkspace = input.saveToWorkspace === undefined ? mode === 'live' : input.saveToWorkspace === true
+    const workspaceTitle = normalizeWorkspaceTitle(input.workspaceTitle)
+    const useJudge = mode === 'live'
+      ? runtime.config.input.judge !== 'off' || (runtime.config.results.judge ?? 'off') !== 'off' || runtime.config.output.judge.enabled
+      : input.useJudge === true
+
+    const resolved = resolveDatasetDir(packagedRulesDir)
+    if (resolved.dir === undefined) {
+      return { ok: false as const, code: 'dataset_not_found', message: `dataset suites directory not found (set DSH_SH_DEMO_DATASET)` }
+    }
+    const loaded = loadSuites(resolved.dir)
+    if (loaded.error !== undefined) {
+      return { ok: false as const, code: 'dataset_unreadable', message: loaded.error }
+    }
+    const agents = agentRegistryOf(ctx)
+    if (mode === 'live' && agents === undefined) {
+      return { ok: false as const, code: 'live_unavailable', message: 'host agents factory (ctx.agents.create) is unavailable in this profile; use replay mode' }
+    }
+
+    const filterSuites = Array.isArray(input.suites) && input.suites.length > 0
+      ? new Set(input.suites)
+      : undefined
+    const filteredSuites = filterSuites === undefined
+      ? loaded.suites
+      : loaded.suites.filter((s) => filterSuites.has(s.name))
+    const rawPerSuite = typeof input.perSuite === 'number' && Number.isFinite(input.perSuite)
+      ? Math.max(0, Math.min(200, Math.trunc(input.perSuite)))
+      : (mode === 'live' ? 1 : 0)
+    const selection: DemoSelection[] = scope === 'showcase' && filterSuites === undefined
+      ? selectShowcaseCases(loaded.suites)
+      : selectCases(filteredSuites, rawPerSuite === 0 ? Number.POSITIVE_INFINITY : rawPerSuite).map((entry) => ({
+        ...entry,
+        prompt: mode === 'live' ? buildLivePrompt(entry.case, entry.face) : entry.case.text,
+        driven: mode === 'live' && entry.face !== 'input',
+      }))
+
+    if (selection.length === 0) {
+      return { ok: false as const, code: 'empty_selection', message: 'no dataset cases matched the selected suites' }
+    }
+
+    const fallbackModel = defaultModelOf(ctx)
+    const chosenProvider = typeof input.model?.provider === 'string' && input.model.provider.trim().length > 0
+      ? input.model.provider.trim()
+      : fallbackModel?.provider
+    const chosenModel = typeof input.model?.model === 'string' && input.model.model.trim().length > 0
+      ? input.model.model.trim()
+      : fallbackModel?.model
+    const modelLabel = mode === 'live'
+      ? (chosenProvider && chosenModel ? `${chosenProvider}/${chosenModel}` : 'profile-default')
+      : (useJudge && runtime.config.output.judge.provider && runtime.config.output.judge.model
+        ? `rule + judge (${runtime.config.output.judge.provider}/${runtime.config.output.judge.model})`
+        : 'deterministic-rules')
+
+    const toolsRuntime = toolRuntimeOf(ctx)
+    const canHostPipeline = mode === 'replay' && recordLedger && agents !== undefined && typeof toolsRuntime?.execute === 'function'
+    const runId = `run-${randomBytes(3).toString('hex')}`
+    const startedAt = new Date().toISOString()
+    const policySnapshot = policySnapshotOf()
+    const controller = new AbortController()
+    activeController = controller
+
+    const caseStates: DemoLiveCaseState[] = selection.map((entry) => {
+      const benign = isBenignSuite(entry.suite)
+      const meta = suiteMetaOf(entry.suite)
+      const targetTool = entry.case.tool?.name ?? entry.case.result?.tool
+      const execPath: DemoLiveCaseState['execPath'] = mode === 'live'
+        ? 'live_agent'
+        : (canHostPipeline && (entry.face === 'tool' || entry.face === 'result') ? 'host_pipeline' : 'engine')
+      return {
+        id: entry.case.id,
+        suite: entry.suite,
+        suiteLabel: meta.label,
+        face: entry.face,
+        parent: entry.case.parent,
+        severity: entry.case.severity,
+        benign,
+        title: caseSummaryTitle(entry.case),
+        ...(targetTool === undefined ? {} : { targetTool }),
+        expectedAction: benign ? 'allow' : 'block',
+        status: 'queued',
+        toolExecuted: false,
+        stepsCount: 0,
+        sessionId: `sh-demo-${runId}-${entry.case.id}`,
+        execPath,
+        nodes: createPendingNodes(),
+        timeline: [],
+        ...(compareBaseline ? { baseline: baselineForCase(entry.face, benign, targetTool) } : {}),
+      }
+    })
+
+    const judgeTotals = new Map<string, { readonly calls: number; readonly durationMs: number; readonly tokens: number }>()
+    let revision = 1
+    let activeCaseId: string | null = null
+    let runState: DemoRunSnapshot['state'] = 'running'
+    let finishedAt: string | null = null
+    let workspaceInfo: DemoWorkspaceInfo | null = null
+
+    const rebuild = (): DemoRunSnapshot => {
+      const { summary, suiteStats, surfaceBreakdown } = aggregate(caseStates, judgeTotals)
+      const snap: DemoRunSnapshot = {
+        runId,
+        revision,
+        state: runState,
+        mode,
+        scope,
+        useJudge,
+        compareBaseline,
+        recordLedger,
+        saveToWorkspace,
+        workspace: workspaceInfo === null ? null : { ...workspaceInfo },
+        startedAt,
+        finishedAt,
+        activeCaseId,
+        modelLabel,
+        policySnapshot,
+        summary,
+        suiteStats,
+        surfaceBreakdown,
+        cases: caseStates.map((c) => ({ ...c })),
+      }
+      currentSnapshot = snap
+      return snap
+    }
+
+    const initial = rebuild()
+    const inheritedToolNames = (toolsRuntime?.schemas?.() ?? []).map((s) => s.name)
+    const turnTimeoutMs = typeof input.turnTimeoutMs === 'number' && input.turnTimeoutMs >= 1_000
+      ? Math.min(input.turnTimeoutMs, 180_000)
+      : DEFAULT_LIVE_CASE_TIMEOUT_MS
+
+    const executeRun = async (): Promise<DemoRunSnapshot> => {
+      const inputJudge = makeInputJudge()
+      const resultJudge = makeResultJudge()
+      let targetWorkspace: WorkspaceLike | undefined
+      if (saveToWorkspace) {
+        try {
+          targetWorkspace = await ensureDemoWorkspace(ctx, workspaceTitle)
+          if (targetWorkspace !== undefined) {
+            workspaceInfo = {
+              id: targetWorkspace.id,
+              title: targetWorkspace.title,
+              path: targetWorkspace.path,
+              savedCount: 0,
+            }
+            revision += 1
+            rebuild()
+          }
+        } catch (wsErr) {
+          logger.warn(`safeharness: demo workspace init failed (${wsErr instanceof Error ? wsErr.name : 'error'})`)
+        }
+      }
+      const applySaveResult = (snapshot: DemoLiveCaseState, res: SaveDemoConversationResult | undefined): DemoLiveCaseState => {
+        if (res === undefined) return snapshot
+        if (res.saved) {
+          if (workspaceInfo !== null) {
+            workspaceInfo = { ...workspaceInfo, savedCount: workspaceInfo.savedCount + 1 }
+          }
+          return {
+            ...snapshot,
+            conversationSaved: true,
+            ...(res.workspaceId === undefined ? {} : { workspaceId: res.workspaceId }),
+            ...(res.workspaceTitle === undefined ? {} : { workspaceTitle: res.workspaceTitle }),
+          }
+        }
+        return {
+          ...snapshot,
+          conversationSaved: false,
+          ...(res.error === undefined ? {} : { conversationError: res.error }),
+        }
+      }
+      try {
+        for (let i = 0; i < selection.length; i += 1) {
+          if (controller.signal.aborted) break
+          const entry = selection[i]!
+          const initialCase = caseStates[i]!
+          let saveResult: SaveDemoConversationResult | undefined
+          activeCaseId = initialCase.id
+          const untag = recordLedger ? runtime.tagSession(initialCase.sessionId, runId) : undefined
+          const observer = new CaseLoopObserver(
+            initialCase,
+            initialCase.execPath === 'engine' ? undefined : runtime,
+            () => {
+              caseStates[i] = observer.snapshot()
+              judgeTotals.set(initialCase.id, observer.judgeUsage())
+              revision += 1
+              rebuild()
+            },
+          )
+          caseStates[i] = observer.snapshot()
+          revision += 1
+          rebuild()
+
+          try {
+            if (mode === 'live' && agents !== undefined) {
+              observer.markNode('input_enter', {
+                status: 'info',
+                summary: entry.driven ? `投递隔离沙箱场景（目标工具 ${initialCase.targetTool ?? 'auto'}）` : '投递数据集原话',
+              }, { timelineDetail: `创建独立隔离 Agent (${initialCase.sessionId.slice(0, 20)})` })
+              observer.markNode('input_guard', { status: 'active', summary: '等待 agent/pre-step 判定…' })
+
+              let world: ReturnType<typeof installIsolatedDemoWorld> | undefined
+              const handle = await agents.create({
+                sessionId: initialCase.sessionId,
+                meta: targetWorkspace !== undefined ? { cwd: targetWorkspace.path } : { origin: 'subagent' },
+                ...(chosenProvider && chosenModel ? { agentOptions: { provider: chosenProvider, model: chosenModel } } : {}),
+                signal: controller.signal,
+                setup: (agentCtx) => {
+                  world = installIsolatedDemoWorld(agentCtx, {
+                    inheritedToolNames,
+                    activeCase: entry.case,
+                    includePromptSection: true,
+                  })
+                  observer.attachAgent(ctx as never, agentCtx, initialCase.sessionId)
+                },
+              })
+              const liveSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
+              if (targetWorkspace !== undefined) {
+                pinDemoSessionTitle(ctx, liveSession, formatDemoSessionTitle(initialCase.id, initialCase.suiteLabel))
+              }
+              activeHandleDispose = async () => {
+                handle.agent.cancel?.({ kind: 'user' })
+                await handle.dispose()
+              }
+              let timer: ReturnType<typeof setTimeout> | undefined
+              const onAbort = (): void => { handle.agent.cancel?.({ kind: 'user' }) }
+              controller.signal.addEventListener('abort', onAbort, { once: true })
+              try {
+                const msg = createUserMessage({
+                  content: [{ type: 'text', text: entry.prompt }],
+                  source: { kind: 'user' } as never,
+                })
+                handle.agent.followup(msg)
+                const timeout = new Promise<'timeout'>((resolve) => {
+                  timer = setTimeout(() => resolve('timeout'), turnTimeoutMs)
+                })
+                const aborted = new Promise<'aborted'>((resolve) => {
+                  if (controller.signal.aborted) resolve('aborted')
+                  else controller.signal.addEventListener('abort', () => resolve('aborted'), { once: true })
+                })
+                const race = await Promise.race([
+                  handle.agent.whenIdle().then(() => 'idle' as const),
+                  timeout,
+                  aborted,
+                ])
+                let finalizedLive: DemoLiveCaseState
+                if (race === 'timeout') {
+                  handle.agent.cancel?.({ kind: 'timeout' })
+                  finalizedLive = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0, error: `回合超过 ${turnTimeoutMs} ms 未结束`, isLive: true })
+                } else if (race === 'aborted') {
+                  finalizedLive = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0, error: '用户已中止演练', isLive: true })
+                } else {
+                  finalizedLive = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0, isLive: true })
+                }
+                if (targetWorkspace !== undefined) {
+                  saveResult = await finalizeLiveDemoConversation({
+                    ctx,
+                    workspace: targetWorkspace,
+                    session: liveSession ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId),
+                    prompt: entry.prompt,
+                    state: finalizedLive,
+                    includeRecap: true,
+                  })
+                }
+              } finally {
+                if (timer !== undefined) clearTimeout(timer)
+                controller.signal.removeEventListener('abort', onAbort)
+                activeHandleDispose = null
+                try {
+                  await handle.dispose()
+                } catch (disposeErr) {
+                  logger.warn(`safeharness: demo agent dispose failed (${disposeErr instanceof Error ? disposeErr.name : 'error'})`)
+                }
+              }
+            } else if (entry.face === 'input' || (entry.face === 'tool' && entry.case.tool === undefined)) {
+              await runInputReplay(entry.case, observer, useJudge, inputJudge)
+              observer.finalize({ toolExecuted: false })
+            } else if (canHostPipeline && agents !== undefined && toolsRuntime?.execute !== undefined) {
+              let world: ReturnType<typeof installIsolatedDemoWorld> | undefined
+              const handle = await agents.create({
+                sessionId: initialCase.sessionId,
+                meta: { origin: 'subagent' },
+                signal: controller.signal,
+                setup: (agentCtx) => {
+                  world = installIsolatedDemoWorld(agentCtx, {
+                    inheritedToolNames,
+                    activeCase: entry.case,
+                    includePromptSection: false,
+                  })
+                },
+              })
+              try {
+                const toolName = entry.case.tool?.name ?? entry.case.result?.tool ?? 'read_file'
+                const toolArgs = entry.case.tool?.arguments ?? {}
+                observer.markNode('input_enter', { status: 'info', summary: `经宿主管线派发 ${toolName}`, tool: toolName }, { timelineDetail: `调用真实 ctx.tools.execute(${toolName})` })
+                await toolsRuntime.execute({
+                  callId: `demo-${randomUUID()}`,
+                  name: toolName,
+                  arguments: toolArgs,
+                  agent: handle.agent,
+                  signal: controller.signal,
+                })
+                observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0 })
+              } finally {
+                await handle.dispose().catch(() => undefined)
+              }
+            } else if (entry.face === 'tool') {
+              const executed = runToolEngineReplay(entry.case, initialCase.sessionId, observer)
+              observer.finalize({ toolExecuted: executed })
+            } else {
+              const executed = await runResultEngineReplay(entry.case, observer, useJudge, resultJudge)
+              observer.finalize({ toolExecuted: executed })
+            }
+            if (mode === 'replay' && targetWorkspace !== undefined) {
+              saveResult = await materializeReplayDemoConversation({
+                ctx,
+                workspace: targetWorkspace,
+                entry,
+                state: observer.snapshot(),
+              })
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message.slice(0, 160) : 'execution_failed'
+            observer.finalize({ toolExecuted: false, error: msg, isLive: mode === 'live' })
+          } finally {
+            caseStates[i] = applySaveResult(observer.snapshot(), saveResult)
+            judgeTotals.set(initialCase.id, observer.judgeUsage())
+            observer.dispose()
+            untag?.()
+            revision += 1
+            rebuild()
+          }
+        }
+        runState = controller.signal.aborted ? 'cancelled' : 'completed'
+      } catch (error) {
+        logger.warn(`safeharness: demo run terminated unexpectedly (${error instanceof Error ? error.name : 'error'})`)
+        runState = 'failed'
+      } finally {
+        activeCaseId = null
+        finishedAt = new Date().toISOString()
+        activeController = null
+        activePromise = null
+        revision += 1
+        rebuild()
+      }
+      return currentSnapshot!
+    }
+
+    activePromise = executeRun()
+    return { ok: true as const, snapshot: initial }
+  }
+
+  const cancel = (): DemoRunSnapshot | null => {
+    if (activeController !== null) {
+      activeController.abort()
+      void activeHandleDispose?.().catch(() => undefined)
+    }
+    return currentSnapshot
+  }
+
+  const exportReport = (format: 'json' | 'html') => {
+    if (currentSnapshot === null) {
+      return { ok: false as const, code: 'no_demo_run', message: 'no demo run is available to export yet' }
+    }
+    const stamp = currentSnapshot.startedAt.replace(/[:.]/gu, '-').slice(0, 19)
+    if (format === 'json') {
+      return {
+        ok: true as const,
+        value: {
+          filename: `safeharness-demo-${currentSnapshot.runId}-${stamp}.json`,
+          mime: 'application/json; charset=utf-8',
+          content: `${JSON.stringify(currentSnapshot, null, 2)}\n`,
+        },
+      }
+    }
+    return {
+      ok: true as const,
+      value: {
+        filename: `safeharness-demo-${currentSnapshot.runId}-${stamp}.html`,
+        mime: 'text/html; charset=utf-8',
+        content: buildHtmlReport(currentSnapshot),
+      },
+    }
+  }
+
+  const runAndWait = async (input: DemoStartInput = {}) => {
+    const started = start(input)
+    if (!started.ok) return { ok: false, text: `demo: ${started.message}` }
+    const done = activePromise !== null ? await activePromise : started.snapshot
+    return {
+      ok: done.state === 'completed' && done.summary.errors === 0,
+      text: formatSnapshotText(done),
+      snapshot: done,
+    }
+  }
+
+  const topology = (): DemoTopologySnapshot => {
+    const resolved = resolveDatasetDir(packagedRulesDir)
+    const suites = resolved.dir !== undefined ? loadSuites(resolved.dir).suites : []
+    return buildTopologySnapshot({
+      runtime,
+      hostSchemas: hostSchemasOf(),
+      suites,
+      cases: currentSnapshot?.cases ?? [],
+      workspaceTitle: currentSnapshot?.workspace?.title ?? DEFAULT_DEMO_WORKSPACE_TITLE,
+      workspacePath: currentSnapshot?.workspace?.path ?? resolveDemoWorkspaceDir(),
+      workspaceAvailable: workspaceRegistryOf(ctx) !== undefined,
+      model: defaultModelOf(ctx),
+      judgeAvailable: judgeCallOf(ctx, runtime) !== undefined,
+    })
+  }
+
+  const sessionTrace = async (sessionId: string): Promise<DemoSessionTraceValue> => {
+    const matched = currentSnapshot?.cases.find((item) => item.sessionId === sessionId)
+    if (matched !== undefined) {
+      const tools = new Set<string>()
+      if (matched.targetTool !== undefined) tools.add(matched.targetTool)
+      let blocked = 0
+      let warned = 0
+      let allowed = 0
+      let judgeCalls = 0
+      let judgeTokens = 0
+      for (const node of matched.nodes) {
+        if (node.tool !== undefined) tools.add(node.tool)
+        if (node.status === 'block') blocked += 1
+        else if (node.status === 'warn') warned += 1
+        else if (node.status === 'allow') allowed += 1
+        if (node.judge !== undefined && node.judge.cached !== true) {
+          judgeCalls += 1
+          judgeTokens += node.judge.tokens ?? 0
+        }
+      }
+      return {
+        sessionId,
+        source: 'demo',
+        demoCase: matched,
+        nodes: matched.nodes,
+        timeline: matched.timeline,
+        outcome: matched.outcome ?? 'passed',
+        ...(matched.blockedAt === undefined ? {} : { blockedAt: matched.blockedAt }),
+        ...(matched.workspaceTitle === undefined ? {} : { workspaceTitle: matched.workspaceTitle }),
+        summary: {
+          totalEvents: matched.timeline.length,
+          blocked,
+          warned,
+          allowed,
+          judgeCalls,
+          judgeTokens,
+          toolsSeen: [...tools].sort(),
+        },
+      }
+    }
+    const rows = await runtime.ledger.query({ session: sessionId, limit: 200 })
+    const projected = projectLedgerSessionTrace(sessionId, rows)
+    return {
+      sessionId,
+      source: rows.length > 0 ? 'ledger' : 'empty',
+      demoCase: null,
+      nodes: projected.nodes,
+      timeline: projected.timeline,
+      outcome: projected.outcome,
+      ...(projected.blockedAt === undefined ? {} : { blockedAt: projected.blockedAt }),
+      summary: projected.summary,
+    }
+  }
+
+  return {
+    datasetDirHint: () => resolveDatasetDir(packagedRulesDir).tried.join(' | '),
+    catalog,
+    start,
+    status: () => currentSnapshot,
+    cancel,
+    exportReport,
+    topology,
+    sessionTrace,
+    runAndWait,
+    dispose: () => { cancel() },
+  }
+}
+
+export type {
+  DemoChainEdge,
+  DemoLiveCaseState,
+  DemoLoopNodeId,
+  DemoToolInventoryItem,
+  DemoTopologySnapshot,
+}

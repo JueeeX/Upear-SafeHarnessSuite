@@ -32,8 +32,9 @@ import { normalizeInput } from '../engine/normalize.js'
 import type { Decision } from '../engine/types.js'
 import { ReasonCode } from '../engine/types.js'
 import { foundSomething, type Runtime } from '../runtime.js'
+import { maxSeverity } from '../engine/index.js'
 import { createInputJudge } from '../judge/input.js'
-import { judgeLedgerMetrics } from '../judge/client.js'
+import { judgeLedgerMetrics, withJudgeCache } from '../judge/client.js'
 import { judgeCallOf } from './llm.js'
 import {
   agentIdOf, emptyUserMessages, rewriteUserText, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf, userInputText,
@@ -57,8 +58,10 @@ const ENGINE_UNAVAILABLE_DECISION: Decision = {
 export function installInputHook(ctx: Context, runtime: Runtime): void {
   /** Failure codes already reported; one ledger line per distinct cause, not per turn. */
   const reported = new Set<string>()
-  /** Input judge handle; its route is read per call, and `available` tracks the llm service. */
-  const inputJudge = createInputJudge(judgeCallOf(ctx, runtime))
+  /** Input judge handle; route is read per call and `ok` verdicts are cached briefly by digest. */
+  const inputJudge = withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime)), {
+    routeKey: () => `${runtime.config.output.judge.provider}/${runtime.config.output.judge.model}`,
+  })
 
   /** Record one engine failure (first occurrence per code) without any content. */
   const reportEngineFailure = (code: string): void => {
@@ -164,21 +167,68 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
 
       // Normalization is a precondition, not a finding: the same rules run on the
       // cleaned text, and a changed-allowed step enters with the cleaned messages.
+      // Stripped HTML comment bodies are also evaluated separately (1.22.0) so an
+      // attack hidden inside `<!-- ... -->` cannot vanish silently with zero finding.
       const normalization = runtime.config.input.normalize
         ? normalizeInput(text)
-        : { text, changed: false, zeroWidth: 0, comments: 0 }
+        : { text, changed: false, zeroWidth: 0, comments: 0, commentTexts: [] }
       const scanned = normalization.text
-      // A message made only of invisible characters leaves nothing to scan; pass
-      // it through unchanged rather than entering an empty turn.
-      if (scanned.length === 0) return next()
+      const commentPayload = normalization.commentTexts.length > 0
+        ? normalization.commentTexts.join('\n')
+        : ''
+      // A message made only of invisible characters (and empty comments) leaves
+      // nothing to scan; pass it through unchanged rather than entering an empty turn.
+      if (scanned.length === 0 && commentPayload.length === 0) return next()
 
-      const { decision, blocked, sidecarError } = await evaluate(scanned)
+      const primary = scanned.length > 0
+        ? await evaluate(scanned)
+        : { decision: { kind: 'allow' as const, reasonCode: ReasonCode.None, ruleIds: [] }, blocked: false }
+      let decision = primary.decision
+      let blocked = primary.blocked
+      let sidecarError = primary.sidecarError
+      let hiddenInComment = false
+      if (commentPayload.length > 0) {
+        const commentEval = await evaluate(commentPayload)
+        if (commentEval.blocked) blocked = true
+        if (sidecarError === undefined && commentEval.sidecarError !== undefined) {
+          sidecarError = commentEval.sidecarError
+        }
+        if (foundSomething(commentEval.decision)) {
+          hiddenInComment = true
+          if (!foundSomething(decision)) {
+            decision = commentEval.decision
+          } else {
+            const mergedIds = [...new Set([...decision.ruleIds, ...commentEval.decision.ruleIds])].sort()
+            const highest = maxSeverity(decision.severity, commentEval.decision.severity)
+            const commentWins = highest !== decision.severity
+            decision = {
+              ...decision,
+              ruleIds: mergedIds,
+              severity: highest,
+              reasonCode: decision.reasonCode === ReasonCode.InputSql || commentEval.decision.reasonCode === ReasonCode.InputSql
+                ? ReasonCode.InputSql
+                : commentWins ? commentEval.decision.reasonCode : decision.reasonCode,
+              category: commentWins ? commentEval.decision.category : decision.category,
+            }
+          }
+        }
+      }
       const hit = foundSomething(decision)
-      // A structural denial is already the strongest answer; judging on top of it
-      // would spend a call to learn what we already act on.
-      const wouldDeny = hit && (mode === 'enforce' || blocked)
-
       const judgeMode = runtime.config.input.judge
+      // 1.22.0: Honour `input.mode` and let `input.judge: flagged` actually execute.
+      // Critical rules and dangerous SQL deny immediately without spending a judge call;
+      // lower-severity hits also deny immediately when no judge is configured/available
+      // (fail-safe), or pass to the semantic judge when `flagged`/`always` is active so
+      // semantic review can confirm true abuse and soften false-positive phrase hits.
+      const structuralImmediate = hit && (
+        blocked
+        || decision.severity === 'critical'
+        || decision.reasonCode === ReasonCode.InputSql
+        || judgeMode === 'off'
+        || !inputJudge.available
+      )
+      const wouldDeny = blocked || (mode === 'enforce' && structuralImmediate)
+
       const judgeEligible = inputJudge.available
         && !wouldDeny
         && (judgeMode === 'always' || (judgeMode === 'flagged' && hit))
@@ -187,8 +237,11 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       let judgeUncertain = false
       const judgeLabels: Record<string, string> = {}
       let judgeMetrics: Record<string, number | boolean | undefined> = {}
+      const judgeInput = commentPayload.length > 0 && scanned.length > 0
+        ? `${scanned}\n${commentPayload}`
+        : scanned.length > 0 ? scanned : commentPayload
       if (judgeEligible) {
-        const verdict = await inputJudge.review(scanned, {
+        const verdict = await inputJudge.review(judgeInput, {
           maxChars: runtime.config.output.judge.maxChars,
           timeoutMs: runtime.config.input.judgeTimeoutMs,
           // 1.21.0: the input surface's own completion budget (falls back to the
@@ -203,13 +256,18 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         judgeUncertain = !(verdict.status === 'ok' && (verdict.verdict === 'allow' || verdict.verdict === 'block'))
         judgeLabels['judge'] = judgeBlocked ? 'block' : verdict.verdict === 'allow' ? 'allow' : 'unknown'
         judgeLabels['judge_status'] = verdict.status
+        if (typeof verdict.labels['category'] === 'string') judgeLabels['judge_reason'] = verdict.labels['category']
+        if (verdict.labels['cached'] === 'true') judgeLabels['judge_cached'] = 'true'
         // Namespaced for the same reason as the output surface (1.20.0): the judge and
         // this hook both measure `chars`, and a flat merge let the judge's number
         // overwrite the user text's. See `judgeLedgerMetrics`.
         judgeMetrics = judgeLedgerMetrics(verdict.metrics)
       }
       const uncertainDeny = judged && judgeUncertain && runtime.config.input.judgeFailClosed
-      const deny = wouldDeny || judgeBlocked || uncertainDeny
+      const judgeWantsDeny = judgeBlocked || uncertainDeny
+      // `mode: 'warn'` records judge hits as warnings instead of silently rejecting the turn.
+      const deny = blocked || (mode === 'enforce' && (wouldDeny || judgeWantsDeny))
+      const flaggedWarn = !deny && (hit || judgeWantsDeny)
 
       // Only label when the sidecar is configured: the built-in path's ledger lines
       // keep their pre-1.2.0 shape.
@@ -224,6 +282,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         if (normalization.zeroWidth > 0) labels['zero_width'] = 'removed'
         if (normalization.comments > 0) labels['html_comment'] = 'removed'
       }
+      if (hiddenInComment) labels['hidden_in_comment'] = 'true'
       if (emptyCount > 0) {
         // The turn had real text AND a stale empty user message: this is the shape that
         // made a poisoned session look perfectly normal until the provider answered 400.
@@ -281,9 +340,9 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         return { kind: 'reject' }
       }
 
-      if (hit) {
-        // warn / observe: record and continue untouched. No context is injected —
-        // telling the model it was inspected pollutes the conversation (§6.4).
+      if (flaggedWarn) {
+        // warn / observe (or a high/medium hit cleared to safe by the semantic judge):
+        // record and continue without revealing guard details in conversation.
         runtime.audit('input_denied', { ...base, decision: 'warn', metrics })
         runtime.count('warn', sessionId)
         return enter()

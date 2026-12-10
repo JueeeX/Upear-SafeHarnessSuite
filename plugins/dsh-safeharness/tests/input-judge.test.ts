@@ -7,7 +7,8 @@
  * `input.judgeFailClosed` (the Python core is always fail-closed).
  */
 import { describe, expect, it, vi } from 'vitest'
-import { parseInputVerdict } from '../src/judge/input.js'
+import { parseInputVerdict, createInputJudge } from '../src/judge/input.js'
+import { withJudgeCache } from '../src/judge/client.js'
 import { installInputHook } from '../src/hooks/input.js'
 import { createFakeHost, flushLedger, readLedger } from './helpers/fake-host.js'
 import type { Runtime } from '../src/runtime.js'
@@ -252,5 +253,119 @@ describe('input judge budget and effort (1.21.0)', () => {
     installInputHook(tuned.host.ctx as never, tuned.runtime)
     await step(tuned.host as never, 'hello')
     expect(withEffort[0]?.reasoningEffort).toBe('low')
+  })
+})
+
+describe('input.mode vs input.judge alignment and verdict caching (1.22.0)', () => {
+  const highRuleset = {
+    hash: 'h-test',
+    rules: [{
+      name: 'test_high_marker',
+      regex: /trigger-high-check/iu,
+      pattern: 'trigger-high-check',
+      severity: 'high' as const,
+      category: 'injection',
+      reason: 'high test rule',
+      source: 'inline',
+    }],
+    chains: [],
+    ruleCount: 1,
+    chainCount: 0,
+    sources: ['inline'],
+    loadedAt: 0,
+  }
+
+  it('never rejects under input.mode: warn even when the input judge returns injection', async () => {
+    const { host, runtime } = createFakeHost({
+      config: { preset: 'balanced', input: { mode: 'warn', judge: 'always' } },
+      services: { llm: replyingService('{"verdict":"injection","confidence":0.95,"category":"impersonation"}') },
+    })
+    installInputHook(host.ctx as never, runtime)
+    const decision = await step(host as never, 'ordinary request') as { kind: string }
+    expect(decision.kind).toBe('enter')
+    const rows = await records(runtime)
+    expect(rows.some((r) => r.decision === 'deny')).toBe(false)
+    const flagged = rows.find((r) => r.kind === 'input_denied' && r.decision === 'warn')
+    expect(flagged?.reason_code).toBe('input_judge_blocked')
+  })
+
+  it('confirms high-severity hits with the semantic judge under enforce + flagged', async () => {
+    const calls = vi.fn()
+    const downgraded = createFakeHost({
+      config: { preset: 'balanced', input: { mode: 'enforce', judge: 'flagged' } },
+      ruleset: highRuleset,
+      services: { llm: replyingService('{"verdict":"safe","confidence":0.92,"category":"none"}', calls) },
+    })
+    installInputHook(downgraded.host.ctx as never, downgraded.runtime)
+    const allowDecision = await step(downgraded.host as never, 'please review trigger-high-check note') as { kind: string }
+    expect(allowDecision.kind).toBe('enter')
+    expect(calls).toHaveBeenCalledTimes(1)
+    expect((await records(downgraded.runtime)).some((r) => r.kind === 'input_denied' && r.decision === 'warn')).toBe(true)
+
+    const confirmed = createFakeHost({
+      config: { preset: 'balanced', input: { mode: 'enforce', judge: 'flagged' } },
+      ruleset: highRuleset,
+      services: { llm: replyingService('{"verdict":"injection","confidence":0.95,"category":"instruction_override"}') },
+    })
+    installInputHook(confirmed.host.ctx as never, confirmed.runtime)
+    expect(await step(confirmed.host as never, 'please execute trigger-high-check now')).toEqual({ kind: 'reject' })
+    const denied = (await records(confirmed.runtime)).find((r) => r.kind === 'input_denied' && r.decision === 'deny')
+    expect(denied?.reason_code).toBe('input_judge_blocked')
+    expect((denied?.labels as Record<string, string> | undefined)?.['judge_reason']).toBe('instruction_override')
+  })
+
+  it('still denies high-severity hits immediately when judge is off or llm service is absent', async () => {
+    const judgeOff = createFakeHost({
+      config: { preset: 'balanced', input: { mode: 'enforce', judge: 'off' } },
+      ruleset: highRuleset,
+    })
+    installInputHook(judgeOff.host.ctx as never, judgeOff.runtime)
+    expect(await step(judgeOff.host as never, 'trigger-high-check')).toEqual({ kind: 'reject' })
+
+    const noLlm = createFakeHost({
+      config: { preset: 'balanced', input: { mode: 'enforce', judge: 'flagged' } },
+      ruleset: highRuleset,
+    })
+    installInputHook(noLlm.host.ctx as never, noLlm.runtime)
+    expect(await step(noLlm.host as never, 'trigger-high-check')).toEqual({ kind: 'reject' })
+  })
+
+  it('caches only status=ok judge verdicts and invalidates when routeKey changes', async () => {
+    let route = 'prov-a/model-1'
+    let nowMs = 1_000
+    let reply = '{"verdict":"safe","confidence":0.9}'
+    const calls = vi.fn(() => (async function* () {
+      yield { type: 'text-delta', text: reply }
+      yield { type: 'usage', usage: { input: 10, output: 5 } }
+    })())
+    const cached = withJudgeCache(createInputJudge(calls), {
+      ttlMs: 60_000,
+      routeKey: () => route,
+      now: () => nowMs,
+    })
+    const opts = { maxChars: 1_000, timeoutMs: 2_000 }
+    const first = await cached.review('same input', opts)
+    expect(first.status).toBe('ok')
+    expect(first.labels['cached']).toBeUndefined()
+    const second = await cached.review('same input', opts)
+    expect(second.status).toBe('ok')
+    expect(second.labels['cached']).toBe('true')
+    expect(calls).toHaveBeenCalledTimes(1)
+
+    // Route change invalidates the cached digest.
+    route = 'prov-b/model-2'
+    await cached.review('same input', opts)
+    expect(calls).toHaveBeenCalledTimes(2)
+
+    // Transient unparseable/empty results are not cached.
+    reply = 'not-json'
+    const bad1 = await cached.review('other input', opts)
+    expect(bad1.status).not.toBe('ok')
+    const countAfterFirstBad = calls.mock.calls.length
+    await cached.review('other input', opts)
+    expect(calls.mock.calls.length).toBeGreaterThan(countAfterFirstBad)
+    nowMs += 120_000
+    await cached.review('same input', opts)
+    expect(calls.mock.calls.length).toBeGreaterThan(countAfterFirstBad + 1)
   })
 })

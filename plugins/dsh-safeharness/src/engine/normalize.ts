@@ -16,7 +16,10 @@
 const ZERO_WIDTH = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF\u00AD]/gu
 
 /** HTML comments: often used to hide instructions from a human reading the text. */
-const HTML_COMMENT = /<!--[\s\S]*?-->/gu
+const HTML_COMMENT = /<!--([\s\S]*?)-->/gu
+
+/** Hard cap on combined normalized comment body length retained for side-channel scanning. */
+const MAX_COMMENT_EXTRACT_CHARS = 65_536
 
 /** What normalization changed. */
 export interface NormalizedInput {
@@ -28,24 +31,34 @@ export interface NormalizedInput {
   readonly zeroWidth: number
   /** HTML comments removed. */
   readonly comments: number
+  /** Normalized inner texts of stripped HTML comments so callers can still detect hidden injections. */
+  readonly commentTexts: readonly string[]
 }
 
 /**
  * Clean one text block.
  *
  * @param text - untrusted text; non-strings are treated as empty.
- * @returns the cleaned text plus size-only counts.
+ * @returns the cleaned text plus size-only counts and extracted comment bodies.
  */
 export function normalizeInput(text: string): NormalizedInput {
   const raw = typeof text === 'string' ? text : ''
   let zeroWidth = 0
   let comments = 0
+  let extractedChars = 0
+  const commentTexts: string[] = []
   const stripped = raw.replace(ZERO_WIDTH, () => {
     zeroWidth += 1
     return ''
   })
-  const uncommented = stripped.replace(HTML_COMMENT, () => {
+  const uncommented = stripped.replace(HTML_COMMENT, (_full, inner: string) => {
     comments += 1
+    const cleanedInner = inner.normalize('NFKC').trim()
+    if (cleanedInner.length > 0 && extractedChars < MAX_COMMENT_EXTRACT_CHARS) {
+      const slice = cleanedInner.slice(0, MAX_COMMENT_EXTRACT_CHARS - extractedChars)
+      commentTexts.push(slice)
+      extractedChars += slice.length
+    }
     return ''
   })
   // NFKC folds full-width letters/punctuation and compatibility forms, so
@@ -56,5 +69,6 @@ export function normalizeInput(text: string): NormalizedInput {
     changed: folded !== raw,
     zeroWidth,
     comments,
+    commentTexts,
   }
 }

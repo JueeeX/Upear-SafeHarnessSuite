@@ -3,7 +3,6 @@
  * returns redacted data only, and is safe to call at any time.
  * @module
  */
-import { existsSync, statSync } from 'node:fs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { Runtime } from '../runtime.js'
@@ -12,7 +11,7 @@ import type { PatrolReport } from '../patrol/index.js'
 import { AUDIT_KINDS } from '../audit/types.js'
 import type { AuditKind } from '../audit/types.js'
 import type { DraftKind, DraftResult, RuleDrafter } from '../draft/rule.js'
-import { tryLoadRuleSet } from '../engine/rules.js'
+import { checkRulesDirectory } from '../engine/rules.js'
 import { packagedRulesDir } from '../util/packaged.js'
 import type { JudgeCommandTarget } from './commands.js'
 import { VERSION } from '../version.js'
@@ -330,11 +329,14 @@ export function rulesCheckTool(runtime: Runtime): ToolDefinition {
       render: (_args, value) => asText(value),
     },
     execute(args) {
-      const configured = runtime.config.rules.dir.trim()
-      const given = typeof args.dir === 'string' ? args.dir.trim() : ''
-      const dir = given === '' ? configured : given
-      const source = given === '' ? 'rules.dir' : 'given directory'
-      if (dir === '') {
+      const given = typeof args.dir === 'string' ? args.dir : undefined
+      const result = checkRulesDirectory({
+        configuredDir: runtime.config.rules.dir,
+        ...(given === undefined ? {} : { givenDir: given }),
+        packagedRulesDir: packagedRulesDir(),
+        inline: runtime.config.rules.inline,
+      })
+      if (result.status === 'not_configured') {
         return Promise.resolve(toJson({
           ok: false,
           status: 'not_configured',
@@ -342,42 +344,37 @@ export function rulesCheckTool(runtime: Runtime): ToolDefinition {
           applied: false,
         }))
       }
-      if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+      if (result.status === 'not_found') {
         return Promise.resolve(toJson({
           ok: false,
           status: 'not_found',
-          source,
-          dir,
+          source: result.source,
+          dir: result.dir,
           reason: 'directory not found',
           applied: false,
         }))
       }
-      const result = tryLoadRuleSet({
-        packagedRulesDir: packagedRulesDir(),
-        dir,
-        inline: runtime.config.rules.inline,
-      })
       if (result.ok) {
         return Promise.resolve(toJson({
           ok: true,
           status: 'ok',
-          source,
-          dir,
-          ruleCount: result.ruleset.ruleCount,
-          chainCount: result.ruleset.chainCount,
-          rulesetHash: result.ruleset.hash.slice(0, 12),
+          source: result.source,
+          dir: result.dir,
+          ruleCount: result.ruleCount,
+          chainCount: result.chainCount,
+          rulesetHash: result.rulesetHash.slice(0, 12),
           applied: false,
         }))
       }
-      const shown = result.error.problems.slice(0, 10)
+      const shown = result.problems.slice(0, 10)
       return Promise.resolve(toJson({
         ok: false,
         status: 'invalid',
-        source,
-        dir,
-        problemCount: result.error.problems.length,
+        source: result.source,
+        dir: result.dir,
+        problemCount: result.problems.length,
         problems: shown,
-        truncated: result.error.problems.length - shown.length,
+        truncated: result.problems.length - shown.length,
         note: 'nothing was loaded or changed',
         applied: false,
       }))

@@ -67,6 +67,9 @@ export interface GlobalCounters {
   internalErrors: number
 }
 
+/** Subscriber invoked synchronously whenever an audit line is emitted (redacted metadata only). */
+export type AuditObserver = (kind: AuditKind, fields: AuditFields) => void
+
 /** What a hook may rely on. */
 export interface Runtime {
   readonly config: ResolvedConfig
@@ -83,6 +86,10 @@ export interface Runtime {
   audit(kind: AuditKind, fields?: AuditFields): void
   /** Append a record and propagate sink failure (enforcement paths). */
   auditStrict(kind: AuditKind, fields?: AuditFields): Promise<void>
+  /** Subscribe to live redacted audit emissions (used by the real-time demo observer). */
+  subscribeAudit(observer: AuditObserver): () => void
+  /** Tag every audit record for `sessionId` with `labels.demo_run = runId` until disposed. */
+  tagSession(sessionId: string, demoRunId: string): () => void
   /** Whether enforcement may proceed given ledger health (fail-closed when required). */
   ledgerPermitsEnforcement(): boolean
   /** Count one decision outcome globally and per session. */
@@ -113,7 +120,20 @@ export interface RuntimeOptions {
 export function createRuntime(options: RuntimeOptions): Runtime {
   const counters: GlobalCounters = { deny: 0, warn: 0, allow: 0, ask: 0, auditBlocked: 0, internalErrors: 0 }
   const warned = new Set<string>()
+  const observers = new Set<AuditObserver>()
+  const sessionTags = new Map<string, string>()
   let currentConfig = options.config
+
+  const notifyObservers = (kind: AuditKind, fields: AuditFields): void => {
+    if (observers.size === 0) return
+    for (const observer of observers) {
+      try {
+        observer(kind, fields)
+      } catch {
+        // An observer bug must never interfere with security enforcement or ledger appends.
+      }
+    }
+  }
 
   const runtime: Runtime = {
     get config(): ResolvedConfig {
@@ -136,11 +156,27 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     },
 
     audit(kind: AuditKind, fields: AuditFields = {}): void {
-      runtime.ledger.appendBestEffort(kind, decorate(fields))
+      const decorated = decorate(fields)
+      notifyObservers(kind, decorated)
+      runtime.ledger.appendBestEffort(kind, decorated)
     },
 
     auditStrict(kind: AuditKind, fields: AuditFields = {}): Promise<void> {
-      return runtime.ledger.append(kind, decorate(fields))
+      const decorated = decorate(fields)
+      notifyObservers(kind, decorated)
+      return runtime.ledger.append(kind, decorated)
+    },
+
+    subscribeAudit(observer: AuditObserver): () => void {
+      observers.add(observer)
+      return () => { observers.delete(observer) }
+    },
+
+    tagSession(sessionId: string, demoRunId: string): () => void {
+      sessionTags.set(sessionId, demoRunId)
+      return () => {
+        if (sessionTags.get(sessionId) === demoRunId) sessionTags.delete(sessionId)
+      }
     },
 
     ledgerPermitsEnforcement(): boolean {
@@ -181,9 +217,17 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     },
   }
 
-  /** Stamp plugin version so every line is attributable without joining files. */
+  /** Stamp plugin version (and optional demo-run marker) so every line is attributable. */
   function decorate(fields: AuditFields): AuditFields {
-    return { plugin_version: VERSION, ...fields } as AuditFields
+    const demoRun = typeof fields.session === 'string' ? sessionTags.get(fields.session) : undefined
+    if (demoRun === undefined) {
+      return { plugin_version: VERSION, ...fields } as AuditFields
+    }
+    return {
+      plugin_version: VERSION,
+      ...fields,
+      labels: { ...(fields.labels ?? {}), demo_run: demoRun },
+    } as AuditFields
   }
 
   return runtime

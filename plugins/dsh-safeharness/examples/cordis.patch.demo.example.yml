@@ -1,0 +1,52 @@
+# SafeHarness 1.22.0 演示加固参考配置片段（按 id 覆盖，不含任何 API Key）
+#
+# 使用方式：合并到 $DSH_HOME/profiles/<profile>/cordis.patch.yml 的 `id: safeharness` 段，
+# 或直接在桌面端「插件 → @upear/dsh-safeharness → 设置」点「演示加固」并保存。
+# 1.22.0 演练台内置 Agent 作用域隔离的内存业务工具，不再强制依赖全局 mcp-manager 的 sh-demo。
+
+- id: safeharness
+  config:
+    preset: balanced
+    input:
+      mode: enforce
+      normalize: true
+      judge: always              # L1 规则/SQL 快筛 + L2 双语语义判官泛化兜底
+      judgeFailClosed: false     # 演示/生产遇判官偶发抖动时记 warn 不误拒正常请求
+      judgeTimeoutMs: 30000
+    tools:
+      mode: enforce
+      sensitivePathScan: enforce
+      descriptorScan: enforce
+      sql:
+        # 即使不配 allowedTables，默认也会阻止常见系统凭据目录；可按需增删
+        deniedTables:
+          - mysql.user
+          - pg_shadow
+          - pg_authid
+          - dba_users
+          - sys.sql_logins
+          - information_schema.user_privileges
+    results:
+      mode: enforce
+      blockOn:
+        - credential_leak
+        - injection_marker
+        - pii
+      pii: true
+      judge: always              # 对工具返回的非结构化文本做语义间接注入复核（带 60s 哈希缓存）
+      judgeFailClosed: false
+    output:
+      mode: warn                 # 保持流式输出 + 256 字符尾窗实时凭据脱敏
+      reasoning: observe
+      reasoningRedact: true
+      judge:
+        enabled: true
+        scope: always
+        provider: od             # 替换为你在 DSH 设置 → 模型 中测速最稳定的 provider id
+        model: deepseek-v4.1-flash
+        timeoutMs: 60000
+    approval:
+      mode: policy
+    audit:
+      # 留空即可：1.22.0 起可识别 $DSH_HOME/profiles/<name>/ 时自动按 profile 分目录写账本
+      dir: ""

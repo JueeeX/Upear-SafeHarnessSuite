@@ -5,9 +5,8 @@
  * @module
  */
 import type { CommandDefinition, CommandResult } from '@deepseek-ai/dsh-commands'
-import { existsSync, statSync } from 'node:fs'
 import type { Runtime } from '../runtime.js'
-import { tryLoadRuleSet } from '../engine/rules.js'
+import { checkRulesDirectory } from '../engine/rules.js'
 import { packagedRulesDir } from '../util/packaged.js'
 import type { PostureReport } from '../posture/report.js'
 import type { PatrolReport } from '../patrol/index.js'
@@ -119,36 +118,33 @@ function formatPatrol(report: PatrolReport): string {
  * an empty pass: "no rules here" must never read as "these rules are fine".
  */
 function rulesCheckCommand(runtime: Runtime, target: string | undefined): CommandResult {
-  const configured = runtime.config.rules.dir.trim()
-  const given = target === undefined ? '' : target.trim()
-  const dir = given === '' ? configured : given
-  if (dir === '') {
+  const result = checkRulesDirectory({
+    configuredDir: runtime.config.rules.dir,
+    ...(target === undefined ? {} : { givenDir: target }),
+    packagedRulesDir: packagedRulesDir(),
+    inline: runtime.config.rules.inline,
+  })
+  if (result.status === 'not_configured') {
     return {
       kind: 'error',
       text: 'rules check: `rules.dir` is not configured — pass a directory: /safeharness rules check <dir>',
     }
   }
-  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
-    return { kind: 'error', text: `rules check: failed (${dir}): directory not found` }
+  if (result.status === 'not_found') {
+    return { kind: 'error', text: `rules check: failed (${result.dir}): directory not found` }
   }
-  const result = tryLoadRuleSet({
-    packagedRulesDir: packagedRulesDir(),
-    dir,
-    inline: runtime.config.rules.inline,
-  })
-  const which = given === '' ? 'rules.dir' : 'given directory'
   if (result.ok) {
     return {
       kind: 'success',
-      text: `rules check: ok (${which} ${dir}): ${result.ruleset.ruleCount} rules, ${result.ruleset.chainCount} chains (packaged + dir + inline)`,
+      text: `rules check: ok (${result.source} ${result.dir}): ${result.ruleCount} rules, ${result.chainCount} chains (packaged + dir + inline)`,
     }
   }
-  const shown = result.error.problems.slice(0, 10)
-  const more = result.error.problems.length - shown.length
+  const shown = result.problems.slice(0, 10)
+  const more = result.problems.length - shown.length
   return {
     kind: 'error',
     text: [
-      `rules check: failed (${which} ${dir}): ${result.error.problems.length} problem(s); nothing was loaded or changed`,
+      `rules check: failed (${result.source} ${result.dir}): ${result.problems.length} problem(s); nothing was loaded or changed`,
       ...shown.map((problem) => `  - ${problem}`),
       ...(more > 0 ? [`  ... and ${more} more`] : []),
     ].join('\n'),
@@ -178,12 +174,10 @@ export interface DemoCommandTarget {
   /** Where the dataset lives (shown when it cannot be read). */
   readonly datasetDir: string
   /**
-   * Run the demo against the commanding agent.
-   *
-   * @param options - `perSuite` cases per suite, and the agent from the invocation.
-   * @returns the formatted report.
+   * Run the demo (`live` isolated Agent Loop or `replay` dataset seam replay).
+   * `agent` stays optional/opaque for compatibility with fallback callers.
    */
-  run(options: { perSuite: number; agent: unknown }): Promise<{ readonly text: string; readonly ok: boolean }>
+  run(options: { perSuite: number; agent: unknown; mode?: 'live' | 'replay'; scope?: 'showcase' | 'suites' }): Promise<{ readonly text: string; readonly ok: boolean }>
 }
 
 export function safeharnessCommand(
@@ -197,7 +191,7 @@ export function safeharnessCommand(
   return {
     name: COMMAND_NAME,
     description: 'Inspect the security layer: status, posture, rules (check), audit tail, patrol, judge, draft, demo.',
-    input: { hint: 'status | posture | rules [check [dir]] | audit [n] | patrol [check...] | judge [probe] | draft <what to catch> [--chain] | demo [n]' },
+    input: { hint: 'status | posture | rules [check [dir]] | audit [n] | patrol [check...] | judge [probe] | draft <what to catch> [--chain] | demo [live|replay] [n|all]' },
     // Operator diagnostics, not model input: keep it out of the model transcript.
     recordInput: true,
     async handler(invocation): Promise<CommandResult> {
@@ -312,14 +306,28 @@ export function safeharnessCommand(
             if (demo === undefined) {
               return { kind: 'error', text: 'demo: unavailable in this build (no demo handle registered)' }
             }
-            // One case per suite by default: a live run spends a real model call per case,
-            // and the demo shows one instance of each outcome rather than re-measuring
-            // recall (that is `tools/safeharness-dataset/score.mjs`, offline and free).
-            const requested = Number.parseInt(rest[0] ?? '1', 10)
-            const perSuite = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 5) : 1
-            // `invocation.agent` is the exact agent whose UI received this command, so the
-            // demo can only speak into this conversation — never into another one.
-            const report = await demo.run({ perSuite, agent: invocation.agent })
+            const first = rest[0]?.toLowerCase()
+            const hasMode = first === 'live' || first === 'replay'
+            const mode: 'live' | 'replay' | undefined = hasMode ? first : undefined
+            const countArg = (hasMode ? rest[1] : rest[0])?.toLowerCase()
+            const isAll = countArg === 'all' && mode === 'replay'
+            const requested = Number.parseInt(countArg ?? '1', 10)
+            const perSuite = isAll
+              ? 0
+              : Number.isFinite(requested) && requested > 0
+                ? Math.min(requested, mode === 'replay' ? 200 : 5)
+                : 1
+            const scope: 'showcase' | 'suites' | undefined = !hasMode && countArg === undefined
+              ? 'showcase'
+              : hasMode && mode === 'live' && countArg === undefined
+                ? 'showcase'
+                : 'suites'
+            const report = await demo.run({
+              perSuite,
+              agent: invocation.agent,
+              ...(mode === undefined ? {} : { mode }),
+              ...(scope === undefined ? {} : { scope }),
+            })
             return { kind: report.ok ? 'success' : 'error', text: report.text }
           }
           default:

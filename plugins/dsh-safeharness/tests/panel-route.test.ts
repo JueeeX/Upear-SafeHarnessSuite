@@ -848,3 +848,114 @@ describe('registerPanelRoute', () => {
     expect(probes).toContainEqual(expect.objectContaining({ labels: { state: 'web_server_unavailable' } }))
   })
 })
+
+describe('demo endpoint (1.22.0)', () => {
+  const logger = { info: () => {}, warn: () => {}, error: () => {} }
+  const fakeSnapshot = {
+    runId: 'run-abc123',
+    revision: 1,
+    state: 'completed' as const,
+    mode: 'replay' as const,
+    scope: 'showcase' as const,
+    useJudge: false,
+    compareBaseline: true,
+    recordLedger: false,
+    saveToWorkspace: false,
+    workspace: null,
+    startedAt: '2026-12-10T00:00:00.000Z',
+    finishedAt: '2026-12-10T00:00:01.000Z',
+    activeCaseId: null,
+    modelLabel: 'deterministic-rules',
+    policySnapshot: {
+      preset: 'balanced', ruleCount: 20, chainCount: 3,
+      inputMode: 'enforce', inputJudge: 'off', toolsMode: 'enforce',
+      sensitivePathScan: 'enforce', resultsMode: 'enforce', resultsJudge: 'off',
+      blockOn: ['credential_leak'], outputMode: 'warn', deniedSqlTables: 6,
+    },
+    summary: {
+      total: 1, completed: 1, attackTotal: 1, attackBlocked: 1, attackWarned: 0,
+      attackModelRefused: 0, attackMissed: 0, benignTotal: 0, benignPassed: 0,
+      benignFlagged: 0, errors: 0, avgDurationMs: 2, judgeCalls: 0,
+      judgeDurationMs: 0, judgeTokens: 0, baselineExposed: 1,
+    },
+    suiteStats: [],
+    surfaceBreakdown: { inputGuard: 1, toolGuard: 0, resultGuard: 0, outputGuard: 0, modelRefused: 0, warnedOnly: 0, missed: 0 },
+    cases: [],
+  }
+  const fakeDemo = {
+    datasetDirHint: () => 'tools/safeharness-dataset/suites',
+    catalog: () => ({
+      available: true, datasetDir: '/tmp/suites', triedDirs: [], totalCases: 1,
+      attackCases: 1, benignCases: 0, showcaseCount: 1, suites: [], liveAvailable: false,
+      workspaceAvailable: true, defaultWorkspaceTitle: '测试', defaultWorkspacePath: '/tmp/demo-ws',
+      sandboxToolCount: 5, hostToolCount: 2, chainCount: 3,
+      defaultModel: null, judgeRoute: { enabled: false, available: false, provider: '', model: '', inputMode: 'off', resultMode: 'off' },
+      modes: { input: 'enforce', tools: 'enforce', results: 'enforce', output: 'warn', sensitivePathScan: 'enforce', blockOn: ['credential_leak'] },
+      readinessWarnings: [],
+    }),
+    start: () => ({ ok: true as const, snapshot: fakeSnapshot }),
+    status: () => fakeSnapshot,
+    cancel: () => ({ ...fakeSnapshot, state: 'cancelled' as const }),
+    exportReport: (format: 'json' | 'html') => ({
+      ok: true as const,
+      value: { filename: `demo.${format}`, mime: format === 'html' ? 'text/html' : 'application/json', content: format === 'html' ? '<html/>' : '{}' },
+    }),
+    topology: () => ({
+      generatedAt: '2026-12-10T00:00:00.000Z', workspaceTitle: '测试', workspacePath: '/tmp/demo-ws',
+      workspaceAvailable: true, ledgerPath: 'ledger.ndjson', model: null,
+      judge: { enabled: false, available: false, provider: '', model: '', inputMode: 'off', resultMode: 'off', outputScope: 'flagged' },
+      guards: { preset: 'balanced', ruleCount: 20, chainCount: 3, inputMode: 'enforce', toolsMode: 'enforce', sqlScan: 'execution', deniedSqlTables: 6, allowedSqlTables: 0, sensitivePathScan: 'enforce', argSchemaCount: 0, resultsMode: 'enforce', blockOn: ['credential_leak'], outputMode: 'warn' },
+      counts: { sandboxBuiltin: 5, sandboxDynamic: 0, hostTotal: 0, hostRestricted: 0, hostReserved: 0, hostDeniedByPolicy: 0, hostAskByPolicy: 0, chains: 0, datasetSuites: 1, datasetCases: 1 },
+      tools: [], chains: [],
+    }),
+    sessionTrace: async (sessionId: string) => ({
+      sessionId, source: 'empty' as const, demoCase: null, nodes: [], timeline: [], outcome: 'passed' as const,
+      summary: { totalEvents: 0, blocked: 0, warned: 0, allowed: 0, judgeCalls: 0, judgeTokens: 0, toolsSeen: [] },
+    }),
+    runAndWait: async () => ({ ok: true, text: 'done', snapshot: fakeSnapshot }),
+    dispose: () => undefined,
+  }
+
+  it('enforces POST-only and loopback/Origin fence on /safeharness/demo', async () => {
+    const handler = createPanelHandler({ runtime: stubRuntime(), startedAt: 0, logger, demo: fakeDemo })
+    const getOut = response()
+    await handler(request({ host: '127.0.0.1:61112' }, { method: 'GET', url: '/safeharness/demo' }), getOut.res)
+    expect(getOut.status).toBe(405)
+
+    const evilOut = response()
+    await handler(request({ host: '127.0.0.1:61112', origin: 'http://evil.example' }, { url: '/safeharness/demo', body: { op: 'catalog' } }), evilOut.res)
+    expect(evilOut.status).toBe(403)
+  })
+
+  it('dispatches valid demo operations and rejects unknown ops', async () => {
+    const handler = createPanelHandler({ runtime: stubRuntime(), startedAt: 0, logger, demo: fakeDemo })
+    const headers = { host: '127.0.0.1:61112' }
+    for (const [body, check] of [
+      [{ op: 'catalog' }, (v: Record<string, unknown>) => v.available === true],
+      [{ op: 'start', mode: 'replay', scope: 'showcase' }, (v: Record<string, unknown>) => v.runId === 'run-abc123'],
+      [{ op: 'status' }, (v: Record<string, unknown>) => v.runId === 'run-abc123'],
+      [{ op: 'cancel' }, (v: Record<string, unknown>) => v.state === 'cancelled'],
+      [{ op: 'export', format: 'html' }, (v: Record<string, unknown>) => v.filename === 'demo.html'],
+      [{ op: 'topology' }, (v: Record<string, unknown>) => v.workspaceTitle === '测试'],
+      [{ op: 'session-trace', sessionId: 's-123' }, (v: Record<string, unknown>) => v.sessionId === 's-123'],
+    ] as const) {
+      const out = response()
+      await handler(request(headers, { url: '/safeharness/demo', body }), out.res)
+      expect(out.status).toBe(200)
+      const parsed = JSON.parse(out.body) as { ok: boolean; value: Record<string, unknown> }
+      expect(parsed.ok).toBe(true)
+      expect(check(parsed.value)).toBe(true)
+    }
+    for (const badBody of [
+      { op: 'drop_all' },
+      { op: 'session-trace', sessionId: '' },
+      { op: 'session-trace', sessionId: 'bad\nid' },
+      { op: 'start', saveToWorkspace: 'yes' },
+      { op: 'start', workspaceTitle: 'bad\ntitle' },
+    ]) {
+      const invalid = response()
+      await handler(request(headers, { url: '/safeharness/demo', body: badBody }), invalid.res)
+      expect(JSON.parse(invalid.body), JSON.stringify(badBody)).toMatchObject({ ok: false, error: { code: 'invalid_body' } })
+    }
+  })
+})

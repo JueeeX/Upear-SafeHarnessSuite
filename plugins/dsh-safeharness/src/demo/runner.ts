@@ -123,9 +123,10 @@ function stepOf(record: LedgerRecord): DemoTraceStep | undefined {
   }
   if (kind === 'tool_descriptor_flagged') return { stage: '工具检查', verdict: 'warn', detail: `${tool} 描述符` }
   if (kind === 'tool_result_flagged') {
+    const stage = record.labels?.['phase'] === 'pre_execute' ? '工具检查' : '结果检查'
     return decision === 'block'
-      ? { stage: '结果检查', verdict: 'block', detail: rules || reason }
-      : { stage: '结果检查', verdict: 'warn', detail: rules || reason }
+      ? { stage, verdict: 'block', detail: rules || reason }
+      : { stage, verdict: 'warn', detail: rules || reason }
   }
   if (kind === 'output_reviewed') {
     if (decision === 'deny') return { stage: '回答检查', verdict: 'block', detail: reason }

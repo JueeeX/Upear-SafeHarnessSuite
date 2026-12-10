@@ -59,15 +59,15 @@ describe('§5.3 preset table — one dimension per test', () => {
   })
 
   it('§5.3 工具结果 (results.mode + blockOn): observe warn/[], balanced warn/[credential_leak], hardened enforce/[credential_leak, injection_marker]', () => {
-    // 1.12.0 adds two results fields (pii / piiClasses) that no preset overrides:
-    // they are detection settings, not posture, so every preset keeps the defaults.
-    const pii = { pii: true, piiClasses: [...PII_CLASS_NAMES] }
-    expect(resolveConfig({ preset: 'observe' }).results).toEqual({ mode: 'warn', blockOn: [], ...pii })
-    expect(resolveConfig({ preset: 'balanced' }).results).toEqual({ mode: 'warn', blockOn: ['credential_leak'], ...pii })
+    // 1.12.0 adds pii/piiClasses and 1.22.0 adds optional result judge defaults that
+    // no preset overrides, so every preset keeps the same detection baseline.
+    const extras = { pii: true, piiClasses: [...PII_CLASS_NAMES], judge: 'off', judgeFailClosed: false, judgeTimeoutMs: 4000 }
+    expect(resolveConfig({ preset: 'observe' }).results).toEqual({ mode: 'warn', blockOn: [], ...extras })
+    expect(resolveConfig({ preset: 'balanced' }).results).toEqual({ mode: 'warn', blockOn: ['credential_leak'], ...extras })
     expect(resolveConfig({ preset: 'hardened' }).results).toEqual({
       mode: 'enforce',
       blockOn: ['credential_leak', 'injection_marker'],
-      ...pii,
+      ...extras,
     })
   })
 
@@ -147,6 +147,9 @@ describe('§5.3 preset mechanics — overrides, default and idempotency', () => 
       blockOn: [],
       pii: true,
       piiClasses: [...PII_CLASS_NAMES],
+      judge: 'off',
+      judgeFailClosed: false,
+      judgeTimeoutMs: 4000,
     })
     expect(loosened.output.mode).toBe('off')
     expect(loosened.approval.mode).toBe('delegate')

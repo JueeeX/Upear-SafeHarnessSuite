@@ -31,8 +31,61 @@ export const PANEL_RULE_WRITE_ENDPOINT = 'write-rule'
 /** Endpoint that reads/saves the judge and drafting routes, and probes the judge. */
 export const PANEL_SETTINGS_ENDPOINT = 'settings'
 
+import type {
+  DemoCaseOutcome,
+  DemoLiveCaseState,
+  DemoLoopNode,
+  DemoLoopNodeId,
+  DemoLoopNodeStatus,
+  DemoNodeJudgeInfo,
+  DemoTimelineEntry,
+} from '../demo/observer.js'
+import type {
+  DemoCatalogSuite,
+  DemoCatalogValue,
+  DemoChainEdge,
+  DemoExportValue,
+  DemoReadinessWarning,
+  DemoRunSnapshot,
+  DemoRunSummary,
+  DemoSessionTraceValue,
+  DemoStartInput,
+  DemoSuiteStat,
+  DemoSurfaceBreakdown,
+  DemoToolInventoryItem,
+  DemoTopologySnapshot,
+  DemoWorkspaceInfo,
+} from '../demo/manager.js'
+
+export type {
+  DemoCaseOutcome,
+  DemoCatalogSuite,
+  DemoCatalogValue,
+  DemoChainEdge,
+  DemoExportValue,
+  DemoLiveCaseState,
+  DemoLoopNode,
+  DemoLoopNodeId,
+  DemoLoopNodeStatus,
+  DemoNodeJudgeInfo,
+  DemoReadinessWarning,
+  DemoRunSnapshot,
+  DemoRunSummary,
+  DemoSessionTraceValue,
+  DemoStartInput,
+  DemoSuiteStat,
+  DemoSurfaceBreakdown,
+  DemoTimelineEntry,
+  DemoToolInventoryItem,
+  DemoTopologySnapshot,
+  DemoWorkspaceInfo,
+}
+
 /** Endpoint that returns a bounded NDJSON slice of the redacted ledger. */
 export const PANEL_EXPORT_ENDPOINT = 'export'
+
+/** Endpoint that drives the automated business-dataset demo workbench (1.22.0). */
+export const PANEL_DEMO_ENDPOINT = 'demo'
 
 /**
  * One enforcement/approval event as the panel shows it. Deliberately a
@@ -280,6 +333,8 @@ export interface PanelToolDetection {
   readonly entropyMinLength: number
   /** SQL table allowlist for scanned arguments; empty means no restriction. */
   readonly allowedTables: readonly string[]
+  /** SQL system credential tables blocked even when `allowedTables` is empty (1.22.0). */
+  readonly deniedTables?: readonly string[]
   /**
    * `tools.argSchemas` exactly as declared, pretty-printed JSON (1.17.0).
    *
@@ -310,6 +365,13 @@ export interface PanelResultPii {
   readonly classes: readonly string[]
 }
 
+/** Result-surface optional semantic judge knobs (1.22.0). */
+export interface PanelResultJudge {
+  readonly mode: 'off' | 'flagged' | 'always'
+  readonly failClosed: boolean
+  readonly timeoutMs: number
+}
+
 /** Everything the settings tab renders (one `settings` call). */
 export interface PanelSettingsValue {
   readonly preset: string
@@ -317,6 +379,8 @@ export interface PanelSettingsValue {
   readonly surfaces: PanelSurfaceSettings
   /** Input normalization and semantic judge. */
   readonly inputJudge: PanelInputJudge
+  /** Optional result-surface semantic judge (1.22.0). */
+  readonly resultJudge?: PanelResultJudge
   /** Descriptor scan, trajectory thresholds and the SQL table allowlist. */
   readonly toolDetection: PanelToolDetection
   /** Tool-result PII scan. */
@@ -457,6 +521,7 @@ export interface PanelSettingsPatch {
     readonly entropyThreshold?: number
     readonly entropyMinLength?: number
     readonly allowedTables?: readonly string[]
+    readonly deniedTables?: readonly string[]
     /**
      * Replacement `tools.argSchemas` list, as the declarations themselves (1.17.0).
      *
@@ -469,6 +534,12 @@ export interface PanelSettingsPatch {
     readonly sensitivePathScan?: 'off' | 'warn' | 'enforce'
     /** Enabled sensitive-path classes; an empty array disables the scan's vocabulary. */
     readonly sensitivePathClasses?: readonly string[]
+  }
+  /** Optional result-surface semantic judge knobs (1.22.0). */
+  readonly resultJudge?: {
+    readonly mode?: 'off' | 'flagged' | 'always'
+    readonly failClosed?: boolean
+    readonly timeoutMs?: number
   }
   /** Tool-result PII scan (`enabled` plus an optional class subset). */
   readonly pii?: {
@@ -830,5 +901,10 @@ export interface PanelPatrolOk {
 
 /** What a patrol call resolves to. */
 export type PanelPatrolResult = PanelPatrolOk | PanelError
+/** What one `/safeharness/demo` RPC call resolves to. */
+export type PanelDemoResult =
+  | { readonly ok: true; readonly value: DemoCatalogValue | DemoRunSnapshot | DemoExportValue | DemoTopologySnapshot | DemoSessionTraceValue | null }
+  | PanelError
+
 /** What one panel RPC call resolves to. */
 export type PanelResult = PanelOk | PanelError

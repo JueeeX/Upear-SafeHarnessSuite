@@ -128,7 +128,13 @@ export function runPostureChecks(config: ResolvedConfig, env: PostureEnv): Postu
   }
 
   // --- HMR ---------------------------------------------------------------------
-  if (env.hmrEnabled === undefined) {
+  if (env.hmrMode === 'config-only') {
+    findings.push(finding(
+      'hmr_enabled',
+      'OK',
+      'HMR service present with root=[] (config patch watch only; module hot-swap inert)',
+    ))
+  } else if (env.hmrEnabled === undefined) {
     findings.push(finding('hmr_enabled', 'SKIP', 'loader entries not readable; HMR state unknown'))
   } else if (env.hmrEnabled) {
     findings.push(finding(
@@ -168,6 +174,14 @@ export function runPostureChecks(config: ResolvedConfig, env: PostureEnv): Postu
   // --- ledger chain ------------------------------------------------------------
   if (env.ledger === undefined) {
     findings.push(finding('ledger_chain_ok', 'SKIP', 'ledger not probed'))
+  } else if (!env.ledger.chainOk && env.ledger.chainStatus === 'forked') {
+    const forks = env.ledger.chainForks ?? 1
+    const leaves = env.ledger.chainLeaves ?? 2
+    findings.push(finding(
+      'ledger_chain_ok',
+      'WARN',
+      `audit hash chain has ${forks} concurrent fork(s) across ${leaves} branch tail(s) (no tampered hashes or missing links); isolate audit.dir per profile`,
+    ))
   } else if (!env.ledger.chainOk) {
     findings.push(finding(
       'ledger_chain_ok',

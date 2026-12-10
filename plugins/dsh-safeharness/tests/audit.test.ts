@@ -193,9 +193,9 @@ describe('ledger writes and hash chain', () => {
     expect(records[0]?.rule_ids).toEqual(['rule_one'])
     expect(verifyOffline(records)).toBe(true)
 
-    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, checked: total })
-    await expect(ledger.verifyChain(3)).resolves.toEqual({ ok: true, checked: 3 })
-    await expect(ledger.verifyChain(0)).resolves.toEqual({ ok: true, checked: 0 })
+    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: total })
+    await expect(ledger.verifyChain(3)).resolves.toEqual({ ok: true, status: 'ok', checked: 3 })
+    await expect(ledger.verifyChain(0)).resolves.toEqual({ ok: true, status: 'ok', checked: 0 })
     await ledger.close()
   })
 
@@ -238,7 +238,7 @@ describe('ledger writes and hash chain', () => {
     expect(record?.kind).toBe('plugin_loaded')
     expect(record?.sha256).not.toBe('f'.repeat(64))
     expect(record?.prev_sha256).toBeUndefined()
-    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, checked: 1 })
+    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: 1 })
     await ledger.close()
   })
 
@@ -252,7 +252,7 @@ describe('ledger writes and hash chain', () => {
     expect(records.every((record) => record.prev_sha256 === undefined)).toBe(true)
     expect(records.every((record) => record.sha256.length === 64)).toBe(true)
     expect(verifyOffline(records)).toBe(true)
-    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, checked: 2 })
+    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: 2 })
     await ledger.close()
   })
 
@@ -270,7 +270,7 @@ describe('ledger writes and hash chain', () => {
     expect(records.map((record) => record.seq)).toEqual([1, 2, 3])
     expect(records[2]?.prev_sha256).toBe(records[1]?.sha256)
     expect(records[2]?.chain_start).toBeUndefined()
-    await expect(second.verifyChain()).resolves.toEqual({ ok: true, checked: 3 })
+    await expect(second.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: 3 })
     await second.close()
   })
 
@@ -289,7 +289,7 @@ describe('ledger writes and hash chain', () => {
     const records = readRecords(path)
     expect(records.map((record) => record.seq)).toEqual([1, 2])
     expect(verifyOffline(records)).toBe(true)
-    await expect(reopened.verifyChain()).resolves.toEqual({ ok: true, checked: 2 })
+    await expect(reopened.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: 2 })
     await reopened.close()
   })
 })
@@ -392,7 +392,7 @@ describe('redaction', () => {
     expect(longValue.redacted).toBe(true)
     expect(longValue.length).toBe(longLabel.length)
     // The record as a whole still verifies.
-    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, checked: 1 })
+    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: 1 })
   })
 })
 
@@ -487,7 +487,7 @@ describe('serialized writes', () => {
     )
     expect(new Set(records.map((record) => record.sha256)).size).toBe(total)
     expect(verifyOffline(records)).toBe(true)
-    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, checked: total })
+    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: total })
   })
 })
 
@@ -503,7 +503,7 @@ describe('disabled and degraded modes', () => {
     await expect(ledger.append('plugin_loaded', {})).resolves.toBeUndefined()
     expect(() => ledger.appendBestEffort('plugin_loaded', {})).not.toThrow()
     await expect(ledger.query()).resolves.toEqual([])
-    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, checked: 0 })
+    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: 0 })
     expect(existsSync(dir)).toBe(false)
     expect(existsSync(ledgerFile(dir))).toBe(false)
     await ledger.close()
@@ -606,8 +606,8 @@ describe('query', () => {
     const filtered = await ledger.query({ session: 's-bulk', limit: 3, kind: 'tool_checked' })
     expect(filtered.map((record) => record.seq)).toEqual([total - 2, total - 1, total])
 
-    await expect(ledger.verifyChain(50)).resolves.toEqual({ ok: true, checked: 50 })
-    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, checked: total })
+    await expect(ledger.verifyChain(50)).resolves.toEqual({ ok: true, status: 'ok', checked: 50 })
+    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: total })
   })
 
   it('returns an empty page when the ledger file does not exist yet', async () => {
@@ -618,7 +618,7 @@ describe('query', () => {
     await ledger.close()
     rmSync(ledgerFile(dir), { force: true })
     await expect(ledger.query()).resolves.toEqual([])
-    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, checked: 0 })
+    await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: 0 })
   })
 })
 

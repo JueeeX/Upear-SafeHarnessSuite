@@ -202,32 +202,114 @@ function matchesQuery(record: LedgerRecord, query: AuditQuery): boolean {
   return true
 }
 
+/** Shared zero buffer for brief synchronous backoff when another process holds the ledger lock. */
+const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
+const LOCK_RETRY_LIMIT = 30
+const LOCK_RETRY_MS = 5
+const LOCK_STALE_MS = 10_000
+
 /**
- * Hash-verify an ordered (oldest-first) slice of records.
- *
- * `prev_sha256` is only compared when both records are in the slice; a tail
- * sample legitimately starts mid-chain, so an unknown predecessor is accepted
- * (its own sha256 is still checked). A record carrying `chain_start` resets the
- * expectation, which is the boundary between two rotated files.
+ * Best-effort exclusive cross-process lockfile around one synchronous ledger append.
+ * Prevents two profiles sharing a single `audit.dir` from reading the same tail and
+ * forking the hash chain. Stale lockfiles left by crashed processes are evicted.
+ */
+function withAppendLock<T>(activePath: string, fn: () => T): T {
+  const lockPath = `${activePath}.lock`
+  let acquired = false
+  for (let attempt = 0; attempt < LOCK_RETRY_LIMIT; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600)
+      closeSync(fd)
+      acquired = true
+      break
+    } catch (error) {
+      const code = (error as { code?: unknown }).code
+      if (code !== 'EEXIST') break
+      try {
+        const age = Date.now() - statSync(lockPath).mtimeMs
+        if (age > LOCK_STALE_MS) {
+          unlinkSync(lockPath)
+          continue
+        }
+      } catch {
+        continue
+      }
+      Atomics.wait(LOCK_SLEEP, 0, 0, LOCK_RETRY_MS)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    if (acquired) {
+      try {
+        unlinkSync(lockPath)
+      } catch {
+        // Lock already removed; nothing else to clean up.
+      }
+    }
+  }
+}
+
+/**
+ * Hash-verify an ordered (oldest-first) slice of records, distinguishing a clean
+ * linear chain (`ok`), concurrent multi-writer branch divergence where every hash
+ * is self-consistent and every `prev_sha256` resolves to an earlier record
+ * (`forked`), and real corruption/tampering/truncation (`corrupted`).
  */
 function verifyRecords(records: readonly LedgerRecord[]): ChainVerification {
   let expectedPrev: string | undefined
   let checked = 0
+  let firstForkSeq: number | undefined
+  const seen = new Set<string>()
+  const childCount = new Map<string, number>()
+
   for (const record of records) {
-    if (record.chain_start === true) expectedPrev = undefined
+    if (record.chain_start === true) {
+      expectedPrev = undefined
+      seen.clear()
+      childCount.clear()
+    }
     const copy: Record<string, unknown> = Object.fromEntries(Object.entries(record))
     delete copy.sha256
     const actual = sha256Hex(canonicalJson(copy))
-    if (actual !== record.sha256) return { ok: false, checked, brokenAt: record.seq }
-    checked += 1
-    if (record.prev_sha256 !== undefined && expectedPrev !== undefined
-      && record.prev_sha256 !== expectedPrev) {
-      return { ok: false, checked, brokenAt: record.seq }
+    if (actual !== record.sha256) {
+      return { ok: false, status: 'corrupted', checked, brokenAt: record.seq }
     }
+    checked += 1
+    if (record.prev_sha256 !== undefined) {
+      if (expectedPrev !== undefined && record.prev_sha256 !== expectedPrev) {
+        if (!seen.has(record.prev_sha256)) {
+          return { ok: false, status: 'corrupted', checked: checked - 1, brokenAt: record.seq }
+        }
+        firstForkSeq ??= record.seq
+      }
+      if (seen.has(record.prev_sha256)) {
+        childCount.set(record.prev_sha256, (childCount.get(record.prev_sha256) ?? 0) + 1)
+      }
+    }
+    seen.add(record.sha256)
     expectedPrev = record.sha256
     if (record.chain_start === true && checked > 1) break
   }
-  return { ok: true, checked }
+  if (firstForkSeq !== undefined) {
+    let forks = 0
+    for (const count of childCount.values()) {
+      if (count > 1) forks += 1
+    }
+    let leaves = 0
+    for (const hash of seen) {
+      if ((childCount.get(hash) ?? 0) === 0) leaves += 1
+    }
+    return {
+      ok: false,
+      status: 'forked',
+      checked,
+      brokenAt: firstForkSeq,
+      forks: Math.max(1, forks),
+      leaves: Math.max(2, leaves),
+    }
+  }
+  return { ok: true, status: 'ok', checked }
 }
 
 /** What tail recovery found after trimming any crash-torn trailing line. */
@@ -286,8 +368,15 @@ class FileLedger implements Ledger {
   private readonly limitBytes: number
   private readonly state: MutableStats
 
-  /** Serializes every write: one `appendFileSync` at a time, in call order. */
+  /** Serializes every write and coalesces same-turn bursts under one lockfile hold. */
   private queue: Promise<void> = Promise.resolve()
+  private readonly pending: Array<{
+    readonly kind: AuditKind
+    readonly fields: AuditFields
+    readonly resolve: () => void
+    readonly reject: (error: unknown) => void
+  }> = []
+  private flushScheduled = false
   private closing = false
   private closed = false
 
@@ -339,13 +428,13 @@ class FileLedger implements Ledger {
     if (this.closed || this.closing) {
       return Promise.reject(new Error('safeharness: audit ledger is closed'))
     }
-    return this.enqueue(() => this.writeOne(kind, fields))
+    return this.enqueueWrite(kind, fields)
   }
 
   appendBestEffort(kind: AuditKind, fields: AuditFields = {}): void {
     if (!this.state.enabled || this.closed || this.closing) return
-    // writeOne counts the failure and raises the rate-limited warning itself.
-    void this.enqueue(() => this.writeOne(kind, fields)).catch(() => undefined)
+    // drainPending counts each failure and raises the rate-limited warning itself.
+    void this.enqueueWrite(kind, fields).catch(() => undefined)
   }
 
   async query(query: AuditQuery = {}): Promise<LedgerRecord[]> {
@@ -363,9 +452,9 @@ class FileLedger implements Ledger {
   }
 
   async verifyChain(tailRecords?: number): Promise<ChainVerification> {
-    if (!this.state.enabled) return { ok: true, checked: 0 }
+    if (!this.state.enabled) return { ok: true, status: 'ok', checked: 0 }
     if (tailRecords !== undefined && (!Number.isFinite(tailRecords) || tailRecords <= 0)) {
-      return { ok: true, checked: 0 }
+      return { ok: true, status: 'ok', checked: 0 }
     }
     if (tailRecords !== undefined) {
       const newestFirst: LedgerRecord[] = []
@@ -378,34 +467,67 @@ class FileLedger implements Ledger {
       })
       return verifyRecords(newestFirst.reverse())
     }
-    // Whole active file, verified in one streaming pass (never slurped).
+    // Whole active file, verified in one streaming pass (never slurped), classifying
+    // concurrent writer forks separately from tampered/missing links.
     let expectedPrev: string | undefined
     let checked = 0
+    let firstForkSeq: number | undefined
+    const seen = new Set<string>()
+    const childCount = new Map<string, number>()
     let failure: ChainVerification | undefined
     await this.forEachFileLine((line) => {
       const record = parseLedgerRecord(line)
       if (record === undefined) {
-        // A non-empty line that is not a record is corruption; report the slot.
-        failure = { ok: false, checked, brokenAt: checked + 1 }
+        failure = { ok: false, status: 'corrupted', checked, brokenAt: checked + 1 }
         return true
       }
       const result = verifyRecords([record])
       if (!result.ok) {
-        failure = { ok: false, checked, brokenAt: record.seq }
+        failure = { ok: false, status: 'corrupted', checked, brokenAt: record.seq }
         return true
       }
-      if (record.chain_start === true) expectedPrev = undefined
-      if (record.prev_sha256 !== undefined && expectedPrev !== undefined
-        && record.prev_sha256 !== expectedPrev) {
-        failure = { ok: false, checked, brokenAt: record.seq }
-        return true
+      if (record.chain_start === true) {
+        expectedPrev = undefined
+        seen.clear()
+        childCount.clear()
       }
+      if (record.prev_sha256 !== undefined) {
+        if (expectedPrev !== undefined && record.prev_sha256 !== expectedPrev) {
+          if (!seen.has(record.prev_sha256)) {
+            failure = { ok: false, status: 'corrupted', checked, brokenAt: record.seq }
+            return true
+          }
+          firstForkSeq ??= record.seq
+        }
+        if (seen.has(record.prev_sha256)) {
+          childCount.set(record.prev_sha256, (childCount.get(record.prev_sha256) ?? 0) + 1)
+        }
+      }
+      seen.add(record.sha256)
       expectedPrev = record.sha256
       checked += 1
       return record.chain_start === true && checked > 1
     })
     if (failure !== undefined) return failure
-    return { ok: true, checked }
+    if (firstForkSeq !== undefined) {
+      let forks = 0
+      for (const count of childCount.values()) {
+        if (count > 1) forks += 1
+      }
+      let leaves = 0
+      for (const hash of seen) {
+        if ((childCount.get(hash) ?? 0) === 0) leaves += 1
+      }
+      return {
+        ok: false,
+        status: 'forked',
+        checked,
+        brokenAt: firstForkSeq,
+        forks: Math.max(1, forks),
+        leaves: Math.max(2, leaves),
+      }
+    }
+    return { ok: true, status: 'ok', checked }
   }
 
   async close(): Promise<void> {
@@ -419,11 +541,64 @@ class FileLedger implements Ledger {
     this.closing = false
   }
 
-  /** Chain a task behind every previously queued write. */
-  private enqueue(task: () => void): Promise<void> {
-    const run = this.queue.then(task, task)
-    this.queue = run.then(() => undefined, () => undefined)
-    return run
+  /** Queue one write behind previous writes, draining bursts inside a single lock hold. */
+  private enqueueWrite(kind: AuditKind, fields: AuditFields): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      this.pending.push({ kind, fields, resolve, reject })
+      if (!this.flushScheduled) {
+        this.flushScheduled = true
+        this.queue = this.queue.then(() => this.drainPending(), () => this.drainPending())
+      }
+    })
+  }
+
+  /** Flush all queued writes synchronously while holding the cross-process lock once. */
+  private drainPending(): void {
+    this.flushScheduled = false
+    const batch = this.pending.splice(0, this.pending.length)
+    if (batch.length === 0) return
+    if (!this.state.writable) {
+      try {
+        this.openSink()
+      } catch (error) {
+        for (const item of batch) {
+          item.reject(this.recordFailure('write', error))
+        }
+        return
+      }
+    }
+    withAppendLock(this.activePath, () => {
+      this.syncTailFromDiskLocked()
+      for (const item of batch) {
+        try {
+          if (!this.state.writable) {
+            this.openSink()
+            this.syncTailFromDiskLocked()
+          }
+          this.writeRecordLocked(item.kind, item.fields)
+          item.resolve()
+        } catch (error) {
+          item.reject(this.recordFailure('write', error))
+        }
+      }
+    })
+  }
+
+  /** Refresh seq/prevSha when another writer appended, rotated, or removed the active file. */
+  private syncTailFromDiskLocked(): void {
+    const diskSize = this.fileSize()
+    if (diskSize === this.currentSize) return
+    if (diskSize < 0 || !existsSync(this.activePath)) {
+      this.currentSize = 0
+      this.prevSha = undefined
+      this.chainStartNext = true
+      return
+    }
+    const recovered = recoverTailSync(this.activePath)
+    this.currentSize = recovered.cleanSize
+    this.seq = recovered.record !== undefined ? recovered.record.seq : 0
+    this.prevSha = recovered.record?.sha256
+    this.chainStartNext = recovered.record === undefined
   }
 
   /** Create the directory, prove it writable and recover the chain tail. */
@@ -448,23 +623,13 @@ class FileLedger implements Ledger {
     this.state.path = this.activePath
   }
 
-  /** Build, serialize and append exactly one record; throws on any failure. */
-  private writeOne(kind: AuditKind, fields: AuditFields): void {
-    try {
-      this.writeRecordSync(kind, fields)
-    } catch (error) {
-      throw this.recordFailure('write', error)
-    }
-  }
-
-  /** The synchronous body of an append; runs inside the serialized queue step. */
-  private writeRecordSync(kind: AuditKind, fields: AuditFields): void {
-    if (!this.state.writable) this.openSink()
+  /** The synchronous body of one append; caller holds the cross-process lock. */
+  private writeRecordLocked(kind: AuditKind, fields: AuditFields): void {
     const now = this.now()
     if (this.limitBytes > 0 && this.currentSize > this.limitBytes) this.rotate(now)
     const record = this.buildRecord(kind, fields, now)
     const line = `${canonicalJson(record)}\n`
-    const sizeBefore = this.fileSize()
+    const sizeBefore = this.currentSize
     try {
       appendFileSync(this.activePath, line, { encoding: 'utf8', mode: 0o600 })
     } catch (error) {
@@ -506,12 +671,12 @@ class FileLedger implements Ledger {
     return record as unknown as LedgerRecord
   }
 
-  /** Current on-disk size of the active file (falls back to the tracked size). */
+  /** Current on-disk size of the active file, `-1` when absent, or tracked size on other stat errors. */
   private fileSize(): number {
     try {
       return statSync(this.activePath).size
-    } catch {
-      return this.currentSize
+    } catch (error) {
+      return (error as { code?: unknown }).code === 'ENOENT' ? -1 : this.currentSize
     }
   }
 

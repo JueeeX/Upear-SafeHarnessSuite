@@ -20,8 +20,12 @@ import { foundSomething, RESULT_BLOCK_TEXT, TOOL_DENIAL_TEXT } from '../runtime.
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { contentDigest } from '../util/hash.js'
 import { ReasonCode } from '../engine/types.js'
+import type { ResultFinding } from '../engine/types.js'
 import { collectArgumentStrings, matchNamePattern } from '../engine/tool.js'
 import { scanSensitivePaths } from '../engine/sensitive-path.js'
+import { createResultJudge } from '../judge/result.js'
+import { judgeLedgerMetrics, withJudgeCache } from '../judge/client.js'
+import { judgeCallOf } from './llm.js'
 import { agentIdOf, argsByteLength, callIdOf, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf, toolResultViewOf, toolViewOf } from './context.js'
 import { observeSessionSandbox } from './sandbox.js'
 
@@ -39,6 +43,10 @@ const BLOCK_FEEDBACK: ContentBlock[] = [{ type: 'text', text: RESULT_BLOCK_TEXT 
  */
 export function installToolHooks(ctx: Context, runtime: Runtime): void {
   const startedAt = new Map<string, number>()
+  /** Optional result-surface semantic judge (1.22.0), cached briefly by content digest. */
+  const resultJudge = withJudgeCache(createResultJudge(judgeCallOf(ctx, runtime)), {
+    routeKey: () => `${runtime.config.output.judge.provider}/${runtime.config.output.judge.model}`,
+  })
 
   /** Record the monotonic start time of one call, bounded. */
   function markStart(exec: ToolExecution): void {
@@ -127,6 +135,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
             rule_ids: [...found.classes],
             severity: 'high',
             category: 'sensitive_path',
+            labels: { phase: 'pre_execute' },
           })
           runtime.count('warn', sessionId)
         }
@@ -243,10 +252,56 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     const agentId = agentIdOf(exec.agent)
     try {
       const view = toolResultViewOf(exec, result)
-      const findings = runtime.engine.evaluateToolResult(view)
+      const findings: ResultFinding[] = [...runtime.engine.evaluateToolResult(view)]
+      const alreadyBlocking = cfg.mode === 'enforce'
+        && findings.some((item) => cfg.blockOn.includes(item.category))
+      const judgeMode = cfg.judge ?? 'off'
+      const combined = view.text.length > 0 && view.valueText.length > 0
+        ? `${view.text}\n${view.valueText}`
+        : view.text.length > 0 ? view.text : view.valueText
+      const judgeEligible = resultJudge.available
+        && !alreadyBlocking
+        && combined.trim().length > 0
+        && (judgeMode === 'always' || (judgeMode === 'flagged' && findings.length > 0))
+      const judgeLabels: Record<string, string> = {}
+      let judgeMetrics: Record<string, number | boolean | undefined> = {}
+      if (judgeEligible) {
+        const verdict = await resultJudge.review(combined, {
+          maxChars: runtime.config.output.judge.maxChars,
+          timeoutMs: cfg.judgeTimeoutMs && cfg.judgeTimeoutMs > 0
+            ? cfg.judgeTimeoutMs
+            : runtime.config.output.judge.timeoutMs,
+          maxTokens: runtime.config.output.judge.maxTokens,
+          ...(runtime.config.output.judge.reasoningEffort.length === 0
+            ? {}
+            : { reasoningEffort: runtime.config.output.judge.reasoningEffort }),
+        })
+        const judgeBlocked = verdict.status === 'ok' && verdict.verdict === 'block'
+        const judgeUncertain = !(verdict.status === 'ok' && (verdict.verdict === 'allow' || verdict.verdict === 'block'))
+        judgeLabels['judge'] = judgeBlocked ? 'block' : verdict.verdict === 'allow' ? 'allow' : 'unknown'
+        judgeLabels['judge_status'] = verdict.status
+        if (typeof verdict.labels['category'] === 'string') judgeLabels['judge_reason'] = verdict.labels['category']
+        if (verdict.labels['cached'] === 'true') judgeLabels['judge_cached'] = 'true'
+        judgeMetrics = judgeLedgerMetrics(verdict.metrics)
+        if (judgeBlocked) {
+          findings.push({
+            category: 'injection_marker',
+            ruleIds: ['result_judge_blocked'],
+            severity: 'high',
+            detail: 'tool result flagged by semantic judge (rule id only)',
+          })
+        } else if (judgeUncertain && cfg.judgeFailClosed === true) {
+          findings.push({
+            category: 'injection_marker',
+            ruleIds: ['result_judge_unavailable'],
+            severity: 'high',
+            detail: 'result semantic judge returned no usable verdict (fail-closed)',
+          })
+        }
+      }
       if (findings.length === 0) return downstream
 
-      const categories = findings.map((item) => item.category)
+      const categories = [...new Set(findings.map((item) => item.category))]
       const ruleIds = [...new Set(findings.flatMap((item) => [...item.ruleIds]))]
       const severity = findings.some((item) => item.severity === 'critical') ? 'critical' : 'high'
       const digest = contentDigest(view.text.length > 0 ? view.text : view.valueText)
@@ -258,7 +313,8 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         severity,
         detail_sha256: digest.sha256,
         detail_chars: digest.chars,
-        labels: { categories: categories.join(',') },
+        labels: { categories: categories.join(','), ...judgeLabels },
+        ...(Object.keys(judgeMetrics).length === 0 ? {} : { metrics: judgeMetrics }),
       }
 
       const blocking = cfg.mode === 'enforce' && categories.some((category) => cfg.blockOn.includes(category))

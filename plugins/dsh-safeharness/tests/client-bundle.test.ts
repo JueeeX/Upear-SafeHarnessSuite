@@ -133,7 +133,7 @@ describe.skipIf(!built)('lib/client.js', () => {
     expect(unexpected).toEqual([])
   })
 
-  it('materializes into a cordis plugin that registers the workbench on four surfaces', () => {
+  it('materializes into a cordis plugin that registers the workbench on five surfaces', () => {
     const exported = materialize()
     expect(exported.inject).toEqual(['slots'])
     expect(typeof exported.apply).toBe('function')
@@ -143,11 +143,13 @@ describe.skipIf(!built)('lib/client.js', () => {
       'settings.plugins.tab',
       'plugins.bundle.config',
       'plugins.row.config',
+      'conversation.view',
       'plugins.detail.actions',
     ])
-    expect(registrations).toHaveLength(4)
+    expect(registrations).toHaveLength(5)
 
-    const [tab, bundle, row, docs] = registrations as [
+    const [tab, bundle, row, convView, docs] = registrations as [
+      SlotRegistration,
       SlotRegistration,
       SlotRegistration,
       SlotRegistration,
@@ -173,6 +175,13 @@ describe.skipIf(!built)('lib/client.js', () => {
     expect(row.options.locale).toBe('safeHarness')
     expect(typeof row.component).toBe('function')
 
+    // Native 3rd conversation tab (`对话 | 轨迹 | 安全`, 1.23.0).
+    expect(convView.options.name).toBe('conversation.view')
+    expect(convView.options.id).toBe('safeharness')
+    expect(convView.options.order).toBe(20)
+    expect(convView.options.label?.()).toBe('安全')
+    expect(typeof convView.component).toBe('function')
+
     // The head control that opens the manual: a list entry, so it needs an id.
     expect(docs.options.name).toBe('plugins.detail.actions')
     expect(docs.options.id).toBe('safeharness-docs')
@@ -182,7 +191,7 @@ describe.skipIf(!built)('lib/client.js', () => {
 
   it('shows the docs button on its own pages only', () => {
     const { registrations } = register(materialize())
-    const docs = registrations[3] as SlotRegistration
+    const docs = registrations.find((entry) => entry.options.name === 'plugins.detail.actions') as SlotRegistration
     // The slot is shared by every plugin's detail page.
     expect(docs.component({ subject: { kind: 'bundle', pkg: { name: '@deepseek-ai/dsh-web-app' } } })).toBeNull()
     expect(docs.component({ subject: { kind: 'item', id: 'web-search' } })).toBeNull()

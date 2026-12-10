@@ -459,6 +459,7 @@ describe('createPanelSettingsHost', () => {
       entropyThreshold: 0,
       entropyMinLength: 48,
       allowedTables: [],
+      deniedTables: [],
       // No declarations ⇒ empty text, the same thing an absent key means.
       argSchemas: '',
       // 1.18.0: the scan and its vocabulary are part of the same projection.

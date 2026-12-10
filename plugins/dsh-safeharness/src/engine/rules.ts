@@ -28,7 +28,7 @@
  *
  * @module
  */
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { canonicalJson, sha256Hex } from '../util/hash.js'
 import { parseYamlDocuments } from '../util/yaml.js'
@@ -955,6 +955,67 @@ function describeValue(value: unknown): string {
     default:
       return `a ${typeof value}`
   }
+}
+
+/** Result of validating an operator rules directory without loading or mutating state. */
+export type RulesCheckResult =
+  | { readonly ok: false; readonly status: 'not_configured'; readonly source: 'rules.dir' }
+  | { readonly ok: false; readonly status: 'not_found'; readonly source: 'rules.dir' | 'given directory'; readonly dir: string }
+  | {
+    readonly ok: true
+    readonly status: 'ok'
+    readonly source: 'rules.dir' | 'given directory'
+    readonly dir: string
+    readonly ruleCount: number
+    readonly chainCount: number
+    readonly rulesetHash: string
+  }
+  | {
+    readonly ok: false
+    readonly status: 'invalid'
+    readonly source: 'rules.dir' | 'given directory'
+    readonly dir: string
+    readonly problems: readonly string[]
+  }
+
+/**
+ * Validate a rules directory (packaged + dir + inline) using the real loader
+ * without touching disk, the audit ledger, or the active runtime rule set.
+ * Shared by `/safeharness rules check` and `safeharness_rules_check`.
+ */
+export function checkRulesDirectory(options: {
+  readonly configuredDir: string
+  readonly givenDir?: string
+  readonly packagedRulesDir: string
+  readonly inline: readonly unknown[]
+}): RulesCheckResult {
+  const configured = options.configuredDir.trim()
+  const given = options.givenDir === undefined ? '' : options.givenDir.trim()
+  const dir = given === '' ? configured : given
+  const source: 'rules.dir' | 'given directory' = given === '' ? 'rules.dir' : 'given directory'
+  if (dir === '') {
+    return { ok: false, status: 'not_configured', source: 'rules.dir' }
+  }
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    return { ok: false, status: 'not_found', source, dir }
+  }
+  const result = tryLoadRuleSet({
+    packagedRulesDir: options.packagedRulesDir,
+    dir,
+    inline: options.inline,
+  })
+  if (result.ok) {
+    return {
+      ok: true,
+      status: 'ok',
+      source,
+      dir,
+      ruleCount: result.ruleset.ruleCount,
+      chainCount: result.ruleset.chainCount,
+      rulesetHash: result.ruleset.hash,
+    }
+  }
+  return { ok: false, status: 'invalid', source, dir, problems: result.error.problems }
 }
 
 /** `Error#message` for unknown throwables, never a cast to `any`. */

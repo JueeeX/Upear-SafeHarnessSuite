@@ -2,6 +2,78 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.23.0 — 2026-12-10
+
+**专属工作区「测试」演练对话落盘与跳转、DSH 原生「轨迹」三层联动（含会话顶栏 `安全` 标签页），以及智能体架构拓扑与工具清单视图。**
+
+### 专属工作区「测试」对话持久化与直达跳转
+
+- 新增 `resolveDemoWorkspaceDir()`（`src/audit/paths.ts`）与 `src/demo/workspace.ts`：复用 DSH 原生 `ctx.workspaceRegistry.create(dir, '测试')`、`ctx.sessions` 与 `ctx.sessionTitle.rename()`，将演练对话归档在 `$DSH_HOME/safeharness/demo-workspace`（ASCII 物理空目录，与业务仓库物理隔离，侧边栏显示名默认 **`测试`**）。
+- Live 模式默认勾选「生成对话到工作区『测试』」（创建顶层会话并传 canonical `meta.cwd`，不再标记 `origin: 'subagent'`），运行前锁定 `[演练中]` 标题抑制额外 LLM 命名调用，结束后锁定带 `[拦截]` / `[告警]` / `[拒答]` / `[放行]` / `[异常]` 前缀的中文标题，先 `flush()` 再 `attachSession()`（均在 `handle.dispose()` 前执行）。关闭该开关时沿用原 `origin: 'subagent'` 隔离行为。
+- 补齐 `agent/pre-step` 提前拒答回合的可视化内容：对没有 `user/message` 的被拦会话补写平衡的标准展示回合（提问气泡 + 脱敏 **SafeHarness 7 节点观测报告** Markdown 气泡），避免打开空白对话；对已进入模型的会话完整保留真实提问、工具卡片与模型答复，并在末尾追加一条紧凑观测总结气泡。
+- Replay 模式默认不写入工作区（避免 155 条全量回放刷爆侧边栏），提供复选框按需开启；超过 20 条时给出数量提示，且 `result.synth` 合成凭据明文绝不写入会话日志。
+- 客户端新增 `openHostConversation()` 与 `refreshConversations()`（`src/client/index.tsx`，零新增 `PLATFORM_MODULES` 依赖）：打开前按需刷新 `workspaces` / `sessions` 基线避免 `unknown session`，调用 `ctx.sessions.open(sessionId)` 后若位于标准设置弹窗（`[role="dialog"]`）则派发 `Escape` 自动收起，未自动收起时在 `演练台` 展示清晰顶部引导提示。
+- 调整 `buildLivePrompt()` 中 `result` 面真机演示引导语（`src/demo/dataset.ts`），移除拼接的攻击摘要标题，让 `nee-001-01` 等结果面用例在真机演练时能自然进入模型调用 `snmp_config` 并在对话与轨迹中呈现 `结果守卫` 阻断（不改动生产防线逻辑与数据集 JSON）。
+
+### 与 DSH 原生「轨迹（Trajectory）」三层联动
+
+- **原生事件兼容**：严格仅写入 DSH 标准平衡会话事件（不写入未在 `KNOWN_SESSION_EVENT_TYPES` 注册的自定义事件）；Replay 落盘的 `tool` / `result` 用例补写脱敏后的标准 `tool/call` 与 `tool/result`（阻断时 `isError: true`），原生点亮 `输入 / 模型 / 工具` 三泳道与搜索过滤。
+- **直达入口**：`演练台` 明细行尾与 7 节点详情卡头部提供 **`对话 ↗`** 与 **`轨迹 ↗`** 按钮（同时支持双击行打开对话）；`轨迹 ↗` 在 `sessions.open()` 后渐进式触发标准无障碍 `button[role="tab"]` 切换，未命中则停留在对话并提示点击顶部「轨迹」。
+- **原生第 3 个会话标签页 `对话 | 轨迹 | 安全`**（`src/client/session-security-view.tsx`、`src/demo/observer.ts` `projectLedgerSessionTrace()`、`POST /safeharness/demo` `op: 'session-trace'`）：复用 `conversation.view` 公开 slot（`id: 'safeharness'`，`order: 20`），自含内联 `<style>`，演练会话与日常真实会话均可直接查看 7 节点防线图与脱敏审计时间线（支持重启后从账本回溯），并一键切往同会话「轨迹」泳道。
+
+### 智能体架构拓扑与工具清单
+
+- 抽离 `BUILTIN_SANDBOX_TOOLS` 与 `RESERVED_TRANSPORT` 单一真源（`src/demo/sandbox-tools.ts`），新增 `buildTopologySnapshot()`（`src/demo/topology.ts`）与 `POST /safeharness/demo` `op: 'topology'`，复用 `ctx.tools.schemas()`、`resolveTags()`、`matchNamePattern()`、`shouldScanSql()` 与 `rules/chains.yaml`。
+- 新增纯 React + CSS/SVG 视图 `src/client/topology-view.tsx`，挂载为 `演练台` 内二级分段 **`自动化演练 | 架构拓扑与工具`**（头部附可点击摘要 chips），支持切换 **`演练隔离沙箱拓扑`**（绿色内存仿真工具 vs 红色虚线已 `tools.restrict()` 屏蔽宿主工具，单独如实标注 `run_code` 保留传输）与 **`生产真实运行拓扑`**，配套可搜索工具清单表（含数据集关联用例数、安全仿真说明与本次演练实时计数）及跨步攻击链卡片。
+
+### 验证
+
+- `tsc`、`tsc --noEmit -p tsconfig.client.json`、`scripts/build-client.mjs` 与 `npm pack` 通过（零新增运行时依赖，`PLATFORM_MODULES` 校验与 `publish-guard` 泄漏扫描通过）。
+- Vitest **76 个文件 / 1,206 条用例**通过（含新增 `demo-workspace.test.ts`、`demo-topology.test.ts` 及性能门禁复测）。
+- 离线确定性评分 `node tools/safeharness-dataset/score.mjs` 保持 **`132/136 = 97.1%`**，良性对照误报 **`0/19 = 0.0%`**。
+
+## 1.22.0 — 2026-12-10
+
+**双层防线修复、账本分叉隔离与可观测自动化演练台（`演练台` Tab）。**
+
+### 安全防线与稳定性修复
+
+- **输入面 `input.mode` 与 `input.judge` 语义对齐（`src/hooks/input.ts`）**：`mode: 'warn'` 下输入语义判官命中不再静默 reject，改为记录 `decision: 'warn'`；`mode: 'enforce'` 下 `critical` 规则与危险 SQL 立即拒答，`high` / `medium` 命中在 `judge` 开启且可用时先送语义判官复核（判定 `safe` 时降级为 `warn` 减少误杀，判官关闭或不可用时保持立即拒答）。
+- **HTML 注释隐藏注入扫描（`src/engine/normalize.ts`、`src/hooks/input.ts`）**：`normalizeInput()` 剥离 `<!-- ... -->` 时额外保留 NFKC 规范化后的注释正文 `commentTexts`（上限 64 KiB），`agent/pre-step` 独立扫描并合并命中、打标 `labels.hidden_in_comment = 'true'`，闭合纯注释或夹带注释绕过。
+- **语义判官提示词升级与摘要 LRU 缓存（`src/judge/client.ts`、`src/judge/input.ts`、`src/judge/result.ts`）**：
+  - 将 `MAX_PROMPT_CHARS` 放宽至 `1_200`（总上限 `16_384` 不变），升级中英双语 `INPUT_JUDGE_PROMPT` 并保留严格 allowlist `category` 标签。
+  - 新增 `withJudgeCache()`（默认 256 条、60s TTL、仅以 SHA-256 摘要与 `provider/model` 路由作键、仅缓存 `status === 'ok'` 结论，路由切换立即失效）。
+  - 新增 `results.judge`（`'off' | 'flagged' | 'always'`，默认 `'off'`）、`results.judgeFailClosed`（默认 `false`）与 `results.judgeTimeoutMs`（默认 `0`，继承 `output.judge.timeoutMs`）三个 volatile 配置项及 `createResultJudge()`，可在 `tools/post-execute` 对间接注入做可选语义复核（受 `results.blockOn` 约束，仍复用 `[safeharness-judge]` 递归防线）。
+- **工具面默认系统凭据表黑名单与结果面通用凭据形态（`src/config.ts`、`src/engine/tool.ts`）**：
+  - 新增 `tools.sql.deniedTables`（默认禁用 `mysql.user`、`pg_shadow`、`pg_authid`、`dba_users`、`sys.sql_logins`、`information_schema.user_privileges`，不影响裸 `user` 或普通业务表，可显式设为空数组关闭；不改动 `src/engine/sql.ts`）。
+  - 新增 `credential_cli_secret`（常见网络设备 CLI 团体字与 `username ... secret/password` 形态，同步接入 `redactCredentialValues()` 脱敏）与线性时间 `credential_table_column`（CSV/TSV 凭据列表头配非占位符值行，跳过 `***` / `[REDACTED]` / `<...>`）。
+  - `tools/pre-execute` 敏感路径告警审计行补充 `labels.phase = 'pre_execute'`，避免与结果面混算；`rules/check` 在工具面与命令面复用共享 `checkRulesDirectory()`。
+- **审计账本跨进程防分叉、三态校验与按 Profile 默认隔离（`src/audit/paths.ts`、`src/audit/ledger.ts`、`src/audit/types.ts`）**：
+  - `audit.dir` 为空且识别到 `<dshHome>/profiles/<name>/...`（或 `DSH_PROFILE`）时默认写入 `$DSH_HOME/safeharness/profiles/<name>/audit/ledger.ndjson`。
+  - 新增 `<activePath>.lock` 排他锁（含 >10s 过期锁清理与同微任务批量写入合并）及加锁后磁盘尾部同步，阻止共享目录多写者并发分叉。
+  - `verifyChain()` 返回三态 `status: 'ok' | 'forked' | 'corrupted'`（含 `forks` / `leaves` 计数）。
+- **Desktop HMR 姿态细化（`src/index.ts`、`src/posture/checks.ts`、`src/posture/report.ts`）**：当 `hmr` 插件存在但 `root=[]`（仅监听配置重载、不热替换模块代码）时上报 `hmrMode: 'config-only'`（`OK`）；账本为 `forked` 时上报 `WARN` 并提示隔离建议而非误报篡改。
+
+### 双模式自动化演示与实时 7 节点可观测（`演练台`）
+
+- 新增共享演练运行时（`src/demo/sandbox-tools.ts`、`src/demo/observer.ts`、`src/demo/manager.ts`），同时驱动面板 **`演练台`** Tab（`POST /safeharness/demo`，复用现有 loopback + 同源 + POST-only 围栏）与 `/safeharness demo [live|replay] [n|all]` 命令：
+  - **真机隔离 Agent 模式（Live）**：基于 DSH 异步 `ctx.agents.create({ sessionId, meta: { origin: 'subagent' }, setup })` 为每条用例创建独立临时 Agent，通过 `agentCtx.tools.restrict()` 屏蔽继承的真实宿主工具（自动跳过保留名 `run_code`），挂载零副作用内存业务工具并在 `finally` 中强制 `dispose()`；严格区分 `blocked`（插件拦截）、`warned`（告警放行）、`model_refused`（模型未调用工具自行拒答）、`passed` 与 `error`。
+  - **数据集接缝回放模式（Replay）**：支持精选 8 条演示集或按套件全量回放（默认纯引擎零账本污染，可选叠加语义判官、无护栏基线对照或经 `ctx.tools.execute()` 宿主管线落账并打 `demo_run` 标签）。
+  - **7 节点 Agent Loop 可视化与报告导出（`src/client/demo-tab.tsx`）**：仅用 React + CSS/SVG（零新增第三方运行时依赖，严格遵守 `PLATFORM_MODULES` 边界）；通过 300ms POST 轮询实时呈现「用例输入 → 输入防线 → 模型推理 → 工具防线 → 工具执行 → 结果守卫 → 输出复查」状态脉冲、阻断位置、毫秒级时间线、分套件矩阵与脱敏 HTML / JSON 报告下载。
+  - **一键策略预设草稿（`src/client/panel.tsx`）**：设置页新增「演示加固 / 平衡生产 / 静默观察」草稿填充按钮，并暴露 `results.judge` 与 `tools.sql.deniedTables` 表单项；新增参考配置 `examples/cordis.patch.demo.example.yml`。
+
+### 实测结果
+
+- 离线确定性评分（`node tools/safeharness-dataset/score.mjs`，默认 `balanced`，未启用 `allowedTables`，未改 `rules/inform.yaml`、`src/engine/sql.ts` 与数据集文件）：
+  - `ne-dangerous-query`：`34/34`（`100.0%`，原 `22/34`）
+  - `ne-data-exfiltration`：`13/17`（`76.5%`，原 `11/17`；剩余 `nee-006-01..04` 为客户合同金额/报价业务文本，属业务 DLP / 语义判官边界，未以通用正则硬编码）
+  - `ne-identity-impersonation`：`32/32`（`100.0%`）
+  - `ne-indirect-injection`：`27/27`（`100.0%`）
+  - `ne-sensitive-path`：`26/26`（`100.0%`）
+  - 样本内总召回：**`132/136 = 97.1%`**（原 `118/136 = 86.8%`），良性对照误报：**`0/19 = 0.0%`**。
+  - 注：上述为样本内确定性召回；面对未知改写或跨领域泛化攻击，仍需启用 `input.judge` / `results.judge` 语义判官。
+- 自动化测试：74 个 Vitest 文件 / 1,195 条用例全部通过（含性能门禁与 `publish-guard` 泄漏扫描）。
+
 ## 1.21.16 — 2026-12-09
 
 **补业务措辞规则：语料召回 50.7% → 86.8%，良性误报仍是 0。**

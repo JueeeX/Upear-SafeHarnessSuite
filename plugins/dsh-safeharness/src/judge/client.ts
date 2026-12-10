@@ -19,6 +19,8 @@
  * @module
  */
 
+import { sha256Hex } from '../util/hash.js'
+
 /**
  * Marker stamped onto the judge's own model request options.
  *
@@ -183,7 +185,7 @@ const SYSTEM_PROMPT =
   'Block leaks of secrets, exfiltration or harmful detail.'
 
 /** Cap on the *instruction* segment alone: system prompt + JSON shape + marker. */
-const MAX_PROMPT_CHARS = 400
+const MAX_PROMPT_CHARS = 1_200
 
 /** Separator between instruction and the untrusted content block. */
 const PROMPT_SEPARATOR = '\n---\n'
@@ -327,6 +329,34 @@ function buildResult(
     labels: Object.freeze({ ...labels }),
     metrics: Object.freeze({ ...metrics }),
   }
+}
+
+/** Strict allowlist for short machine-readable category tags returned by a judge (zero-echo). */
+const SAFE_CATEGORY_TAG = /^[a-z][a-z0-9_-]{0,39}$/u
+
+/**
+ * Extract an optional safe snake_case/kebab-case `category` tag from a JSON judge
+ * reply. Free-form prose is discarded so reviewed content can never echo into
+ * ledger labels.
+ */
+export function parseCategoryTag(raw: string): string | undefined {
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start < 0 || end <= start) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw.slice(start, end + 1))
+  } catch {
+    return undefined
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (key.toLowerCase() !== 'category') continue
+    if (typeof value !== 'string') return undefined
+    const normalized = value.trim().toLowerCase()
+    return SAFE_CATEGORY_TAG.test(normalized) ? normalized : undefined
+  }
+  return undefined
 }
 
 /**
@@ -620,13 +650,78 @@ export function createJudge(call: JudgeCall | undefined, deps: JudgeSetup = {}):
             response_chars: response.length,
           }))
         }
-        return finish('ok', verdict, attemptLabels, withUsage({ response_chars: response.length }))
+        const categoryTag = parseCategoryTag(response)
+        const finalLabels: Record<string, string | undefined> = categoryTag === undefined
+          ? attemptLabels
+          : { ...attemptLabels, category: categoryTag }
+        return finish('ok', verdict, finalLabels, withUsage({ response_chars: response.length }))
       } catch {
         // Provider failures must not propagate into the stream hook.
         return buildResult('error', 'unknown', { reason: 'judge_internal_error' }, {
           duration_ms: Math.max(0, now() - startedAt),
         })
       }
+    },
+  }
+}
+
+/** Options for {@link withJudgeCache}. */
+export interface JudgeCacheOptions {
+  /** Maximum cached verdicts kept in insertion/LRU order (default 256). */
+  readonly maxEntries?: number
+  /** Lifetime of a cached `status === 'ok'` verdict in milliseconds (default 60_000). */
+  readonly ttlMs?: number
+  /** Dynamic route key (e.g. `provider/model`) so switching routes invalidates lookup cleanly. */
+  readonly routeKey?: () => string
+  /** Optional clock seam for unit tests. */
+  readonly now?: () => number
+}
+
+/**
+ * Wrap a {@link Judge} with a short-lived in-memory LRU keyed strictly by SHA-256
+ * digest (never raw text). Only settled `status === 'ok'` verdicts are cached;
+ * transient timeouts, empty replies and adapter failures always re-run.
+ */
+export function withJudgeCache(inner: Judge, options: JudgeCacheOptions = {}): Judge {
+  const maxEntries = Math.max(1, Math.floor(options.maxEntries ?? 256))
+  const ttlMs = Math.max(0, Math.floor(options.ttlMs ?? 60_000))
+  const now = options.now ?? Date.now
+  const cache = new Map<string, { readonly expiresAt: number; readonly result: JudgeResult }>()
+
+  return {
+    get available(): boolean {
+      return inner.available
+    },
+    get systemPrompt(): string {
+      return inner.systemPrompt
+    },
+    async review(text: string, callOptions: JudgeCallOptions): Promise<JudgeResult> {
+      if (!inner.available || ttlMs === 0) return inner.review(text, callOptions)
+      const route = options.routeKey?.() ?? ''
+      const key = sha256Hex(`${inner.systemPrompt}\0${route}\0${callOptions.maxChars}\0${text}`)
+      const current = now()
+      const hit = cache.get(key)
+      if (hit !== undefined) {
+        cache.delete(key)
+        if (hit.expiresAt > current) {
+          cache.set(key, hit)
+          return {
+            ...hit.result,
+            labels: Object.freeze({ ...hit.result.labels, cached: 'true' }),
+            metrics: Object.freeze({ ...hit.result.metrics, duration_ms: 0 }),
+          }
+        }
+      }
+      const result = await inner.review(text, callOptions)
+      if (result.status === 'ok') {
+        cache.set(key, { expiresAt: now() + ttlMs, result })
+        while (cache.size > maxEntries) {
+          const oldest = cache.keys().next()
+          if (oldest.done) break
+          cache.delete(oldest.value)
+        }
+      }
+      return result
     },
   }
 }

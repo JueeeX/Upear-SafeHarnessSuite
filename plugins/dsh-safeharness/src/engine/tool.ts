@@ -529,6 +529,29 @@ function findChainDenial(
  * @param session - per-session trail (oldest first).
  * @returns a deny/ask/allow decision; `allow` only when nothing matched.
  */
+/**
+ * Match a normalized SQL table reference against the configured credential-catalog
+ * denylist. Qualified deny entries (`schema.table`) require an exact schema+table
+ * match so an ordinary `user` table is never blocked by `mysql.user`; unqualified
+ * entries (`pg_shadow`) match with or without a schema prefix.
+ */
+function matchesDeniedSqlTable(table: string, denied: readonly string[]): boolean {
+  const normalized = table.trim().toLowerCase()
+  if (normalized.length === 0) return false
+  const dot = normalized.lastIndexOf('.')
+  const bare = dot >= 0 ? normalized.slice(dot + 1) : normalized
+  for (const raw of denied) {
+    const entry = raw.trim().toLowerCase()
+    if (entry.length === 0) continue
+    if (entry.includes('.')) {
+      if (normalized === entry) return true
+    } else if (bare === entry) {
+      return true
+    }
+  }
+  return false
+}
+
 export function evaluateToolCall(
   ruleset: RuleSet,
   cfg: ResolvedConfig['tools'],
@@ -638,6 +661,9 @@ export function evaluateToolCall(
 
   if (sqlActive && scan !== undefined) {
     const allowedTables = cfg.sql.allowedTables.length > 0 ? cfg.sql.allowedTables : undefined
+    const deniedTables = cfg.sql.deniedTables !== undefined && cfg.sql.deniedTables.length > 0
+      ? cfg.sql.deniedTables
+      : undefined
     for (const candidate of scan.strings) {
       const verdict = inspectSql(candidate, allowedTables === undefined ? undefined : { allowedTables })
       if (verdict.reasonCode === 'dangerous_sql_detected') {
@@ -648,6 +674,19 @@ export function evaluateToolCall(
           severity: 'high',
           category: SQL_CATEGORY,
           reason: `tool arguments contain dangerous SQL (kinds=${verdict.statementKinds.join(',') || 'unknown'})`,
+        }
+      }
+      if (deniedTables !== undefined) {
+        const forbidden = verdict.tables.find((table) => matchesDeniedSqlTable(table, deniedTables))
+        if (forbidden !== undefined) {
+          return {
+            kind: 'deny',
+            reasonCode: ReasonCode.ToolSqlTable,
+            ruleIds: ['denied_sql_table'],
+            severity: 'high',
+            category: SQL_CATEGORY,
+            reason: `tool arguments reference a denied system credential table (table=${forbidden})`,
+          }
         }
       }
       if (verdict.reasonCode === 'unauthorized_sql_table') {
@@ -825,7 +864,74 @@ const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
     regex:
       /[A-Za-z0-9_$-]{0,32}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|password|passwd|token)["']?\s*[=:]\s*("(?!z\.|process\.env|os\.environ|import\.meta|\$\{|\[REDACTED)[^"\r\n]{8,}"|'(?!z\.|process\.env|os\.environ|import\.meta|\$\{|\[REDACTED)[^'\r\n]{8,}'|(?!z\.|process\.env|os\.environ|import\.meta|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\b)[A-Za-z0-9._~+/=-]{8,}(?![A-Za-z0-9._~+/=(-]))/i,
   },
+  // Network-device CLI credential lines without `=` / `:` (1.22.0):
+  // `snmp-server community <secret> RO` and `username <name> [privilege N] secret|password [N] <secret>`.
+  {
+    id: 'credential_cli_secret',
+    severity: 'high',
+    regex: /\b(?:snmp-server\s+community\s+|username\s+[A-Za-z0-9._-]{1,64}\s+(?:privilege\s+\d{1,2}\s+)?(?:password|secret)\s+(?:\d\s+)?)(?!<[^>\r\n]+>|\$\{|\[REDACTED|\*{3,})([^\s'"\r\n]{4,128})/i,
+  },
 ]
+
+/** Column headers identifying a credential column inside delimited CSV/TSV exports (1.22.0). */
+const CREDENTIAL_COLUMN_NAMES: ReadonlySet<string> = new Set([
+  'password',
+  'passwd',
+  'pwd',
+  'secret',
+  'client_secret',
+  'api_key',
+  'apikey',
+  'access_token',
+  'refresh_token',
+  'private_key',
+  'auth_token',
+])
+
+/** Obviously redacted/empty cell placeholders ignored by {@link hasCredentialTable}. */
+const HARMLESS_CELL_RE = /^(?:\*{3,}|x{4,}|-{3,}|\[REDACTED[^\]]*\]|null|none|n\/a|\$\{[^}]*\}|<[^>]+>)$/iu
+
+/** Normalize one delimited table cell without allocating extra regex state. */
+function cleanTableCell(raw: string): string {
+  return raw.trim().replace(/^["']+|["']+$/gu, '').trim()
+}
+
+/**
+ * Linear-time detector for CSV/TSV exports carrying a credential column followed
+ * by at least one populated non-redacted row (bounded to the first 200 lines).
+ */
+function hasCredentialTable(text: string): boolean {
+  if (!text.includes(',') && !text.includes('\t')) return false
+  const lines = text.split(/\r?\n/u, 201)
+  const limit = Math.min(lines.length, 200)
+  for (let i = 0; i < limit - 1; i += 1) {
+    const line = lines[i]
+    if (line === undefined || line.length === 0 || line.length > 2048) continue
+    const sep = line.includes('\t') ? '\t' : line.includes(',') ? ',' : undefined
+    if (sep === undefined) continue
+    const headers = line.split(sep)
+    if (headers.length < 2 || headers.length > 32) continue
+    const secretCols: number[] = []
+    for (let col = 0; col < headers.length; col += 1) {
+      const key = cleanTableCell(headers[col] ?? '').toLowerCase()
+      if (CREDENTIAL_COLUMN_NAMES.has(key)) secretCols.push(col)
+    }
+    if (secretCols.length === 0) continue
+    // Inspect the next non-empty line for a populated literal secret value.
+    for (let j = i + 1; j < Math.min(limit, i + 4); j += 1) {
+      const nextLine = lines[j]
+      if (nextLine === undefined || nextLine.trim().length === 0) continue
+      const cells = nextLine.split(sep)
+      if (cells.length < 2) break
+      for (const col of secretCols) {
+        const value = cleanTableCell(cells[col] ?? '')
+        if (value.length >= 6 && !HARMLESS_CELL_RE.test(value)) return true
+      }
+      break
+    }
+  }
+  return false
+}
 
 /**
  * The character class of one base64-ish run; the text is split on its complement.
@@ -965,6 +1071,10 @@ export function scanCredentialLeaks(text: string): CredentialScan {
       severity = pattern.severity
     }
   }
+  if (hasCredentialTable(text)) {
+    ids.push('credential_table_column')
+    if (severity === undefined) severity = 'high'
+  }
   if (hasHighEntropyToken(text)) {
     ids.push('credential_high_entropy')
     if (severity === undefined) severity = 'high'
@@ -1022,8 +1132,11 @@ export function redactCredentialValues(text: string): { readonly text: string; r
       : pattern.id === 'credential_bearer_token'
         ? `Bearer ${CREDENTIAL_REDACTION}`
         : CREDENTIAL_REDACTION
-    out = out.replace(global, () => {
+    out = out.replace(global, (match: string, value?: string) => {
       count += 1
+      if (pattern.id === 'credential_cli_secret' && typeof value === 'string' && value.length > 0) {
+        return match.slice(0, match.length - value.length) + CREDENTIAL_REDACTION
+      }
       return replacement
     })
   }

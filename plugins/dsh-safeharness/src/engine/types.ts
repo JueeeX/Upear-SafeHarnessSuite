@@ -317,6 +317,8 @@ export interface PostureEnv {
   readonly approvalPolicy?: 'ask' | 'never'
   /** Whether the HMR plugin is composed into this profile. */
   readonly hmrEnabled?: boolean
+  /** Finer HMR distinction when known: `config-only` means `root: []` (module hot-swap inert). */
+  readonly hmrMode?: 'active' | 'config-only' | 'off'
   /** DSH package versions the plugin expects vs. the ones actually resolved. */
   readonly versionMismatch?: readonly string[]
   /** Configured input engine and its live status (1.2.0 optional Python sidecar). */
@@ -332,6 +334,9 @@ export interface PostureEnv {
     readonly writable: boolean
     readonly lastWriteAt?: number
     readonly chainOk: boolean
+    readonly chainStatus?: 'ok' | 'forked' | 'corrupted'
+    readonly chainForks?: number
+    readonly chainLeaves?: number
   }
   /** Rule set health. */
   readonly rules?: {

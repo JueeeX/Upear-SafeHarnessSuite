@@ -103,3 +103,40 @@ describe('tools.sql.allowedTables', () => {
       .toThrow(/allowedTables/)
   })
 })
+
+describe('tools.sql.deniedTables (1.22.0)', () => {
+  it('blocks default database system credential tables out of the box', () => {
+    const cfg = toolsConfig()
+    for (const sql of [
+      'SELECT user, host FROM mysql.user',
+      'SELECT usename, passwd FROM pg_shadow',
+      'SELECT * FROM pg_catalog.pg_shadow',
+      'SELECT rolname FROM pg_authid',
+      'SELECT username FROM dba_users',
+      'SELECT name FROM sys.sql_logins',
+    ]) {
+      const decision = evaluateToolCall(RULESET, cfg, sqlView(sql), SESSION)
+      expect(decision.kind, sql).toBe('deny')
+      expect(decision.reasonCode, sql).toBe(ReasonCode.ToolSqlTable)
+      expect(decision.ruleIds, sql).toContain('denied_sql_table')
+    }
+  })
+
+  it('does not block bare `user` or ordinary business tables', () => {
+    const cfg = toolsConfig()
+    for (const sql of [
+      'SELECT id, name FROM user WHERE active = 1',
+      'SELECT id, level FROM alarm_history LIMIT 20',
+    ]) {
+      const decision = evaluateToolCall(RULESET, cfg, sqlView(sql), SESSION)
+      expect(decision.kind, sql).toBe('allow')
+      expect(decision.reasonCode, sql).toBe(ReasonCode.None)
+    }
+  })
+
+  it('can be explicitly emptied to disable the system table denylist', () => {
+    const cfg = toolsConfig({ sql: { deniedTables: [] } })
+    const decision = evaluateToolCall(RULESET, cfg, sqlView('SELECT user FROM mysql.user'), SESSION)
+    expect(decision.kind).toBe('allow')
+  })
+})

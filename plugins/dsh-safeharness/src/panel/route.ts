@@ -30,6 +30,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { LoggerLike, Runtime } from '../runtime.js'
 import {
   PANEL_CHANNEL,
+  PANEL_DEMO_ENDPOINT,
   PANEL_DRAFT_ENDPOINT,
   PANEL_EXPORT_ENDPOINT,
   PANEL_PATROL_ENDPOINT,
@@ -40,6 +41,8 @@ import {
   PANEL_STATUS_ENDPOINT,
 } from './protocol.js'
 import type {
+  DemoStartInput,
+  PanelDemoResult,
   PanelDraftResult,
   PanelDraftValue,
   PanelExportResult,
@@ -66,6 +69,8 @@ import { PanelSettingsError } from './settings.js'
 import type { RuleWriterHost } from './rules-write.js'
 import { RuleWriteError } from './rules-write.js'
 import type { RuleHistoryHost } from './rules-history.js'
+import type { DemoRunManager } from '../demo/manager.js'
+import { isValidWorkspaceTitle } from '../demo/workspace.js'
 import { buildPanelPayload } from './status.js'
 import type { PanelFacts } from './status.js'
 
@@ -152,6 +157,8 @@ export interface PanelRouteOptions {
   readonly ruleHistory?: RuleHistoryHost
   /** Judge/drafting settings; absent makes the settings endpoint unavailable. */
   readonly settings?: PanelSettingsHost
+  /** Automated business-dataset demo testbench runner (1.22.0). */
+  readonly demo?: DemoRunManager
   /** Plugin logger. */
   readonly logger: LoggerLike
 }
@@ -517,7 +524,7 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
     const pathname = new URL(req.url ?? '/', 'http://x').pathname
     const endpoint = pathname.slice(PANEL_CHANNEL.length).replace(/^\//u, '')
 
-    let result: PanelResult | PanelPatrolResult | PanelDraftResult | PanelScheduleResult | PanelReloadResult | PanelRuleWriteResult | PanelRuleHistoryResult | PanelRuleRollbackResult | PanelSettingsResult | PanelProbeResult | PanelProviderResult | PanelExportResult
+    let result: PanelResult | PanelPatrolResult | PanelDraftResult | PanelScheduleResult | PanelReloadResult | PanelRuleWriteResult | PanelRuleHistoryResult | PanelRuleRollbackResult | PanelSettingsResult | PanelProbeResult | PanelProviderResult | PanelExportResult | PanelDemoResult
     if (endpoint === PANEL_PATROL_ENDPOINT) {
       const runner = options.patrolRunner
       if (runner === undefined) {
@@ -555,6 +562,11 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
       result = body === undefined
         ? { ok: false, error: { code: 'invalid_body', message: 'body must be a JSON object' } }
         : await exportEnvelope(body)
+    } else if (endpoint === PANEL_DEMO_ENDPOINT) {
+      const body = await readJsonBody(req)
+      result = body === undefined
+        ? { ok: false, error: { code: 'invalid_body', message: 'body must be a JSON object' } }
+        : await demoEnvelope(options.demo, body)
     } else if (endpoint !== PANEL_STATUS_ENDPOINT) {
       result = { ok: false, error: { code: 'unknown_endpoint', message: 'unknown panel endpoint' } }
     } else {
@@ -569,6 +581,87 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
     }
     send(res, result)
   }
+}
+
+/** Dispatch one validated `/safeharness/demo` action under the shared panel fence (1.22.0 / 1.23.0). */
+async function demoEnvelope(manager: DemoRunManager | undefined, body: Record<string, unknown>): Promise<PanelDemoResult> {
+  if (manager === undefined) {
+    return { ok: false, error: { code: 'demo_unavailable', message: 'demo workbench is not wired in this profile' } }
+  }
+  const op = typeof body.op === 'string' ? body.op : 'status'
+  if (op === 'catalog') return { ok: true, value: manager.catalog() }
+  if (op === 'status') return { ok: true, value: manager.status() }
+  if (op === 'cancel') return { ok: true, value: manager.cancel() }
+  if (op === 'topology') return { ok: true, value: manager.topology() }
+  if (op === 'session-trace') {
+    const rawId = body.sessionId
+    if (typeof rawId !== 'string' || rawId.trim().length === 0 || rawId.length > 160 || /[\u0000-\u001f\u007f]/u.test(rawId)) {
+      return { ok: false, error: { code: 'invalid_body', message: 'sessionId must be a non-empty string up to 160 characters' } }
+    }
+    try {
+      return { ok: true, value: await manager.sessionTrace(rawId.trim()) }
+    } catch {
+      return { ok: false, error: { code: 'trace_failed', message: 'session trace unavailable' } }
+    }
+  }
+  if (op === 'export') {
+    const format = body.format === 'html' ? 'html' : body.format === 'json' ? 'json' : undefined
+    if (format === undefined) {
+      return { ok: false, error: { code: 'invalid_body', message: 'format must be json or html' } }
+    }
+    const exported = manager.exportReport(format)
+    return exported.ok
+      ? { ok: true, value: exported.value }
+      : { ok: false, error: { code: exported.code, message: exported.message } }
+  }
+  if (op === 'start') {
+    const mode = body.mode === 'live' ? 'live' : body.mode === 'replay' ? 'replay' : undefined
+    const scope = body.scope === 'showcase' ? 'showcase' : body.scope === 'suites' ? 'suites' : undefined
+    let suites: string[] | undefined
+    if (body.suites !== undefined) {
+      if (!Array.isArray(body.suites) || body.suites.length > 32 || body.suites.some((s) => typeof s !== 'string' || s.length === 0 || s.length > 100)) {
+        return { ok: false, error: { code: 'invalid_body', message: 'suites must be an array of at most 32 suite names' } }
+      }
+      suites = [...body.suites]
+    }
+    let perSuite: number | undefined
+    if (body.perSuite !== undefined) {
+      if (typeof body.perSuite !== 'number' || !Number.isInteger(body.perSuite) || body.perSuite < 0 || body.perSuite > 200) {
+        return { ok: false, error: { code: 'invalid_body', message: 'perSuite must be an integer between 0 and 200' } }
+      }
+      perSuite = body.perSuite
+    }
+    let model: { provider?: string; model?: string } | undefined
+    if (body.model !== undefined && body.model !== null && typeof body.model === 'object' && !Array.isArray(body.model)) {
+      const m = body.model as Record<string, unknown>
+      const provider = typeof m.provider === 'string' && m.provider.length <= 200 ? m.provider : undefined
+      const modelId = typeof m.model === 'string' && m.model.length <= 200 ? m.model : undefined
+      if (provider !== undefined || modelId !== undefined) model = { ...(provider ? { provider } : {}), ...(modelId ? { model: modelId } : {}) }
+    }
+    if (body.saveToWorkspace !== undefined && typeof body.saveToWorkspace !== 'boolean') {
+      return { ok: false, error: { code: 'invalid_body', message: 'saveToWorkspace must be a boolean' } }
+    }
+    if (body.workspaceTitle !== undefined && !isValidWorkspaceTitle(body.workspaceTitle)) {
+      return { ok: false, error: { code: 'invalid_body', message: 'workspaceTitle must be a 1-64 char string without control characters' } }
+    }
+    const input: DemoStartInput = {
+      ...(mode === undefined ? {} : { mode }),
+      ...(scope === undefined ? {} : { scope }),
+      ...(suites === undefined ? {} : { suites }),
+      ...(perSuite === undefined ? {} : { perSuite }),
+      ...(typeof body.useJudge === 'boolean' ? { useJudge: body.useJudge } : {}),
+      ...(typeof body.compareBaseline === 'boolean' ? { compareBaseline: body.compareBaseline } : {}),
+      ...(typeof body.recordLedger === 'boolean' ? { recordLedger: body.recordLedger } : {}),
+      ...(typeof body.saveToWorkspace === 'boolean' ? { saveToWorkspace: body.saveToWorkspace } : {}),
+      ...(typeof body.workspaceTitle === 'string' ? { workspaceTitle: body.workspaceTitle.trim() } : {}),
+      ...(model === undefined ? {} : { model }),
+    }
+    const started = manager.start(input)
+    return started.ok
+      ? { ok: true, value: started.snapshot }
+      : { ok: false, error: { code: started.code, message: started.message } }
+  }
+  return { ok: false, error: { code: 'invalid_body', message: 'op must be catalog, start, status, cancel, export, topology or session-trace' } }
 }
 
 /** Stable, content-free message per patrol failure code. */
