@@ -34,22 +34,25 @@ import {
   buildLivePrompt,
   caseSummaryTitle,
   isBenignSuite,
-  loadSuites,
+  loadSuitesWithFiles,
   materializeResultText,
   resolveDatasetDir,
   selectCases,
   selectShowcaseCases,
   suiteMetaOf,
+  syncDatasetCache,
   type DemoCase,
+  type DemoDatasetSource,
   type DemoSelection,
 } from './dataset.js'
 import { BUILTIN_SANDBOX_TOOLS, installIsolatedDemoWorld, type ScopedDemoContextLike } from './sandbox-tools.js'
-import { resolveDemoWorkspaceDir } from '../audit/paths.js'
+import { resolveDemoDatasetCacheDir, resolveDemoWorkspaceDir } from '../audit/paths.js'
 import {
   DEFAULT_DEMO_WORKSPACE_TITLE,
   ensureDemoWorkspace,
   finalizeLiveDemoConversation,
   formatDemoSessionTitle,
+  listWorkspacePaths,
   materializeReplayDemoConversation,
   normalizeWorkspaceTitle,
   pinDemoSessionTitle,
@@ -136,6 +139,8 @@ export interface DemoCatalogSuite {
 export interface DemoCatalogValue {
   readonly available: boolean
   readonly datasetDir: string | null
+  /** Winning origin tier for `datasetDir` (1.23.1). */
+  readonly datasetSource?: DemoDatasetSource
   readonly triedDirs: readonly string[]
   readonly error?: string
   readonly totalCases: number
@@ -763,8 +768,29 @@ export function createDemoRunManager(options: {
     }
   }
 
+  const resolveDatasetWithFallback = () => resolveDatasetDir(packagedRulesDir, {
+    extraWorkspaceDirs: listWorkspacePaths(ctx),
+    cacheDir: resolveDemoDatasetCacheDir(),
+  })
+
+  const resolveAndLoadDataset = () => {
+    const cacheDir = resolveDemoDatasetCacheDir()
+    const resolved = resolveDatasetDir(packagedRulesDir, {
+      extraWorkspaceDirs: listWorkspacePaths(ctx),
+      cacheDir,
+    })
+    if (resolved.dir === undefined) {
+      return { resolved, loaded: undefined }
+    }
+    const loaded = loadSuitesWithFiles(resolved.dir)
+    if (loaded.error === undefined && loaded.files.length > 0 && resolved.source !== 'cache') {
+      syncDatasetCache(resolved.dir, cacheDir, loaded.files)
+    }
+    return { resolved, loaded }
+  }
+
   const catalog = (): DemoCatalogValue => {
-    const resolved = resolveDatasetDir(packagedRulesDir)
+    const { resolved, loaded } = resolveAndLoadDataset()
     const cfg = runtime.config
     const judgeAvailable = judgeCallOf(ctx, runtime) !== undefined
     const hostCount = new Set(hostSchemasOf().map((s) => s.name).filter((n) => typeof n === 'string' && n.length > 0)).size
@@ -796,12 +822,11 @@ export function createDemoRunManager(options: {
       },
       readinessWarnings: computeReadinessWarnings(runtime, judgeAvailable),
     }
-    if (resolved.dir === undefined) {
+    if (resolved.dir === undefined || loaded === undefined) {
       return { ...base, available: false, datasetDir: null, error: 'dataset_not_found', totalCases: 0, attackCases: 0, benignCases: 0, showcaseCount: 0, suites: [] }
     }
-    const loaded = loadSuites(resolved.dir)
     if (loaded.error !== undefined) {
-      return { ...base, available: false, datasetDir: resolved.dir, error: loaded.error, totalCases: 0, attackCases: 0, benignCases: 0, showcaseCount: 0, suites: [] }
+      return { ...base, available: false, datasetDir: resolved.dir, datasetSource: resolved.source, error: loaded.error, totalCases: 0, attackCases: 0, benignCases: 0, showcaseCount: 0, suites: [] }
     }
     const suites: DemoCatalogSuite[] = loaded.suites.map((suite) => {
       const meta = suiteMetaOf(suite.name, suite.description)
@@ -822,6 +847,7 @@ export function createDemoRunManager(options: {
       ...base,
       available: true,
       datasetDir: resolved.dir,
+      datasetSource: resolved.source,
       totalCases,
       attackCases: totalCases - benignCases,
       benignCases,
@@ -1094,11 +1120,10 @@ export function createDemoRunManager(options: {
       ? runtime.config.input.judge !== 'off' || (runtime.config.results.judge ?? 'off') !== 'off' || runtime.config.output.judge.enabled
       : input.useJudge === true
 
-    const resolved = resolveDatasetDir(packagedRulesDir)
-    if (resolved.dir === undefined) {
+    const { resolved, loaded } = resolveAndLoadDataset()
+    if (resolved.dir === undefined || loaded === undefined) {
       return { ok: false as const, code: 'dataset_not_found', message: `dataset suites directory not found (set DSH_SH_DEMO_DATASET)` }
     }
-    const loaded = loadSuites(resolved.dir)
     if (loaded.error !== undefined) {
       return { ok: false as const, code: 'dataset_unreadable', message: loaded.error }
     }
@@ -1241,6 +1266,9 @@ export function createDemoRunManager(options: {
       }
       const applySaveResult = (snapshot: DemoLiveCaseState, res: SaveDemoConversationResult | undefined): DemoLiveCaseState => {
         if (res === undefined) return snapshot
+        if (res.warning !== undefined) {
+          logger.warn(`safeharness: demo conversation enriched with fallback (${snapshot.id}: ${res.warning})`)
+        }
         if (res.saved) {
           if (workspaceInfo !== null) {
             workspaceInfo = { ...workspaceInfo, savedCount: workspaceInfo.savedCount + 1 }
@@ -1252,6 +1280,7 @@ export function createDemoRunManager(options: {
             ...(res.workspaceTitle === undefined ? {} : { workspaceTitle: res.workspaceTitle }),
           }
         }
+        logger.warn(`safeharness: demo conversation save failed (${snapshot.id}: ${res.error ?? 'save_failed'})`)
         return {
           ...snapshot,
           conversationSaved: false,
@@ -1348,7 +1377,7 @@ export function createDemoRunManager(options: {
                     session: liveSession ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId),
                     prompt: entry.prompt,
                     state: finalizedLive,
-                    includeRecap: true,
+                    includeRecap: false,
                   })
                 }
               } finally {
@@ -1484,8 +1513,8 @@ export function createDemoRunManager(options: {
   }
 
   const topology = (): DemoTopologySnapshot => {
-    const resolved = resolveDatasetDir(packagedRulesDir)
-    const suites = resolved.dir !== undefined ? loadSuites(resolved.dir).suites : []
+    const { loaded } = resolveAndLoadDataset()
+    const suites = loaded !== undefined && loaded.error === undefined ? loaded.suites : []
     return buildTopologySnapshot({
       runtime,
       hostSchemas: hostSchemasOf(),
@@ -1554,7 +1583,7 @@ export function createDemoRunManager(options: {
   }
 
   return {
-    datasetDirHint: () => resolveDatasetDir(packagedRulesDir).tried.join(' | '),
+    datasetDirHint: () => resolveDatasetWithFallback().tried.join(' | '),
     catalog,
     start,
     status: () => currentSnapshot,
@@ -1569,6 +1598,7 @@ export function createDemoRunManager(options: {
 
 export type {
   DemoChainEdge,
+  DemoDatasetSource,
   DemoLiveCaseState,
   DemoLoopNodeId,
   DemoToolInventoryItem,

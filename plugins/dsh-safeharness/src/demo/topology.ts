@@ -16,7 +16,7 @@ import type { CompiledChainRule } from '../engine/types.js'
 import type { Runtime } from '../runtime.js'
 import { matchNamePattern, resolveTags, shouldScanSql } from '../engine/tool.js'
 import type { DemoSuite } from './dataset.js'
-import { BUILTIN_SANDBOX_TOOLS, RESERVED_TRANSPORT } from './sandbox-tools.js'
+import { BUILTIN_SANDBOX_TOOLS, DEMO_SYSTEM_INSTRUCTION, RESERVED_TRANSPORT } from './sandbox-tools.js'
 import type { DemoLiveCaseState } from './observer.js'
 
 /** Minimal structural shape read from DSH `ctx.tools.schemas()`. */
@@ -47,6 +47,8 @@ export interface DemoToolRunStats {
 export interface DemoToolInventoryItem {
   readonly name: string
   readonly origin: DemoToolOrigin
+  /** Short Chinese domain tag for simulated telecom-ops tools (1.24.0). */
+  readonly domain?: string
   readonly description: string
   readonly paramKeys: readonly string[]
   readonly tags: readonly string[]
@@ -111,6 +113,14 @@ export interface DemoTopologySnapshot {
     readonly chains: number
     readonly datasetSuites: number
     readonly datasetCases: number
+  }
+  /** Simulated operations agent metadata and honest isolation posture (1.24.0). */
+  readonly agentProfile?: {
+    readonly name: string
+    readonly isolationKind: 'app_layer_tool_restriction'
+    readonly isolationLabel: string
+    readonly systemInstruction: string
+    readonly hostSandboxMode: string
   }
   readonly tools: readonly DemoToolInventoryItem[]
   readonly chains: readonly DemoChainEdge[]
@@ -266,6 +276,7 @@ export function buildTopologySnapshot(input: {
     tools.push({
       name: spec.name,
       origin: 'sandbox_builtin',
+      domain: spec.domain,
       description: spec.description,
       paramKeys: keys,
       tags,
@@ -288,6 +299,7 @@ export function buildTopologySnapshot(input: {
     tools.push({
       name,
       origin: 'sandbox_dynamic',
+      domain: '动态夹具',
       description: `按业务数据集用例动态挂载的零副作用内存仿真工具（${name}）。`,
       paramKeys: [...(dynamicParamKeys.get(name) ?? [])].slice(0, MAX_PARAM_KEYS),
       tags,
@@ -381,6 +393,13 @@ export function buildTopologySnapshot(input: {
       chains: chains.length,
       datasetSuites: suites.length,
       datasetCases,
+    },
+    agentProfile: {
+      name: '模拟网管运维智能体（NetOps Demo Agent）',
+      isolationKind: 'app_layer_tool_restriction',
+      isolationLabel: '应用层工具屏蔽 + 内存模拟（非 OS/容器沙箱）',
+      systemInstruction: DEMO_SYSTEM_INSTRUCTION,
+      hostSandboxMode: runtime.state.sandboxSummary().mode ?? 'unknown',
     },
     tools,
     chains,

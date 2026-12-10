@@ -126,6 +126,17 @@ export function resolveDemoWorkspaceDir(env?: LedgerPathEnv): string {
 }
 
 /**
+ * Compute the local out-of-repo mirror directory caching the last valid business demo
+ * dataset suites (1.23.1). Stored under `$DSH_HOME/safeharness/demo-dataset-cache/suites`
+ * so sibling `demo-drivers.json` aligns with {@link loadDemoDrivers} and the plugin keeps
+ * working if the checkout temporarily switches branches or DSH launches from another cwd.
+ */
+export function resolveDemoDatasetCacheDir(env?: LedgerPathEnv): string {
+  const home = firstNonEmpty(env?.DSH_HOME, process.env.DSH_HOME) ?? join(homedir(), '.dsh')
+  return resolve(join(expandHome(home), 'safeharness', 'demo-dataset-cache', 'suites'))
+}
+
+/**
  * Absolute path of the plugin-owned panel state file.
  *
  * Deliberately independent of `audit.dir`: the schedule is UI state, not

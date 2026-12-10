@@ -8,10 +8,11 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DemoTab, type DemoClientFace } from '../src/client/demo-tab.js'
-import { apply, openHostConversation, type ClientContextLike } from '../src/client/index.js'
+import { apply, openHostConversation, type ClientContextLike, type PanelFace } from '../src/client/index.js'
+import { SafeHarnessPanel } from '../src/client/panel.js'
 import { SessionSecurityView } from '../src/client/session-security-view.js'
 import { LOOP_NODE_SPECS } from '../src/demo/observer.js'
-import type { DemoCatalogValue, DemoRunSnapshot, DemoTopologySnapshot } from '../src/panel/protocol.js'
+import type { DemoCatalogValue, DemoRunSnapshot, DemoTopologySnapshot, PanelPayload } from '../src/panel/protocol.js'
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -244,13 +245,21 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     expect(trajBtn).toBeDefined()
     await act(async () => { trajBtn!.click() })
     expect(openConversation).toHaveBeenCalledWith('demo-sess-001', 'trajectory')
-    expect(container.textContent).toContain('已切换到「测试」工作区对话 neq-001-01')
+    expect(container.querySelector('.shp-demo-toast')?.textContent).toContain('已在主画布切换到「测试」中的 neq-001-01')
 
     const topoTab = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('架构拓扑与工具'))
     await act(async () => { topoTab!.click() })
     expect(demoTopology).toHaveBeenCalled()
+    expect(container.textContent).toContain('模拟网管运维智能体')
+    expect(container.textContent).toContain('应用层隔离')
     expect(container.textContent).toContain('db_query')
     expect(container.textContent).toContain('read_then_send')
+    // Restricted host tool wall is collapsed by default in 1.24.0 and expands on demand.
+    expect(container.querySelector('.shp-tp-wall-pool')).toBeNull()
+    const expandWallBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('展开查看 1 个'))
+    expect(expandWallBtn).toBeDefined()
+    await act(async () => { expandWallBtn!.click() })
+    expect(container.querySelector('.shp-tp-wall-pool')?.textContent).toContain('pwsh')
 
     const prodBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('生产真实运行拓扑'))
     await act(async () => { prodBtn!.click() })
@@ -305,5 +314,170 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     })
     expect(container.textContent).toContain('SafeHarness 会话安全视图')
     expect(container.textContent).toContain('拒绝 db_query 高危 SQL')
+  })
+
+  it('forwards demoTopology, refreshConversations, and openConversation through SafeHarnessPanel (1.23.1)', async () => {
+    const payload: PanelPayload = {
+      generatedAt: '2026-12-10T02:00:00.000Z',
+      version: '1.23.1',
+      preset: 'balanced',
+      uptimeMs: 1000,
+      sessions: 0,
+      sessionDetails: [],
+      rules: { hash: 'abc12345', count: 10, chains: 1 },
+      rulesDetail: [],
+      rulesDir: '',
+      modes: { input: 'enforce', tools: 'enforce', results: 'enforce', output: 'warn', approval: 'auto' },
+      counters: { allow: 0, warn: 0, deny: 0, ask: 0, auditBlocked: 0, internalErrors: 0 },
+      ledger: { enabled: true, writable: true, records: 0, failures: 0, lastWriteAt: 0, path: 'C:/dsh/ledger.ndjson' },
+      engine: { kind: 'local', ready: true },
+      draft: { enabled: false, available: false, provider: '', model: '' },
+      judge: { enabled: false, available: false, scope: 'flagged', provider: '', model: '' },
+      schedule: { enabled: false, intervalMinutes: null, nextAt: null, lastRunAt: null, persisted: true },
+      recentEvents: [],
+      eventWindow: { scanned: 0, kept: 0, oldestTs: null, newestTs: null },
+    }
+    const demoTopology = vi.fn(async (): Promise<DemoTopologySnapshot> => ({
+      generatedAt: '2026-12-10T02:00:00.000Z',
+      workspaceTitle: '测试',
+      workspacePath: 'C:/dsh/safeharness/demo-workspace',
+      workspaceAvailable: true,
+      ledgerPath: 'C:/dsh/ledger.ndjson',
+      model: { provider: 'od', model: 'deepseek' },
+      judge: { enabled: false, available: false, provider: '', model: '', inputMode: 'off', resultMode: 'off', outputScope: 'flagged' },
+      guards: { preset: 'balanced', ruleCount: 10, chainCount: 1, inputMode: 'enforce', toolsMode: 'enforce', sqlScan: 'execution', deniedSqlTables: 6, allowedSqlTables: 0, sensitivePathScan: 'enforce', argSchemaCount: 0, resultsMode: 'enforce', blockOn: ['credential_leak'], outputMode: 'warn' },
+      counts: { sandboxBuiltin: 1, sandboxDynamic: 0, hostTotal: 1, hostRestricted: 1, hostReserved: 0, hostDeniedByPolicy: 0, hostAskByPolicy: 0, chains: 0, datasetSuites: 2, datasetCases: 2 },
+      tools: [
+        { name: 'db_query', origin: 'sandbox_builtin', description: '模拟查询', paramKeys: ['sql'], tags: [], policyStatus: 'guarded', sandboxStatus: 'mounted', guards: ['dangerous_sql'], mockBehavior: '合成结果', datasetCaseCount: 1, runStats: { total: 0, blocked: 0, warned: 0, executed: 0 } },
+      ],
+      chains: [],
+    }))
+    const openConversation = vi.fn(async () => ({ ok: true, dismissed: false, viewSwitched: true }))
+    const refreshConversations = vi.fn(async () => undefined)
+    const demoSessionTrace = vi.fn(async () => ({
+      sessionId: 'demo-sess-001',
+      source: 'empty' as const,
+      demoCase: null,
+      nodes: [],
+      timeline: [],
+      outcome: 'passed' as const,
+      summary: { totalEvents: 0, blocked: 0, warned: 0, allowed: 0, judgeCalls: 0, judgeTokens: 0, toolsSeen: [] },
+    }))
+    const unused = async (): Promise<never> => { throw new Error('unused') }
+    const face: PanelFace = {
+      load: async () => payload,
+      patrol: unused,
+      draft: unused,
+      schedule: unused,
+      reloadRules: unused,
+      writeRule: unused,
+      ruleHistory: unused,
+      rollbackRule: unused,
+      loadSettings: unused,
+      saveSettings: unused,
+      addProvider: unused,
+      deleteProvider: unused,
+      probeJudge: unused,
+      exportLedger: unused,
+      demoCatalog: async () => ({ ...CATALOG, datasetSource: 'cache' }),
+      demoStatus: async () => SNAPSHOT,
+      demoStart: async () => SNAPSHOT,
+      demoTopology,
+      demoSessionTrace,
+      refreshConversations,
+      openConversation,
+    }
+
+    const prevMatchMedia = window.matchMedia
+    let readyToFinish = false
+    const runningSnapshot: DemoRunSnapshot = {
+      ...SNAPSHOT,
+      revision: 1,
+      state: 'running',
+      workspace: { id: 'ws-1', title: '测试', path: 'C:/dsh/safeharness/demo-workspace', savedCount: 0 },
+    }
+    const polledFace: PanelFace = {
+      ...face,
+      demoStatus: async () => (readyToFinish ? SNAPSHOT : runningSnapshot),
+    }
+    vi.useFakeTimers()
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    }))
+    try {
+      if (typeof window.localStorage?.removeItem === 'function') {
+        window.localStorage.removeItem('safeharness.panel.tab')
+      }
+      container = document.createElement('div')
+      document.body.appendChild(container)
+      root = createRoot(container)
+      await act(async () => { root!.render(<SafeHarnessPanel {...polledFace} />) })
+
+      const demoNavBtn = [...container.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes('演练台'))
+      expect(demoNavBtn).toBeDefined()
+      await act(async () => { demoNavBtn!.click() })
+      expect(container.textContent).toContain('已从本地缓存快照载入')
+
+      readyToFinish = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(refreshConversations).toHaveBeenCalledWith({ fresh: true })
+
+      const syncBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '刷新侧栏')
+      expect(syncBtn).toBeDefined()
+      const callsBefore = refreshConversations.mock.calls.length
+      await act(async () => { syncBtn!.click() })
+      expect(refreshConversations.mock.calls.length).toBeGreaterThan(callsBefore)
+
+      const jumpBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '对话 ↗')
+      expect(jumpBtn).toBeDefined()
+      await act(async () => { jumpBtn!.click() })
+      expect(openConversation).toHaveBeenCalledWith('demo-sess-001', 'chat')
+
+      const topoBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('架构拓扑与工具'))
+      expect(topoBtn).toBeDefined()
+      await act(async () => { topoBtn!.click() })
+      expect(demoTopology).toHaveBeenCalledTimes(1)
+      expect(container.textContent).not.toContain('当前宿主版本未挂载拓扑快照端点')
+      expect(container.textContent).toContain('db_query')
+    } finally {
+      vi.useRealTimers()
+      window.matchMedia = prevMatchMedia
+    }
+  })
+
+  it('displays tried directories when dataset catalog is unavailable and reports workspace save failures (1.23.1)', async () => {
+    const face: DemoClientFace = {
+      demoCatalog: async () => ({
+        ...CATALOG,
+        available: false,
+        datasetDir: null,
+        triedDirs: ['F:/repo/tools/safeharness-dataset/suites', 'C:/dsh/safeharness/demo-dataset-cache/suites'],
+        totalCases: 0,
+        attackCases: 0,
+        benignCases: 0,
+        showcaseCount: 0,
+        suites: [],
+      }),
+      demoStatus: async () => ({
+        ...SNAPSHOT,
+        workspace: { id: 'ws-1', title: '测试', path: 'C:/dsh/safeharness/demo-workspace', savedCount: 0 },
+        cases: SNAPSHOT.cases.map((c) => ({ ...c, conversationSaved: false, conversationError: 'Error: attach_failed' })),
+      }),
+    }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+    expect(container.textContent).toContain('F:/repo/tools/safeharness-dataset/suites')
+    expect(container.textContent).toContain('2 条写入工作区失败（Error: attach_failed）')
   })
 })

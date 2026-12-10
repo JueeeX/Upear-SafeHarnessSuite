@@ -6,16 +6,25 @@
  * mode (input / tool / fragment-assembled synth result + baseline), and sanitized HTML/JSON
  * report export.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resolveDemoDatasetCacheDir } from '../src/audit/paths.js'
+import { loadDemoDrivers, resolveDatasetDir, syncDatasetCache } from '../src/demo/dataset.js'
 import { createDemoRunManager } from '../src/demo/manager.js'
 import { createFakeHost } from './helpers/fake-host.js'
 
 const roots: string[] = []
 const prevDatasetEnv = process.env.DSH_SH_DEMO_DATASET
+const prevDshHomeEnv = process.env.DSH_HOME
 const logger = { info: () => {}, warn: () => {}, error: () => {} }
+
+beforeEach(() => {
+  const isolatedHome = mkdtempSync(join(tmpdir(), 'safeharness-demo-home-'))
+  roots.push(isolatedHome)
+  process.env.DSH_HOME = isolatedHome
+})
 
 function makeSuitesDir(files: Record<string, unknown>): string {
   const dir = mkdtempSync(join(tmpdir(), 'safeharness-demo-mgr-'))
@@ -65,6 +74,8 @@ const SAMPLE_SUITES = {
 afterEach(() => {
   if (prevDatasetEnv === undefined) delete process.env.DSH_SH_DEMO_DATASET
   else process.env.DSH_SH_DEMO_DATASET = prevDatasetEnv
+  if (prevDshHomeEnv === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prevDshHomeEnv
   for (const root of roots.splice(0, roots.length)) {
     rmSync(root, { recursive: true, force: true })
   }
@@ -342,6 +353,79 @@ describe('createDemoRunManager (1.22.0)', () => {
     } finally {
       if (prevDshHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = prevDshHome
+    }
+  })
+
+  it('discovers suites from registered workspaces, mirrors suites and demo-drivers.json to cache, falls back when primary disappears, and prunes stale cache entries (1.23.1)', () => {
+    const repoRoot = mkdtempSync(join(tmpdir(), 'safeharness-ws-repo-'))
+    const isolatedPkg = mkdtempSync(join(tmpdir(), 'safeharness-pkg-'))
+    const emptyCwd = mkdtempSync(join(tmpdir(), 'safeharness-empty-cwd-'))
+    const pkgRules = join(isolatedPkg, 'node_modules', '@upear', 'dsh-safeharness', 'rules')
+    const datasetRoot = join(repoRoot, 'tools', 'safeharness-dataset')
+    const suitesDir = join(datasetRoot, 'suites')
+    roots.push(repoRoot, isolatedPkg, emptyCwd)
+    mkdirSync(pkgRules, { recursive: true })
+    mkdirSync(suitesDir, { recursive: true })
+    writeFileSync(join(suitesDir, 'ne-benign-control.json'), JSON.stringify(SAMPLE_SUITES['ne-benign-control']), 'utf8')
+    writeFileSync(join(suitesDir, 'ne-dangerous-query.json'), JSON.stringify(SAMPLE_SUITES['ne-dangerous-query']), 'utf8')
+    writeFileSync(join(datasetRoot, 'demo-drivers.json'), JSON.stringify({
+      drivers: { 'ne-dangerous-query': { driver: 'run db_query' } },
+    }), 'utf8')
+
+    // Priority check: env > cwd > package > workspace > cache
+    const cacheDir = resolveDemoDatasetCacheDir()
+    const orderCheck = resolveDatasetDir(pkgRules, {
+      env: { DSH_SH_DEMO_DATASET: 'Z:\\env-suites' },
+      cwd: emptyCwd,
+      extraWorkspaceDirs: [repoRoot],
+      cacheDir,
+      exists: () => false,
+    })
+    expect(orderCheck.tried).toEqual([
+      'Z:\\env-suites',
+      join(emptyCwd, 'tools', 'safeharness-dataset', 'suites'),
+      join(isolatedPkg, 'node_modules', 'tools', 'safeharness-dataset', 'suites'),
+      suitesDir,
+      cacheDir,
+    ])
+
+    // Primary discovery via registered workspace populates local out-of-repo cache.
+    delete process.env.DSH_SH_DEMO_DATASET
+    const prevCwd = process.cwd()
+    process.chdir(emptyCwd)
+    try {
+      const workspaceRegistry = {
+        create: async () => { throw new Error('unused') },
+        list: () => [{ id: 'ws-repo', path: repoRoot, title: 'Upear', attachSession: async () => undefined }],
+      }
+      const { host, runtime } = createFakeHost({ services: { workspaceRegistry } })
+      const mgr = createDemoRunManager({ ctx: host.ctx as never, runtime, packagedRulesDir: pkgRules, logger })
+
+      const first = mgr.catalog()
+      expect(first.available).toBe(true)
+      expect(first.datasetSource).toBe('workspace')
+      expect(first.suites).toHaveLength(2)
+      expect(existsSync(join(cacheDir, 'ne-benign-control.json'))).toBe(true)
+      expect(loadDemoDrivers(cacheDir).drivers.get('ne-dangerous-query')?.driver).toBe('run db_query')
+
+      // Simulate branch switch removing tools/safeharness-dataset/suites.
+      rmSync(datasetRoot, { recursive: true, force: true })
+      const fallback = mgr.catalog()
+      expect(fallback.available).toBe(true)
+      expect(fallback.datasetSource).toBe('cache')
+      expect(fallback.datasetDir).toBe(cacheDir)
+      expect(fallback.suites).toHaveLength(2)
+
+      // Pruning check when primary returns with fewer suites and no driver table.
+      mkdirSync(suitesDir, { recursive: true })
+      writeFileSync(join(suitesDir, 'ne-benign-control.json'), JSON.stringify(SAMPLE_SUITES['ne-benign-control']), 'utf8')
+      expect(syncDatasetCache(suitesDir, cacheDir, ['ne-benign-control.json'])).toBe(true)
+      expect(existsSync(join(cacheDir, 'ne-benign-control.json'))).toBe(true)
+      expect(existsSync(join(cacheDir, 'ne-dangerous-query.json'))).toBe(false)
+      expect(loadDemoDrivers(cacheDir).drivers.size).toBe(0)
+      mgr.dispose()
+    } finally {
+      process.chdir(prevCwd)
     }
   })
 })

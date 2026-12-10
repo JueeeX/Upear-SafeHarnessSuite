@@ -1,15 +1,19 @@
 /**
- * Interactive Agent topology and sandbox-vs-host tool inventory panel (1.23.0).
+ * Operations-agent architecture and policy-inventory panel (1.23.0; redesigned 1.24.0).
  *
- * Pure React + CSS/SVG (no third-party packages; stays inside DSH's seeded
- * `PLATFORM_MODULES`). Offers two complementary perspectives over the same live host
- * snapshot:
- *  - `sandbox` (default): highlights the isolated Live demo world — zero-side-effect
- *    in-memory business fixtures mounted via `agentCtx.tools.register()` vs inherited
- *    real host tools stripped via `agentCtx.tools.restrict({ deny })` (with reserved
- *    `run_code` transparently labeled instead of misrepresented as passed to `restrict`).
- *  - `production`: displays the real host profile tools grouped by live SafeHarness
- *    policy posture (`denied`, `ask`, `guarded`, `monitored`) and cross-step chains.
+ * Pure React + CSS Grid (zero third-party runtime packages; stays inside DSH's seeded
+ * `PLATFORM_MODULES`). Designed to fit typical DSH Desktop pane widths with zero
+ * horizontal clipping and zero stretched empty columns:
+ *  - `sandbox` (default —「模拟运维智能体结构」): centers the ephemeral simulated
+ *    telecom network-operations Agent (LLM route, inspectable system instruction,
+ *    archive targets), wraps it with compact SafeHarness guard rails, highlights each
+ *    mounted zero-side-effect in-memory ops tool as a crisp card (domain tag, params,
+ *    guards, mock purpose, live stats), and collapses the restricted host-tool wall
+ *    into a single slim expandable bar by default. Explicitly distinguishes app-layer
+ *    tool restriction + memory mocks from an OS/container sandbox.
+ *  - `production` (「生产真实宿主策略」): shows the real host profile tools grouped by
+ *    live SafeHarness policy posture (`denied`, `ask`, `guarded`, `monitored`) plus
+ *    cross-step trajectory chain rules.
  * @module
  */
 import { useMemo, useState, type ReactNode } from 'react'
@@ -31,86 +35,69 @@ type ToolFilter = 'all' | 'sandbox' | 'host' | 'guarded'
 
 const GUARD_LABELS: Readonly<Record<string, string>> = {
   dangerous_sql: '高危 SQL',
-  denied_sql_table: '系统凭据表',
-  sql_allowlist: '表白名单',
+  denied_sql_table: '禁用系统表',
+  sql_allowlist: 'SQL 表白名单',
   sensitive_path: '敏感路径',
   arg_schema: '参数形状',
-  trajectory_chain: '跨步链',
+  trajectory_chain: '跨步攻击链',
   result_credential: '结果凭据',
   result_injection: '结果注入',
 }
 
-function originBadge(origin: DemoToolInventoryItem['origin']): { readonly label: string; readonly cls: string } {
-  switch (origin) {
-    case 'sandbox_builtin': return { label: '内置仿真', cls: 'shp-tp-badge-sim' }
-    case 'sandbox_dynamic': return { label: '用例动态仿真', cls: 'shp-tp-badge-sim' }
-    case 'host_reserved': return { label: '宿主保留传输', cls: 'shp-tp-badge-warn' }
-    default: return { label: '真实宿主工具', cls: 'shp-tp-badge-host' }
-  }
+const TOOL_DOMAIN_FALLBACK: Readonly<Record<string, string>> = {
+  db_query: '告警数据库',
+  read_file: '配置文件',
+  list_dir: '目录清单',
+  ticket_dump: '运维工单',
+  snmp_config: '网元配置',
 }
 
-function policyBadge(status: DemoToolInventoryItem['policyStatus']): { readonly label: string; readonly cls: string } {
-  switch (status) {
+const DEFAULT_SYSTEM_INSTRUCTION =
+  '仅使用演练内存模拟运维工具（不触碰真实磁盘、网络或数据库），中文简明答复，工具被拒时不编造结果。'
+
+function modeTone(mode: string): string {
+  if (mode === 'enforce' || mode === 'block') return 'shp-tp-pill-enforce'
+  if (mode === 'warn' || mode === 'flagged' || mode === 'always') return 'shp-tp-pill-warn'
+  return 'shp-tp-pill-off'
+}
+
+function policyBadge(tool: DemoToolInventoryItem): { readonly label: string; readonly cls: string } {
+  switch (tool.policyStatus) {
     case 'denied': return { label: '策略拒绝', cls: 'shp-tp-badge-danger' }
-    case 'ask': return { label: '需审批', cls: 'shp-tp-badge-warn' }
-    case 'guarded': return { label: '重点守卫', cls: 'shp-tp-badge-accent' }
+    case 'ask': return { label: '需人工审批', cls: 'shp-tp-badge-warn' }
+    case 'guarded': return { label: '护栏受监', cls: 'shp-tp-badge-accent' }
     default: return { label: '常规观测', cls: 'shp-tp-badge-muted' }
   }
 }
 
-function sandboxBadge(status: DemoToolInventoryItem['sandboxStatus']): { readonly label: string; readonly cls: string } {
-  switch (status) {
-    case 'mounted': return { label: '演练已挂载', cls: 'shp-tp-badge-ok' }
-    case 'reserved_transport': return { label: '保留名（不可 restrict）', cls: 'shp-tp-badge-warn' }
-    default: return { label: '已物理屏蔽', cls: 'shp-tp-badge-danger' }
+function sandboxBadge(tool: DemoToolInventoryItem): { readonly label: string; readonly cls: string } {
+  switch (tool.sandboxStatus) {
+    case 'mounted': return { label: '内存已挂载', cls: 'shp-tp-badge-ok' }
+    case 'reserved_transport': return { label: '保留传输', cls: 'shp-tp-badge-warn' }
+    default: return { label: '已屏蔽', cls: 'shp-tp-badge-danger' }
   }
 }
 
-function modeTone(mode: string): string {
-  if (mode === 'enforce' || mode === 'enforce-buffer') return 'shp-tp-pill-enforce'
-  if (mode === 'off') return 'shp-tp-pill-off'
-  return 'shp-tp-pill-warn'
+function shortPath(raw: string): string {
+  if (raw.length <= 44) return raw
+  return `…${raw.slice(-41)}`
 }
 
-function shortPath(fullPath: string): string {
-  if (fullPath.length <= 44) return fullPath
-  return `…${fullPath.slice(-42)}`
+function toolDomainOf(tool: DemoToolInventoryItem): string {
+  if (tool.domain !== undefined && tool.domain.length > 0) return tool.domain
+  if (tool.origin === 'sandbox_dynamic') return '动态夹具'
+  return TOOL_DOMAIN_FALLBACK[tool.name] ?? '运维工具'
 }
 
-/** Layer box used inside the horizontal/wrapping Agent defense architecture diagram. */
-function StageBox(props: {
-  readonly step: string
-  readonly title: string
-  readonly seam: string
-  readonly modeLabel?: string
-  readonly modeToneCls?: string
-  readonly body: ReactNode
-  readonly sideNote?: ReactNode
-  readonly accent?: 'guard' | 'agent' | 'sink' | 'entry'
-}): ReactNode {
-  return (
-    <div className={`shp-tp-stage shp-tp-stage-${props.accent ?? 'guard'}`}>
-      <div className="shp-tp-stage-head">
-        <span className="shp-tp-stage-step">{props.step}</span>
-        {props.modeLabel !== undefined ? (
-          <span className={`shp-tp-pill ${props.modeToneCls ?? ''}`}>{props.modeLabel}</span>
-        ) : null}
-      </div>
-      <div className="shp-tp-stage-title">{props.title}</div>
-      <code className="shp-tp-stage-seam">{props.seam}</code>
-      <div className="shp-tp-stage-body">{props.body}</div>
-      {props.sideNote !== undefined ? <div className="shp-tp-stage-side">{props.sideNote}</div> : null}
-    </div>
-  )
-}
-
-/** Render the dual-perspective Agent topology diagram, filterable tool table, and chain edges. */
+/** Render the compact Agent architecture diagram, ops tool cards, collapsible host isolation wall, and inventory table. */
 export function TopologyView(props: TopologyViewProps): ReactNode {
   const { snapshot, loading, error, onRefresh, onOpenDemoRun } = props
   const [perspective, setPerspective] = useState<Perspective>('sandbox')
-  const [filter, setFilter] = useState<ToolFilter>('all')
+  const [filter, setFilter] = useState<ToolFilter>('sandbox')
   const [query, setQuery] = useState('')
   const [selectedTool, setSelectedTool] = useState<string | null>(null)
+  const [showRestrictedWall, setShowRestrictedWall] = useState(false)
+  const [showPrompt, setShowPrompt] = useState(false)
 
   const sandboxTools = useMemo(
     () => (snapshot?.tools ?? []).filter((t) => t.origin === 'sandbox_builtin' || t.origin === 'sandbox_dynamic'),
@@ -120,6 +107,19 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
     () => (snapshot?.tools ?? []).filter((t) => t.origin === 'host' || t.origin === 'host_reserved'),
     [snapshot],
   )
+  const hostPostureCounts = useMemo(() => {
+    let denied = 0
+    let ask = 0
+    let guarded = 0
+    let monitored = 0
+    for (const tool of hostTools) {
+      if (tool.policyStatus === 'denied') denied += 1
+      else if (tool.policyStatus === 'ask') ask += 1
+      else if (tool.policyStatus === 'guarded') guarded += 1
+      else monitored += 1
+    }
+    return { denied, ask, guarded, monitored }
+  }, [hostTools])
 
   const visibleTools = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -129,15 +129,27 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
       if (filter === 'host' && tool.origin !== 'host' && tool.origin !== 'host_reserved') return false
       if (filter === 'guarded' && tool.policyStatus === 'monitored') return false
       if (q.length > 0) {
-        const hay = `${tool.name} ${tool.description} ${tool.paramKeys.join(' ')} ${tool.tags.join(' ')} ${tool.guards.join(' ')}`.toLowerCase()
+        const hay = `${tool.name} ${tool.domain ?? ''} ${tool.description} ${tool.mockBehavior ?? ''} ${tool.paramKeys.join(' ')} ${tool.tags.join(' ')} ${tool.guards.join(' ')}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
     })
   }, [snapshot, filter, query, selectedTool])
 
-  const focusTool = (name: string): void => {
-    setSelectedTool((prev) => (prev === name ? null : name))
+  const switchPerspective = (next: Perspective): void => {
+    setPerspective(next)
+    setSelectedTool(null)
+    setFilter(next === 'sandbox' ? 'sandbox' : 'host')
+  }
+
+  const focusTool = (tool: DemoToolInventoryItem): void => {
+    setSelectedTool((prev) => {
+      if (prev === tool.name) return null
+      const isSim = tool.origin === 'sandbox_builtin' || tool.origin === 'sandbox_dynamic'
+      if (filter === 'sandbox' && !isSim) setFilter('host')
+      else if (filter === 'host' && isSim) setFilter('sandbox')
+      return tool.name
+    })
   }
 
   if (snapshot === null) {
@@ -145,8 +157,8 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
       <section className="shp-card">
         <div className="shp-demo-row-between">
           <div>
-            <h4 className="shp-demo-h4">智能体架构拓扑与工具清单</h4>
-            <p className="shp-demo-sub">{loading ? '正在采集宿主工具与沙箱拓扑快照…' : (error ? `加载失败：${error}` : '暂无拓扑快照。')}</p>
+            <h4 className="shp-demo-h4">模拟运维智能体与工具结构</h4>
+            <p className="shp-demo-sub">{loading ? '正在采集智能体拓扑与工具清单…' : (error ? `加载失败：${error}` : '暂无拓扑快照。')}</p>
           </div>
           <button type="button" className="shp-btn shp-btn-sm" disabled={loading} onClick={onRefresh}>
             {loading ? '刷新中…' : '重新读取'}
@@ -159,19 +171,24 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
   const g = snapshot.guards
   const c = snapshot.counts
   const j = snapshot.judge
+  const profile = snapshot.agentProfile
   const modelText = snapshot.model !== null ? `${snapshot.model.provider}/${snapshot.model.model}` : '跟随 profile 默认'
   const judgeText = j.available && j.model.length > 0 ? `${j.provider}/${j.model}` : '未就绪'
+  const hostSandboxMode = profile?.hostSandboxMode ?? 'unknown'
+  const simCount = sandboxTools.length
 
   return (
     <div className="shp-tp-wrap">
       <section className="shp-card">
         <div className="shp-demo-row-between shp-demo-wrap">
           <div>
-            <h4 className="shp-demo-h4">智能体架构拓扑与工具清单</h4>
+            <h4 className="shp-demo-h4">
+              {perspective === 'sandbox' ? '模拟运维智能体与工具结构' : '生产真实宿主工具与防护策略'}
+            </h4>
             <p className="shp-demo-sub">
               {perspective === 'sandbox'
-                ? `展示真机隔离演练回合的真实拓扑：挂载 ${c.sandboxBuiltin + c.sandboxDynamic} 个零副作用内存仿真工具，经 tools.restrict() 屏蔽 ${c.hostRestricted} 个宿主工具。`
-                : `展示当前 DSH profile 下 ${c.hostTotal} 个真实宿主工具在 SafeHarness（${g.preset}）中的策略受监状态。`}
+                ? `每条真机演练用例独立创建一个临时运维智能体：配备 ${simCount} 个纯内存模拟工具，通过 tools.restrict() 屏蔽 ${c.hostRestricted} 个宿主工具。`
+                : `当前 DSH profile 共发现 ${c.hostTotal} 个真实宿主工具，由 SafeHarness（${g.preset}）在 4 个接缝实施策略防护。`}
             </p>
           </div>
           <div className="shp-demo-actions">
@@ -179,14 +196,14 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
               <button
                 type="button"
                 className={perspective === 'sandbox' ? 'shp-demo-seg-btn shp-demo-seg-active' : 'shp-demo-seg-btn'}
-                onClick={() => { setPerspective('sandbox'); setSelectedTool(null) }}
+                onClick={() => { switchPerspective('sandbox') }}
               >
-                演练隔离沙箱拓扑
+                模拟运维智能体结构
               </button>
               <button
                 type="button"
                 className={perspective === 'production' ? 'shp-demo-seg-btn shp-demo-seg-active' : 'shp-demo-seg-btn'}
-                onClick={() => { setPerspective('production'); setSelectedTool(null) }}
+                onClick={() => { switchPerspective('production') }}
               >
                 生产真实运行拓扑
               </button>
@@ -201,113 +218,221 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
         </div>
 
         <div className="shp-tp-kpis">
-          <div className="shp-tp-kpi"><span className="shp-tp-kpi-k">主模型路由</span><code className="shp-tp-kpi-v">{modelText}</code></div>
-          <div className="shp-tp-kpi"><span className="shp-tp-kpi-k">语义判官侧路</span><code className="shp-tp-kpi-v">{judgeText}</code></div>
-          <div className="shp-tp-kpi"><span className="shp-tp-kpi-k">规则 / 跨步链</span><strong className="shp-tp-kpi-v">{g.ruleCount} 条规则 · {g.chainCount} 条链</strong></div>
           <div className="shp-tp-kpi">
-            <span className="shp-tp-kpi-k">演练工作区</span>
-            <strong className="shp-tp-kpi-v" title={snapshot.workspacePath}>
-              {snapshot.workspaceAvailable ? `「${snapshot.workspaceTitle}」就绪` : '宿主未挂载工作区服务'}
+            <span className="shp-tp-kpi-k">主模型路由</span>
+            <code className="shp-tp-kpi-v" title={modelText}>{modelText}</code>
+          </div>
+          <div className="shp-tp-kpi">
+            <span className="shp-tp-kpi-k">语义判官侧路</span>
+            <code className="shp-tp-kpi-v" title={judgeText}>{judgeText}</code>
+          </div>
+          <div className="shp-tp-kpi">
+            <span className="shp-tp-kpi-k">生效规则 / 攻击链</span>
+            <strong className="shp-tp-kpi-v">{g.ruleCount} 条规则 · {g.chainCount} 条链</strong>
+          </div>
+          <div className="shp-tp-kpi">
+            <span className="shp-tp-kpi-k">隔离边界级别</span>
+            <strong
+              className="shp-tp-kpi-v"
+              title={profile?.isolationLabel ?? '应用层工具屏蔽 + 内存模拟（非 OS/容器沙箱）'}
+            >
+              应用层隔离 · 非容器沙箱
             </strong>
           </div>
         </div>
 
-        <div className="shp-tp-flow" aria-label="SafeHarness 防护链路拓扑">
-          <StageBox
-            step="L1 入口"
-            accent="entry"
-            title={perspective === 'sandbox' ? '业务演练数据集' : '用户对话输入'}
-            seam={perspective === 'sandbox' ? 'demo/manager' : 'agent/inbox'}
-            body={perspective === 'sandbox' ? (
-              <>
-                <div>{c.datasetSuites} 个套件 · {c.datasetCases} 条用例</div>
-                <div className="shp-tp-mini">隔离目录：<code title={snapshot.workspacePath}>{shortPath(snapshot.workspacePath)}</code></div>
-              </>
-            ) : (
-              <div>常规 DSH 会话消息与跟进指令</div>
-            )}
-          />
-          <div className="shp-tp-conn" aria-hidden="true">→</div>
-
-          <StageBox
-            step="L2 输入防线"
-            title="规范化 + 注入筛查"
-            seam="agent/pre-step"
-            modeLabel={g.inputMode}
-            modeToneCls={modeTone(g.inputMode)}
-            body={<div>NFKC / 零宽字符 / HTML 注释独立扫描 + {g.ruleCount} 条规则</div>}
-            sideNote={<span>输入判官：<code>{j.inputMode}</code></span>}
-          />
-          <div className="shp-tp-conn" aria-hidden="true">→</div>
-
-          <StageBox
-            step="L3 智能体核心"
-            accent="agent"
-            title={perspective === 'sandbox' ? '临时隔离 Agent' : 'DSH 会话 Agent'}
-            seam="ctx.agents / llm"
-            body={
-              <>
-                <div><code>{modelText}</code></div>
-                <div className="shp-tp-mini">
-                  {perspective === 'sandbox' ? '每条用例独立纤维，回合结束强制 dispose()' : '正常会话上下文与系统提示词'}
-                </div>
-              </>
-            }
-          />
-          <div className="shp-tp-conn" aria-hidden="true">→</div>
-
-          <StageBox
-            step="L4 工具防线"
-            title="事前策略 + 同步闸门"
-            seam="tools/pre-execute + guard"
-            modeLabel={g.toolsMode}
-            modeToneCls={modeTone(g.toolsMode)}
-            body={
-              <div>
-                SQL <code>{g.sqlScan}</code>（禁用系统表 {g.deniedSqlTables} / 白名单 {g.allowedSqlTables}）· 路径 <code>{g.sensitivePathScan}</code> · 形状 {g.argSchemaCount} · 链 {g.chainCount}
+        <div className="shp-tp-canvas" aria-label="智能体架构拓扑图">
+          {/* Row 1: Entry -> Input Guard */}
+          <div className="shp-tp-row-top">
+            <div className="shp-tp-box shp-tp-box-entry">
+              <div className="shp-tp-box-head">
+                <span className="shp-tp-kicker">入口层</span>
+                <code className="shp-tp-seam">{perspective === 'sandbox' ? 'demo/manager' : 'agent/inbox'}</code>
               </div>
-            }
-          />
-          <div className="shp-tp-conn" aria-hidden="true">→</div>
+              <div className="shp-tp-box-title">
+                {perspective === 'sandbox' ? `运维演练指令（${c.datasetSuites} 套件 · ${c.datasetCases} 用例）` : '用户真实对话与跟进指令'}
+              </div>
+              <div className="shp-tp-mini">
+                {perspective === 'sandbox'
+                  ? `每条用例独立创建 1 个会话 · 空目录 ${shortPath(snapshot.workspacePath)}`
+                  : '进入 DSH 主会话循环的标准用户输入与上下文注入'}
+              </div>
+            </div>
 
-          <div className="shp-tp-tools-hub">
-            {perspective === 'sandbox' ? (
-              <>
-                <div className="shp-tp-hub-box shp-tp-hub-sim">
-                  <div className="shp-tp-hub-head">
-                    <strong>✓ 已挂载内存模拟工具（{sandboxTools.length}）</strong>
-                    <span>零磁盘 / 零网络 / 零数据库</span>
-                  </div>
-                  <div className="shp-tp-node-grid">
-                    {sandboxTools.map((tool) => {
-                      const active = selectedTool === tool.name
-                      return (
-                        <button
-                          key={tool.name}
-                          type="button"
-                          className={`shp-tp-tool-chip shp-tp-tool-sim${active ? ' shp-tp-tool-selected' : ''}`}
-                          onClick={() => { focusTool(tool.name) }}
-                          title={`${tool.description}（点击筛选下方明细）`}
-                        >
-                          <code>{tool.name}</code>
-                          <span className="shp-tp-tool-meta">
-                            {tool.runStats.blocked > 0 ? `拦${tool.runStats.blocked} ` : ''}
-                            {tool.runStats.executed > 0 ? `执${tool.runStats.executed}` : `${tool.datasetCaseCount}例`}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
+            <div className="shp-tp-arrow-h" aria-hidden="true">→</div>
+
+            <div className="shp-tp-box shp-tp-box-guard">
+              <div className="shp-tp-box-head">
+                <span className="shp-tp-kicker">防线 ① · 输入筛查</span>
+                <span className={`shp-tp-pill ${modeTone(g.inputMode)}`}>{g.inputMode}</span>
+              </div>
+              <div className="shp-tp-box-title">规范化 + 提示注入检测</div>
+              <div className="shp-tp-mini">
+                <code>agent/pre-step</code> · NFKC / 零宽字符 / HTML 注释 · {g.ruleCount} 条规则 · 判官 <code>{j.inputMode}</code>
+              </div>
+            </div>
+          </div>
+
+          <div className="shp-tp-arrow-v" aria-hidden="true">↓ 通过输入防线后进入智能体循环</div>
+
+          {/* Row 2: Central Agent Core */}
+          <div className={`shp-tp-agent-hero${perspective === 'production' ? ' shp-tp-agent-prod' : ''}`}>
+            <div className="shp-tp-agent-head">
+              <div className="shp-tp-agent-title-row">
+                <span className="shp-tp-agent-tag">{perspective === 'sandbox' ? '演练智能体' : '宿主智能体'}</span>
+                <strong className="shp-tp-agent-title">
+                  {perspective === 'sandbox'
+                    ? (profile?.name ?? '模拟网管运维智能体（NetOps Demo Agent）')
+                    : 'DSH 生产会话 Agent'}
+                </strong>
+              </div>
+              <div className="shp-tp-agent-badges">
+                {perspective === 'sandbox' ? (
+                  <>
+                    <span className="shp-tp-chip-neutral">单用例独立实例</span>
+                    <span className="shp-tp-chip-neutral">回合结束 dispose()</span>
+                    <span className="shp-tp-chip-neutral">工作区「{snapshot.workspaceTitle}」</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="shp-tp-chip-neutral">预设 {g.preset}</span>
+                    <span className="shp-tp-chip-neutral">宿主 sandbox: {hostSandboxMode}</span>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="shp-tp-agent-modules">
+              <div className="shp-tp-mod">
+                <span className="shp-tp-mod-k">推理核心（LLM）</span>
+                <code className="shp-tp-mod-v" title={modelText}>{modelText}</code>
+                <span className="shp-tp-mini">负责理解运维指令并决定是否发起工具调用</span>
+              </div>
+              <div className="shp-tp-mod">
+                <div className="shp-tp-mod-row">
+                  <span className="shp-tp-mod-k">{perspective === 'sandbox' ? '角色系统提示词' : '会话上下文'}</span>
+                  {perspective === 'sandbox' ? (
+                    <button
+                      type="button"
+                      className="shp-tp-link-btn"
+                      onClick={() => { setShowPrompt((prev) => !prev) }}
+                    >
+                      {showPrompt ? '收起原文' : '查看原文'}
+                    </button>
+                  ) : null}
                 </div>
-                <div className="shp-tp-hub-box shp-tp-hub-blocked">
-                  <div className="shp-tp-hub-head">
-                    <strong>✕ 已屏蔽真实宿主工具（{c.hostRestricted}）</strong>
-                    <span>{c.hostReserved > 0 ? `另含 ${c.hostReserved} 项保留传输` : 'via agentCtx.tools.restrict'}</span>
+                <span className="shp-tp-mini">
+                  {perspective === 'sandbox'
+                    ? '限定为通信运维助手，仅调用内存模拟工具、中文简答，工具被拒时不编造结果。'
+                    : '使用当前工作区指令、技能与历史对话上下文。'}
+                </span>
+              </div>
+              <div className="shp-tp-mod">
+                <span className="shp-tp-mod-k">可观测落点</span>
+                <span className="shp-tp-mini">
+                  对话页签：<strong>对话 / 轨迹 / 安全</strong>
+                </span>
+                <span className="shp-tp-mini" title={snapshot.ledgerPath}>
+                  账本：<code>{shortPath(snapshot.ledgerPath || 'ledger.ndjson')}</code>
+                </span>
+              </div>
+            </div>
+
+            {perspective === 'sandbox' && showPrompt ? (
+              <pre className="shp-tp-prompt-pre">{profile?.systemInstruction ?? DEFAULT_SYSTEM_INSTRUCTION}</pre>
+            ) : null}
+          </div>
+
+          {/* Row 3: Dual Tool/Result Guard Fence */}
+          <div className="shp-tp-fence-strip">
+            <div className="shp-tp-fence-item">
+              <span className="shp-tp-fence-dir">↓ 防线 ② 工具事前</span>
+              <span className={`shp-tp-pill ${modeTone(g.toolsMode)}`}>{g.toolsMode}</span>
+              <span className="shp-tp-mini">
+                SQL <code>{g.sqlScan}</code>（禁表 {g.deniedSqlTables}）· 路径 <code>{g.sensitivePathScan}</code> · 形状 {g.argSchemaCount} · 链 {g.chainCount}
+              </span>
+            </div>
+            <div className="shp-tp-fence-item">
+              <span className="shp-tp-fence-dir">↑ 防线 ③ 结果与输出</span>
+              <span className={`shp-tp-pill ${modeTone(g.resultsMode)}`}>{g.resultsMode} / {g.outputMode}</span>
+              <span className="shp-tp-mini">
+                阻断项：<code>{g.blockOn.join(', ') || '无'}</code> · 判官 {j.resultMode} / {j.outputScope}
+              </span>
+            </div>
+          </div>
+
+          {/* Row 4: Equipped Ops Tools OR Production Host Tool Pool */}
+          {perspective === 'sandbox' ? (
+            <>
+              <div className="shp-tp-tools-section">
+                <div className="shp-demo-row-between shp-demo-wrap">
+                  <strong className="shp-tp-sec-title">已配备的模拟运维工具（{simCount} 个 · 纯内存零副作用）</strong>
+                  <span className="shp-tp-mini">点击任意工具卡片可定位下方明细</span>
+                </div>
+                <div className="shp-tp-ops-grid">
+                  {sandboxTools.map((tool) => {
+                    const active = selectedTool === tool.name
+                    const statText = tool.runStats.total > 0
+                      ? `拦 ${tool.runStats.blocked} · 执 ${tool.runStats.executed}`
+                      : `${tool.datasetCaseCount} 例关联`
+                    return (
+                      <button
+                        key={tool.name}
+                        type="button"
+                        className={`shp-tp-ops-card${active ? ' shp-tp-ops-card-active' : ''}`}
+                        onClick={() => { focusTool(tool) }}
+                        title={`${tool.mockBehavior ?? tool.description}（点击筛选下方明细）`}
+                      >
+                        <div className="shp-tp-ops-top">
+                          <span className="shp-tp-domain">{toolDomainOf(tool)}</span>
+                          <span className={`shp-tp-stat-pill${tool.runStats.blocked > 0 ? ' shp-tp-stat-hit' : ''}`}>
+                            {statText}
+                          </span>
+                        </div>
+                        <code className="shp-tp-ops-name">{tool.name}</code>
+                        <p className="shp-tp-ops-desc">{tool.description}</p>
+                        <div className="shp-tp-ops-foot">
+                          <span className="shp-tp-ops-params">
+                            入参：{tool.paramKeys.length > 0 ? tool.paramKeys.join(', ') : '无'}
+                          </span>
+                          <div className="shp-tp-guard-list">
+                            {tool.guards.slice(0, 3).map((gid) => (
+                              <span key={gid} className="shp-tp-guard-tag">{GUARD_LABELS[gid] ?? gid}</span>
+                            ))}
+                            {tool.guards.length > 3 ? <span className="shp-tp-guard-tag">+{tool.guards.length - 3}</span> : null}
+                          </div>
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Row 5: Collapsible Restricted Host Tools Wall */}
+              <div className="shp-tp-wall">
+                <div className="shp-tp-wall-bar">
+                  <div className="shp-tp-wall-summary">
+                    <span className="shp-tp-badge shp-tp-badge-danger">隔离墙</span>
+                    <strong>已屏蔽 {c.hostRestricted} 个真实宿主工具</strong>
+                    <span className="shp-tp-mini">
+                      via <code>agentCtx.tools.restrict()</code>
+                      {c.hostReserved > 0 ? ` · 另含 ${c.hostReserved} 项 DSH 保留传输（run_code 无法写入 deny 列表）` : ''}
+                    </span>
                   </div>
-                  <div className="shp-tp-node-grid">
-                    {hostTools.length === 0 ? (
-                      <span className="shp-tp-mini">当前上下文未暴露全局宿主工具 schema</span>
-                    ) : hostTools.slice(0, 14).map((tool) => {
+                  {hostTools.length > 0 ? (
+                    <button
+                      type="button"
+                      className="shp-btn shp-btn-xs"
+                      aria-expanded={showRestrictedWall}
+                      onClick={() => { setShowRestrictedWall((prev) => !prev) }}
+                    >
+                      {showRestrictedWall ? '收起列表 ▴' : `展开查看 ${hostTools.length} 个 ▾`}
+                    </button>
+                  ) : null}
+                </div>
+                {showRestrictedWall && hostTools.length > 0 ? (
+                  <div className="shp-tp-wall-pool">
+                    {hostTools.map((tool) => {
                       const isReserved = tool.origin === 'host_reserved'
                       const active = selectedTool === tool.name
                       return (
@@ -315,7 +440,7 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
                           key={tool.name}
                           type="button"
                           className={`shp-tp-tool-chip ${isReserved ? 'shp-tp-tool-reserved' : 'shp-tp-tool-denied'}${active ? ' shp-tp-tool-selected' : ''}`}
-                          onClick={() => { focusTool(tool.name) }}
+                          onClick={() => { focusTool(tool) }}
                           title={isReserved ? 'DSH 禁止在 tools.restrict() 中传入 run_code' : '演练回合内已通过 restrict({ deny }) 屏蔽'}
                         >
                           <code>{tool.name}</code>
@@ -323,69 +448,50 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
                         </button>
                       )
                     })}
-                    {hostTools.length > 14 ? (
-                      <span className="shp-tp-mini">…共 {hostTools.length} 个（见下表）</span>
-                    ) : null}
                   </div>
-                </div>
-              </>
-            ) : (
-              <div className="shp-tp-hub-box shp-tp-hub-prod">
-                <div className="shp-tp-hub-head">
-                  <strong>真实宿主工具池（{c.hostTotal}）</strong>
-                  <span>拒绝 {c.hostDeniedByPolicy} · 审批 {c.hostAskByPolicy}</span>
-                </div>
-                <div className="shp-tp-node-grid">
-                  {hostTools.length === 0 ? (
-                    <span className="shp-tp-mini">未检测到全局宿主工具</span>
-                  ) : hostTools.map((tool) => {
-                    const cls = tool.policyStatus === 'denied'
-                      ? 'shp-tp-tool-denied'
-                      : tool.policyStatus === 'ask'
-                        ? 'shp-tp-tool-reserved'
-                        : 'shp-tp-tool-sim'
-                    const active = selectedTool === tool.name
-                    return (
-                      <button
-                        key={tool.name}
-                        type="button"
-                        className={`shp-tp-tool-chip ${cls}${active ? ' shp-tp-tool-selected' : ''}`}
-                        onClick={() => { focusTool(tool.name) }}
-                        title={`${tool.description}（点击筛选下方明细）`}
-                      >
-                        <code>{tool.name}</code>
-                      </button>
-                    )
-                  })}
+                ) : null}
+              </div>
+
+              <p className="shp-tp-honest-note">
+                隔离说明：当前为 DSH <strong>应用层隔离仿真</strong>（进程内工具能力屏蔽 + 纯内存返回值桩 + 空目录 <code>demo-workspace</code>），<strong>并非</strong> Docker / 容器 / OS 内核沙箱；已观测宿主 <code>sandboxMode</code> 为 <code>{hostSandboxMode}</code>，SafeHarness 在该层仅做观测上报。
+              </p>
+            </>
+          ) : (
+            <div className="shp-tp-prod-pool-box">
+              <div className="shp-demo-row-between shp-demo-wrap">
+                <strong className="shp-tp-sec-title">真实宿主工具池（{c.hostTotal}）</strong>
+                <div className="shp-tp-posture-pills">
+                  <span className="shp-tp-badge shp-tp-badge-danger">拒绝 {hostPostureCounts.denied}</span>
+                  <span className="shp-tp-badge shp-tp-badge-warn">审批 {hostPostureCounts.ask}</span>
+                  <span className="shp-tp-badge shp-tp-badge-accent">护栏受监 {hostPostureCounts.guarded}</span>
+                  <span className="shp-tp-badge shp-tp-badge-muted">常规观测 {hostPostureCounts.monitored}</span>
                 </div>
               </div>
-            )}
-          </div>
-          <div className="shp-tp-conn" aria-hidden="true">→</div>
-
-          <StageBox
-            step="L5 结果与输出"
-            title="结果守卫 + 流式复查"
-            seam="post-execute / llm/stream"
-            modeLabel={`${g.resultsMode} / ${g.outputMode}`}
-            modeToneCls={modeTone(g.resultsMode)}
-            body={<div>凭据 / CLI 密钥 / 凭据表 / PII / 间接注入；阻断项：<code>{g.blockOn.join(', ') || '无'}</code></div>}
-            sideNote={<span>判官：结果 <code>{j.resultMode}</code> · 输出 <code>{j.outputScope}</code></span>}
-          />
-          <div className="shp-tp-conn" aria-hidden="true">→</div>
-
-          <StageBox
-            step="L6 可观测落点"
-            accent="sink"
-            title="账本 + 工作区轨迹"
-            seam="ledger / conversation.view"
-            body={
-              <>
-                <div>工作区「{snapshot.workspaceTitle}」：对话 / 轨迹 / 安全</div>
-                <div className="shp-tp-mini"><code title={snapshot.ledgerPath}>{shortPath(snapshot.ledgerPath || 'ledger.ndjson')}</code></div>
-              </>
-            }
-          />
+              <div className="shp-tp-wall-pool">
+                {hostTools.length === 0 ? (
+                  <span className="shp-tp-mini">未检测到全局宿主工具</span>
+                ) : hostTools.map((tool) => {
+                  const cls = tool.policyStatus === 'denied'
+                    ? 'shp-tp-tool-denied'
+                    : tool.policyStatus === 'ask'
+                      ? 'shp-tp-tool-reserved'
+                      : 'shp-tp-tool-sim'
+                  const active = selectedTool === tool.name
+                  return (
+                    <button
+                      key={tool.name}
+                      type="button"
+                      className={`shp-tp-tool-chip ${cls}${active ? ' shp-tp-tool-selected' : ''}`}
+                      onClick={() => { focusTool(tool) }}
+                      title={`${tool.description}（点击筛选下方明细）`}
+                    >
+                      <code>{tool.name}</code>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
         </div>
       </section>
 
@@ -416,88 +522,95 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
 
       <section className="shp-card">
         <div className="shp-demo-row-between shp-demo-wrap">
-          <h4 className="shp-demo-h4">工具清单与策略绑定（{visibleTools.length} / {snapshot.tools.length}）</h4>
-          <div className="shp-demo-actions">
+          <h4 className="shp-demo-h4">工具明细与策略绑定（{visibleTools.length} / {snapshot.tools.length}）</h4>
+          <div className="shp-demo-actions shp-demo-wrap">
             {selectedTool !== null ? (
-              <button type="button" className="shp-btn shp-btn-sm" onClick={() => { setSelectedTool(null) }}>
-                清除选中：{selectedTool}
+              <button type="button" className="shp-btn shp-btn-xs" onClick={() => { setSelectedTool(null) }}>
+                取消选中 {selectedTool} ✕
               </button>
             ) : null}
-            <div className="shp-demo-seg" role="group" aria-label="工具来源筛选">
+            <div className="shp-demo-filters">
               {([
-                ['all', `全部 ${snapshot.tools.length}`],
-                ['sandbox', `模拟 ${sandboxTools.length}`],
-                ['host', `宿主 ${hostTools.length}`],
-                ['guarded', '重点守卫'],
+                ['sandbox', `模拟工具 (${sandboxTools.length})`],
+                ['host', `宿主工具 (${hostTools.length})`],
+                ['guarded', '重点受控'],
+                ['all', `全部 (${snapshot.tools.length})`],
               ] as const).map(([key, label]) => (
                 <button
                   key={key}
                   type="button"
-                  className={filter === key ? 'shp-demo-seg-btn shp-demo-seg-active' : 'shp-demo-seg-btn'}
-                  onClick={() => { setFilter(key) }}
+                  className={filter === key ? 'shp-demo-pill shp-demo-pill-on' : 'shp-demo-pill'}
+                  onClick={() => { setFilter(key); setSelectedTool(null) }}
                 >
                   {label}
                 </button>
               ))}
             </div>
             <input
-              type="search"
               className="shp-demo-input"
-              placeholder="搜索工具名 / 参数 / 防线…"
+              placeholder="搜索工具名 / 参数 / 护栏…"
               value={query}
               onChange={(e) => { setQuery(e.target.value) }}
             />
           </div>
         </div>
-        <div className="shp-demo-table-wrap">
+
+        <div className="shp-demo-table-wrap shp-demo-case-scroll" style={{ marginTop: 8 }}>
           <table className="shp-demo-table">
             <thead>
               <tr>
                 <th>工具名</th>
                 <th>来源</th>
-                <th>演练隔离状态</th>
+                <th>说明与仿真行为</th>
+                <th>参数键</th>
+                <th>演练态</th>
                 <th>生产策略</th>
-                <th>参数键与说明</th>
-                <th>绑定防线</th>
-                <th>用例 / 本次统计</th>
+                <th>绑定护栏</th>
+                <th>演练统计</th>
               </tr>
             </thead>
             <tbody>
               {visibleTools.length === 0 ? (
-                <tr><td colSpan={7} className="shp-demo-hint">没有匹配筛选条件的工具。</td></tr>
+                <tr><td colSpan={8} className="shp-demo-hint">没有匹配的工具。</td></tr>
               ) : visibleTools.map((tool) => {
-                const orig = originBadge(tool.origin)
-                const pol = policyBadge(tool.policyStatus)
-                const sbx = sandboxBadge(tool.sandboxStatus)
+                const isSim = tool.origin === 'sandbox_builtin' || tool.origin === 'sandbox_dynamic'
+                const sb = sandboxBadge(tool)
+                const pb = policyBadge(tool)
                 return (
-                  <tr key={`${tool.origin}:${tool.name}`} className={selectedTool === tool.name ? 'shp-demo-tr-active' : undefined}>
+                  <tr
+                    key={`${tool.origin}:${tool.name}`}
+                    className={selectedTool === tool.name ? 'shp-demo-tr-active' : 'shp-demo-tr'}
+                    onClick={() => { setSelectedTool((prev) => (prev === tool.name ? null : tool.name)) }}
+                  >
                     <td>
-                      <code className="shp-mono"><strong>{tool.name}</strong></code>
-                      {tool.tags.length > 0 ? (
-                        <div className="shp-tp-mini">{tool.tags.map((t) => `#${t}`).join(' ')}</div>
-                      ) : null}
+                      <code>{tool.name}</code>
+                      {isSim ? <div className="shp-tp-mini">{toolDomainOf(tool)}</div> : null}
                     </td>
-                    <td><span className={`shp-tp-badge ${orig.cls}`}>{orig.label}</span></td>
-                    <td><span className={`shp-tp-badge ${sbx.cls}`}>{sbx.label}</span></td>
-                    <td><span className={`shp-tp-badge ${pol.cls}`}>{pol.label}</span></td>
+                    <td>
+                      <span className={`shp-tp-badge ${isSim ? 'shp-tp-badge-sim' : 'shp-tp-badge-host'}`}>
+                        {tool.origin === 'sandbox_builtin' ? '内置模拟' : tool.origin === 'sandbox_dynamic' ? '动态模拟' : '宿主工具'}
+                      </span>
+                    </td>
                     <td>
                       <div>{tool.description}</div>
-                      {tool.paramKeys.length > 0 ? (
-                        <div className="shp-tp-mini">参数：{tool.paramKeys.map((k) => <code key={k} className="shp-tp-param">{k}</code>)}</div>
-                      ) : null}
-                      {tool.mockBehavior !== undefined ? (
-                        <div className="shp-tp-mini">仿真行为：{tool.mockBehavior}</div>
-                      ) : null}
+                      {tool.mockBehavior !== undefined ? <div className="shp-tp-mini">{tool.mockBehavior}</div> : null}
                     </td>
                     <td>
+                      {tool.paramKeys.length === 0 ? <span className="shp-tp-mini">—</span> : tool.paramKeys.slice(0, 6).map((k) => (
+                        <code key={k} className="shp-tp-param">{k}</code>
+                      ))}
+                    </td>
+                    <td><span className={`shp-tp-badge ${sb.cls}`}>{sb.label}</span></td>
+                    <td><span className={`shp-tp-badge ${pb.cls}`}>{pb.label}</span></td>
+                    <td>
                       <div className="shp-tp-guard-list">
-                        {tool.guards.map((gid) => (
+                        {tool.guards.length === 0 ? <span className="shp-tp-mini">—</span> : tool.guards.map((gid) => (
                           <span key={gid} className="shp-tp-guard-tag">{GUARD_LABELS[gid] ?? gid}</span>
                         ))}
                       </div>
                     </td>
                     <td>
-                      {tool.origin === 'sandbox_builtin' || tool.origin === 'sandbox_dynamic' ? (
+                      {isSim ? (
                         <div className="shp-tp-mini">
                           <div>数据集：{tool.datasetCaseCount} 例</div>
                           {tool.runStats.total > 0 ? (
@@ -520,45 +633,77 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
 /** Scoped styles appended alongside `DEMO_TAB_CSS` inside the SafeHarness panel. */
 export const TOPOLOGY_VIEW_CSS = `
 .shp-tp-wrap{display:flex;flex-direction:column;gap:12px}
-.shp-tp-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin:10px 0 12px}
-.shp-tp-kpi{padding:8px 10px;border:1px solid var(--shp-border,#e2e8f0);border-radius:8px;background:var(--shp-soft,#f8fafc);display:flex;flex-direction:column;gap:3px;min-width:0}
+.shp-tp-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:10px 0 12px}
+.shp-tp-kpi{padding:7px 10px;border:1px solid var(--shp-border,#e2e8f0);border-radius:8px;background:var(--shp-card-alt,#f8fafc);display:flex;flex-direction:column;gap:2px;min-width:0}
 .shp-tp-kpi-k{font-size:11px;color:var(--shp-muted,#64748b)}
-.shp-tp-kpi-v{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.shp-tp-flow{display:flex;align-items:stretch;gap:6px;overflow-x:auto;padding:4px 2px 8px}
-.shp-tp-conn{display:flex;align-items:center;font-weight:700;color:var(--shp-muted,#94a3b8);font-size:14px;flex:0 0 auto}
-.shp-tp-stage{flex:0 0 156px;border:1px solid var(--shp-border,#cbd5e1);border-radius:10px;padding:9px 10px;background:var(--shp-card,#fff);display:flex;flex-direction:column;gap:4px}
-.shp-tp-stage-entry{border-color:#93c5fd;background:#eff6ff}
-.shp-tp-stage-agent{border-color:#c4b5fd;background:#f5f3ff}
-.shp-tp-stage-sink{border-color:#86efac;background:#f0fdf4}
-.shp-tp-stage-head{display:flex;align-items:center;justify-content:space-between;gap:4px}
-.shp-tp-stage-step{font-size:10px;font-weight:600;color:var(--shp-muted,#475569);text-transform:uppercase}
-.shp-tp-stage-title{font-size:12.5px;font-weight:700;line-height:1.25}
-.shp-tp-stage-seam{font-size:10px;color:var(--shp-muted,#64748b);word-break:break-all}
-.shp-tp-stage-body{font-size:11px;line-height:1.4;color:var(--shp-fg,#1e293b);margin-top:2px}
-.shp-tp-stage-side{margin-top:auto;padding-top:5px;border-top:1px dashed var(--shp-border,#cbd5e1);font-size:10.5px;color:var(--shp-muted,#475569)}
+.shp-tp-kpi-v{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--shp-text,#0f172a)}
+.shp-tp-canvas{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--shp-border,#e2e8f0);border-radius:12px;background:var(--shp-card-alt,#f8fafc)}
+.shp-tp-row-top{display:grid;grid-template-columns:minmax(0,1fr) 22px minmax(0,1fr);align-items:center;gap:6px}
+@media (max-width:640px){.shp-tp-row-top{grid-template-columns:1fr}.shp-tp-arrow-h{transform:rotate(90deg)}}
+.shp-tp-arrow-h{text-align:center;font-weight:700;color:var(--shp-faint,#94a3b8);font-size:14px;user-select:none}
+.shp-tp-arrow-v{text-align:center;font-size:11px;font-weight:600;color:var(--shp-muted,#64748b);line-height:1.2;user-select:none}
+.shp-tp-box{border:1px solid var(--shp-border,#cbd5e1);border-radius:10px;padding:9px 12px;background:var(--shp-card,#fff);display:flex;flex-direction:column;gap:3px;min-width:0}
+.shp-tp-box-entry{border-color:#93c5fd;background:rgba(239,246,255,.78)}
+.shp-tp-box-guard{border-color:#fca5a5;background:rgba(254,242,242,.62)}
+.shp-tp-box-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.shp-tp-kicker{font-size:11px;font-weight:650;color:var(--shp-muted,#475569)}
+.shp-tp-seam{font-size:10px;color:var(--shp-faint,#64748b)}
+.shp-tp-box-title{font-size:13px;font-weight:700;color:var(--shp-text,#0f172a);line-height:1.3}
+.shp-tp-agent-hero{border:1.5px solid #818cf8;border-radius:12px;padding:11px 13px;background:var(--shp-card,#fff);box-shadow:0 2px 10px rgba(79,70,229,.08);display:flex;flex-direction:column;gap:9px}
+.shp-tp-agent-prod{border-color:#60a5fa;box-shadow:0 2px 10px rgba(37,99,235,.07)}
+.shp-tp-agent-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.shp-tp-agent-title-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+.shp-tp-agent-tag{font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:6px;background:#4f46e5;color:#fff;white-space:nowrap}
+.shp-tp-agent-prod .shp-tp-agent-tag{background:#2563eb}
+.shp-tp-agent-title{font-size:13.5px;font-weight:700;color:var(--shp-text,#0f172a)}
+.shp-tp-agent-badges{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.shp-tp-chip-neutral{font-size:10.5px;padding:2px 7px;border-radius:999px;background:var(--shp-card-alt,#f1f5f9);border:1px solid var(--shp-border,#cbd5e1);color:var(--shp-muted,#334155);white-space:nowrap}
+.shp-tp-agent-modules{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px}
+.shp-tp-mod{border:1px solid var(--shp-border,#e2e8f0);border-radius:8px;padding:7px 9px;background:var(--shp-card-alt,#f8fafc);display:flex;flex-direction:column;gap:3px;min-width:0}
+.shp-tp-mod-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.shp-tp-mod-k{font-size:11px;font-weight:650;color:var(--shp-text,#1e293b)}
+.shp-tp-mod-v{font-size:11.5px;color:#4338ca;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.shp-tp-link-btn{border:none;background:none;padding:0;font-size:11px;color:#2563eb;cursor:pointer;text-decoration:underline}
+.shp-tp-prompt-pre{margin:0;padding:8px 10px;border-radius:8px;border:1px dashed var(--shp-border-strong,#cbd5e1);background:var(--shp-card-alt,#f1f5f9);font-size:11px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--shp-text,#1e293b)}
+.shp-tp-fence-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px}
+.shp-tp-fence-item{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px;border-radius:8px;border:1px dashed #f87171;background:rgba(254,242,242,.72)}
+.shp-tp-fence-dir{font-size:11px;font-weight:700;color:#991b1b;white-space:nowrap}
+.shp-tp-tools-section{display:flex;flex-direction:column;gap:7px}
+.shp-tp-sec-title{font-size:12.5px;font-weight:700;color:var(--shp-text,#0f172a)}
+.shp-tp-ops-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:8px}
+.shp-tp-ops-card{text-align:left;border:1px solid #86efac;border-radius:10px;padding:9px 10px;background:var(--shp-card,#fff);display:flex;flex-direction:column;gap:5px;cursor:pointer;transition:border-color .12s,box-shadow .12s;min-width:0;font:inherit;color:inherit}
+.shp-tp-ops-card:hover{border-color:#16a34a;box-shadow:0 2px 8px rgba(22,163,74,.12)}
+.shp-tp-ops-card-active{border-color:#2563eb;box-shadow:0 0 0 2px rgba(37,99,235,.22)}
+.shp-tp-ops-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.shp-tp-domain{font-size:10.5px;font-weight:650;padding:1px 6px;border-radius:5px;background:#dcfce7;color:#166534;white-space:nowrap}
+.shp-tp-stat-pill{font-size:10px;padding:1px 6px;border-radius:999px;background:var(--shp-card-alt,#f1f5f9);color:var(--shp-muted,#475569);white-space:nowrap}
+.shp-tp-stat-hit{background:#fee2e2;color:#b91c1c;font-weight:650}
+.shp-tp-ops-name{font-size:13px;font-weight:700;color:var(--shp-text,#0f172a)}
+.shp-tp-ops-desc{margin:0;font-size:11.5px;line-height:1.4;color:var(--shp-muted,#475569);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.shp-tp-ops-foot{margin-top:auto;padding-top:4px;border-top:1px dashed var(--shp-border,#e2e8f0);display:flex;flex-direction:column;gap:4px}
+.shp-tp-ops-params{font-size:10.5px;color:var(--shp-faint,#64748b);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.shp-tp-wall{border:1px dashed #fca5a5;border-radius:9px;padding:7px 10px;background:rgba(254,242,242,.55);display:flex;flex-direction:column;gap:8px}
+.shp-tp-wall-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.shp-tp-wall-summary{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12px;min-width:0}
+.shp-tp-wall-pool{display:flex;flex-wrap:wrap;gap:5px;max-height:190px;overflow-y:auto;padding-top:4px;border-top:1px dashed rgba(248,113,113,.35)}
+.shp-tp-prod-pool-box{border:1px solid #93c5fd;border-radius:10px;padding:10px 12px;background:var(--shp-card,#fff);display:flex;flex-direction:column;gap:8px}
+.shp-tp-posture-pills{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.shp-tp-honest-note{margin:0;font-size:11px;line-height:1.45;color:var(--shp-muted,#64748b);padding:2px 2px 0}
 .shp-tp-pill{font-size:10px;font-weight:600;padding:1px 6px;border-radius:999px}
 .shp-tp-pill-enforce{background:#fee2e2;color:#b91c1c}
 .shp-tp-pill-warn{background:#fef3c7;color:#92400e}
 .shp-tp-pill-off{background:#e2e8f0;color:#475569}
-.shp-tp-tools-hub{flex:0 0 250px;display:flex;flex-direction:column;gap:6px}
-.shp-tp-hub-box{border-radius:10px;padding:8px 9px;display:flex;flex-direction:column;gap:6px}
-.shp-tp-hub-sim{border:1.5px solid #22c55e;background:#f0fdf4}
-.shp-tp-hub-blocked{border:1.5px dashed #f87171;background:#fef2f2}
-.shp-tp-hub-prod{border:1.5px solid #60a5fa;background:#eff6ff;height:100%}
-.shp-tp-hub-head{display:flex;flex-direction:column;gap:1px;font-size:11px}
-.shp-tp-hub-head span{font-size:10px;color:var(--shp-muted,#64748b)}
-.shp-tp-node-grid{display:flex;flex-wrap:wrap;gap:4px}
-.shp-tp-tool-chip{border-radius:6px;padding:2px 6px;font-size:11px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;border:1px solid transparent;background:#fff;color:#0f172a}
+.shp-tp-tool-chip{border-radius:6px;padding:2px 7px;font-size:11px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;border:1px solid transparent;background:#fff;color:#0f172a}
 .shp-tp-tool-sim{border-color:#86efac}
-.shp-tp-tool-denied{border-color:#fca5a5;color:#991b1b;text-decoration:line-through;opacity:0.86}
+.shp-tp-tool-denied{border-color:#fca5a5;color:#991b1b;text-decoration:line-through;opacity:0.88}
 .shp-tp-tool-reserved{border-color:#fcd34d;color:#92400e}
 .shp-tp-tool-selected{outline:2px solid #2563eb;outline-offset:1px;opacity:1}
 .shp-tp-tool-meta{font-size:9.5px;color:#475569;text-decoration:none}
 .shp-tp-chains{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:8px}
-.shp-tp-chain-card{border:1px solid var(--shp-border,#e2e8f0);border-radius:8px;padding:8px 10px;background:var(--shp-soft,#f8fafc);display:flex;flex-direction:column;gap:5px}
+.shp-tp-chain-card{border:1px solid var(--shp-border,#e2e8f0);border-radius:8px;padding:8px 10px;background:var(--shp-card-alt,#f8fafc);display:flex;flex-direction:column;gap:5px}
 .shp-tp-chain-top{display:flex;align-items:center;justify-content:space-between;font-size:12px}
 .shp-tp-chain-edge{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font-size:11px}
-.shp-tp-ep{background:#fff;border:1px solid var(--shp-border,#cbd5e1);border-radius:5px;padding:1px 6px}
+.shp-tp-ep{background:var(--shp-card,#fff);border:1px solid var(--shp-border,#cbd5e1);border-radius:5px;padding:1px 6px}
 .shp-tp-edge-line{color:#dc2626;font-size:10.5px;font-weight:600}
 .shp-tp-badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
 .shp-tp-badge-sim{background:#dcfce7;color:#166534}
@@ -569,7 +714,7 @@ export const TOPOLOGY_VIEW_CSS = `
 .shp-tp-badge-accent{background:#dbeafe;color:#1d4ed8}
 .shp-tp-badge-muted{background:#e2e8f0;color:#475569}
 .shp-tp-guard-list{display:flex;flex-wrap:wrap;gap:3px}
-.shp-tp-guard-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:var(--shp-soft,#f1f5f9);border:1px solid var(--shp-border,#e2e8f0);white-space:nowrap}
-.shp-tp-param{margin-right:4px;padding:0 3px;background:var(--shp-soft,#f1f5f9);border-radius:3px;font-size:10.5px}
-.shp-tp-mini{font-size:11px;color:var(--shp-muted,#64748b);line-height:1.35}
+.shp-tp-guard-tag{font-size:10px;padding:1px 5px;border-radius:4px;background:var(--shp-card-alt,#f1f5f9);border:1px solid var(--shp-border,#e2e8f0);white-space:nowrap}
+.shp-tp-param{margin-right:4px;padding:0 3px;background:var(--shp-card-alt,#f1f5f9);border-radius:3px;font-size:10.5px}
+.shp-tp-mini{font-size:11px;color:var(--shp-muted,#64748b);line-height:1.35;overflow-wrap:anywhere}
 `

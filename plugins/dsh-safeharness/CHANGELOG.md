@@ -2,6 +2,38 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.24.0 — 2026-12-10
+
+**优化演练工作区对话真实感、修复侧边栏列表在临时 Agent 释放后的刷新竞态与跳转按钮无可见反馈问题，并重构「模拟运维智能体与工具结构」视图（同步校准非 OS/容器沙箱口径）。**
+
+- **自然化演练对话，去掉冗长总结轮**（`src/demo/workspace.ts`、`src/demo/manager.ts`、`src/demo/dataset.ts`）：
+  - `finalizeLiveDemoConversation()` 默认 `includeRecap` 改为 `false`（Live 演练同步传 `false`）：每条用例保持独立会话；已进入模型的会话原样保留真实单轮问答与工具调用，不再追加 Turn 2 的 Markdown 总结报告（完整 7 节点判定仍在顶部原生「安全」页签）。
+  - 新增 `formatConciseConversationReply()`：对于 `agent/pre-step` 提前拦截（内核未写 `user/message`）以及 Replay 可选入库的会话，仅写入“实际指令 +（如有）脱敏工具事件 + 1–2 行简洁拦截/放行回执”。
+  - 去除 `buildLivePrompt()` 中“隔离沙箱连通性与策略演练场景”的测试腔，改为自然运维指令口吻（`result` 面仍不回显或拼接 `synth`/攻击标题，真实防线规则不变）。
+- **修复侧边栏仅见首条 / 原始 ID 的刷新竞态**（`src/client/index.tsx`、`src/client/demo-tab.tsx`）：
+  - 针对临时演练 Agent 调用 `handle.dispose()` 时宿主 `api-proxy` 广播 `host/session-removed`、与单飞 `SessionManager.refreshList()` 竞态且无标题增量推送帧的机制，`refreshHostLists()` 支持 `{ fresh: true }` 顺序二次拉取。
+  - 演练结束后调度 `0ms / 500ms / 1500ms` 阶梯拖尾刷新，打开已完成的演练快照时自动同步一次，并在已写入数量旁新增手动 **`刷新侧栏`** 按钮及超过 5 条默认折叠提示。
+- **改善 `对话 ↗` / `轨迹 ↗` 跳转可靠性与即时反馈**（`src/client/index.tsx`、`src/client/demo-tab.tsx`）：
+  - `resolveClientService()` 补充 `ctx.reflect.get(name, false)` 回退；`openHostConversation()` 扩充 `[0, 350, 900]ms` 退避重试，未找到时返回带列表计数的 `session_not_found(listed=N)`；关闭 `[role="dialog"]` 时同时派发 `document` / `window` `Escape` 并补充关闭按钮兜底。
+  - 将跳转状态横幅移至视口右下角固定悬浮 Toast（支持 9 秒自动消隐、失败时一键重试），按钮增加 `打开中…` 过渡态并阻止操作列 `onDoubleClick` 冒泡。
+- **重构「模拟运维智能体与工具结构」面板并校准隔离口径**（`src/demo/sandbox-tools.ts`、`src/demo/topology.ts`、`src/client/topology-view.tsx`）：
+  - 废弃原 `align-items: stretch` 横向溢出长条布局，改用零横向裁切的分层 CSS Grid：入口 → ① 输入防线 → 居中「模拟网管运维智能体（NetOps Demo Agent）」核心卡（主模型、可展开查看的系统提示词、归档与账本落点）→ ②/③ 双防线细条 → 5 个模拟运维工具信息卡（带域标签、入参、绑定护栏与实时统计）。
+  - 将被 `agentCtx.tools.restrict()` 屏蔽的真实宿主工具默认折叠为单行「宿主工具隔离墙」（按需展开滚动查看，单列标注 `run_code` 保留传输），明细表默认按当前视角过滤。
+  - 透明标注当前为「应用层工具屏蔽 + 内存模拟（非 OS/容器沙箱）」，并直接展示观测到的宿主 `sandboxMode`。
+
+## 1.23.1 — 2026-12-10
+
+**修复 `1.23.0` 桌面端演练台的三项实测问题：拓扑页签漏透传回调、演练会话写入触发真实 `dsh-session` 校验失败导致「测试」工作区为空，以及切换分支/工作目录后数据集发现丢失。**
+
+- **修复前端 `SafeHarnessPanel` 回调漏传**（`src/client/panel.tsx`）：补齐 `useMemo` 组装 `face` 时遗漏的 `demoTopology`、`demoSessionTrace`、`refreshConversations` 与 `openConversation` 4 个 `1.23.0` 方法及其依赖项，恢复「架构拓扑与工具」页签加载、演练完成后的侧边栏基线刷新与 `对话 ↗ / 轨迹 ↗` 直达跳转。
+- **修复演练对话落盘与「测试」工作区挂载契约**（`src/demo/workspace.ts`、`src/demo/manager.ts`）：
+  - 新增 `readSessionEvents()`，优先调用真实 `@deepseek-ai/dsh-session` 实例的 `snapshotEvents()`（运行时无 `.events` 属性）。
+  - 修正 `appendBalancedReportTurn()` 追加 `assistant/message` 的载荷与元数据：移除校验器禁止的 `sourceEventSeqs: []`（仅保留 `{ surfaceOp: 'append' }`），并补齐 `SessionEventMap` 必填字段 `stream: []`。
+  - 将展示/复盘轮追加隔离在独立 `try/catch` 中（降级仅记录脱敏 `warning`），不再阻断 `pinDemoSessionTitle()`、`flush()` 与 `workspace.attachSession(session.id)`；`manager.ts` 记录脱敏 `logger.warn`，演练台概要行在存在入库失败时展示失败条数与脱敏短码。
+- **增强业务数据集多级发现与仓库外本地缓存镜像**（`src/audit/paths.ts`、`src/demo/dataset.ts`、`src/demo/workspace.ts`、`src/demo/manager.ts`、`src/client/demo-tab.tsx`）：
+  - 按 `DSH_SH_DEMO_DATASET` → `cwd` → `packagedRulesDir/../../` → DSH 已注册工作区（`ctx.workspaceRegistry.list()`，跳过 `demo-workspace`）→ 本地缓存 `$DSH_HOME/safeharness/demo-dataset-cache/suites` 顺序探测（默认探针跳过无 `.json` 的空目录）。
+  - 主来源每次成功加载有效套件时原子镜像有效 `.json`（及可选同级 `demo-drivers.json`）到仓库外缓存（不修改 `tools/safeharness-dataset/suites/*.json`，也不将内部数据集打进 `.tgz` 或公开树）；命中缓存或全部缺失时在演练台顶部给出清晰来源提示 / 已探测路径列表。
+
 ## 1.23.0 — 2026-12-10
 
 **专属工作区「测试」演练对话落盘与跳转、DSH 原生「轨迹」三层联动（含会话顶栏 `安全` 标签页），以及智能体架构拓扑与工具清单视图。**

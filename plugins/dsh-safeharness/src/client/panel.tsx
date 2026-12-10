@@ -4231,6 +4231,7 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
     load, patrol, draft, schedule, reloadRules, writeRule, ruleHistory, rollbackRule, loadSettings, saveSettings,
     addProvider, deleteProvider, probeJudge, exportLedger,
     demoCatalog, demoStart, demoStatus, demoCancel, demoExport,
+    demoTopology, demoSessionTrace, refreshConversations, openConversation,
   } = props
   const face = useMemo<PanelFace>(() => ({
     load, patrol, draft, schedule, reloadRules, writeRule, ruleHistory, rollbackRule, loadSettings, saveSettings,
@@ -4240,10 +4241,15 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
     ...(demoStatus === undefined ? {} : { demoStatus }),
     ...(demoCancel === undefined ? {} : { demoCancel }),
     ...(demoExport === undefined ? {} : { demoExport }),
+    ...(demoTopology === undefined ? {} : { demoTopology }),
+    ...(demoSessionTrace === undefined ? {} : { demoSessionTrace }),
+    ...(refreshConversations === undefined ? {} : { refreshConversations }),
+    ...(openConversation === undefined ? {} : { openConversation }),
   }), [
     load, patrol, draft, schedule, reloadRules, writeRule, ruleHistory, rollbackRule, loadSettings, saveSettings,
     addProvider, deleteProvider, probeJudge, exportLedger,
     demoCatalog, demoStart, demoStatus, demoCancel, demoExport,
+    demoTopology, demoSessionTrace, refreshConversations, openConversation,
   ])
 
   const [view, setView] = useState<View>({ status: 'loading' })

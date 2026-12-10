@@ -123,6 +123,7 @@ export interface SlotRegisterOptions {
 /** The slice of the browser plugin context this half uses. */
 export interface ClientContextLike {
   readonly get?: (name: string) => unknown
+  readonly reflect?: { readonly get?: (name: string, strict?: boolean) => unknown }
   readonly slots: {
     inject(name: string, callback: () => () => void): () => void
     register<P>(options: SlotRegisterOptions, component: (props: P) => ReactNode): () => void
@@ -180,8 +181,8 @@ export interface PanelFace {
   readonly demoTopology?: () => Promise<DemoTopologySnapshot>
   /** Read SafeHarness 7-node trace for one conversation session (1.23.0). */
   readonly demoSessionTrace?: (sessionId: string) => Promise<DemoSessionTraceValue>
-  /** Refresh DSH client sidebar baselines for workspaces and sessions (1.23.0). */
-  readonly refreshConversations?: () => Promise<void>
+  /** Refresh DSH client sidebar baselines for workspaces and sessions (1.23.0; `fresh` in 1.24.0). */
+  readonly refreshConversations?: (options?: { readonly fresh?: boolean }) => Promise<void>
   /** Switch DSH's main canvas to a persisted session and best-effort dismiss the modal (1.23.0). */
   readonly openConversation?: (sessionId: string, targetView?: ConversationTargetView) => Promise<OpenConversationResult>
 }
@@ -353,34 +354,66 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, ms) })
 }
 
-/** Refresh DSH browser workspace and session baselines silently (1.23.0). */
-async function refreshHostLists(ctx: ClientContextLike): Promise<void> {
-  const workspaces = ctx.get?.('workspaces') as ClientWorkspacesLike | undefined
-  const sessions = ctx.get?.('sessions') as ClientSessionsLike | undefined
-  await Promise.allSettled([workspaces?.refresh?.(), sessions?.refresh?.()])
+function resolveClientService<T>(ctx: ClientContextLike, name: string): T | undefined {
+  const direct = ctx.get?.(name)
+  if (direct !== undefined) return direct as T
+  const reflected = ctx.reflect?.get?.(name, false)
+  return reflected === undefined ? undefined : reflected as T
 }
 
-/** Open a persisted session in DSH's browser shell after ensuring it is listed (1.23.0). */
+function tryClickDialogClose(dialog: Element): boolean {
+  const buttons = dialog.querySelectorAll('button')
+  for (const btn of buttons) {
+    const label = (btn.getAttribute('aria-label') ?? btn.textContent ?? '').trim()
+    if (/^(close|关闭)$/iu.test(label)) {
+      ;(btn as HTMLButtonElement).click()
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Refresh DSH browser workspace and session baselines silently (1.23.0 / 1.24.0).
+ *
+ * DSH's `SessionManager.refreshList()` coalesces concurrent pulls (single-flight) and
+ * replays `host/session-removed` frames emitted when an ephemeral demo agent calls
+ * `handle.dispose()`. Passing `fresh: true` triggers a second sequential pull after any
+ * in-flight call resolves so newly persisted cold sessions and pinned Chinese titles
+ * are reliably restored into the sidebar.
+ */
+async function refreshHostLists(ctx: ClientContextLike, fresh = false): Promise<void> {
+  const workspaces = resolveClientService<ClientWorkspacesLike>(ctx, 'workspaces')
+  const sessions = resolveClientService<ClientSessionsLike>(ctx, 'sessions')
+  await Promise.allSettled([workspaces?.refresh?.(), sessions?.refresh?.()])
+  if (fresh) {
+    await Promise.allSettled([workspaces?.refresh?.(), sessions?.refresh?.()])
+  }
+}
+
+/** Open a persisted session in DSH's browser shell after ensuring it is listed (1.23.0 / 1.24.0). */
 export async function openHostConversation(
   ctx: ClientContextLike,
   sessionId: string,
   targetView: ConversationTargetView = 'chat',
   closeHost?: () => void,
 ): Promise<OpenConversationResult> {
-  const sessions = ctx.get?.('sessions') as ClientSessionsLike | undefined
+  const sessions = resolveClientService<ClientSessionsLike>(ctx, 'sessions')
   if (sessions === undefined || typeof sessions.open !== 'function') {
     return { ok: false, dismissed: false, viewSwitched: false, reason: 'sessions_unavailable' }
   }
   const hasSnapshot = typeof sessions.list?.getSnapshot === 'function'
-  const isKnown = (): boolean => Boolean(sessions.list?.getSnapshot?.()?.byId?.[sessionId])
+  const byIdOf = (): Readonly<Record<string, unknown>> => sessions.list?.getSnapshot?.()?.byId ?? {}
+  const isKnown = (): boolean => Boolean(byIdOf()[sessionId])
   if (hasSnapshot && !isKnown()) {
-    await refreshHostLists(ctx)
-    if (!isKnown()) {
-      await sleep(250)
-      await refreshHostLists(ctx)
+    for (const delayMs of [0, 350, 900]) {
+      if (delayMs > 0) await sleep(delayMs)
+      await refreshHostLists(ctx, false)
+      if (isKnown()) break
     }
     if (!isKnown()) {
-      return { ok: false, dismissed: false, viewSwitched: false, reason: 'session_not_found' }
+      const listedCount = Object.keys(byIdOf()).length
+      return { ok: false, dismissed: false, viewSwitched: false, reason: `session_not_found(listed=${listedCount})` }
     }
   }
   try {
@@ -400,9 +433,15 @@ export async function openHostConversation(
   } else if (typeof document !== 'undefined') {
     const dialogBefore = document.querySelector('[role="dialog"]')
     if (dialogBefore !== null) {
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
-      await sleep(40)
+      const esc = () => new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true })
+      document.dispatchEvent(esc())
+      if (typeof window !== 'undefined') window.dispatchEvent(esc())
+      await sleep(50)
       dismissed = !dialogBefore.isConnected
+      if (!dismissed && tryClickDialogClose(dialogBefore)) {
+        await sleep(50)
+        dismissed = !dialogBefore.isConnected
+      }
     }
   }
 
@@ -452,7 +491,7 @@ export function apply(ctx: ClientContextLike): void {
     demoExport: async (format) => (await call(PANEL_DEMO_ENDPOINT, { op: 'export', format })) as DemoExportValue,
     demoTopology: async () => (await call(PANEL_DEMO_ENDPOINT, { op: 'topology' })) as DemoTopologySnapshot,
     demoSessionTrace: loadSessionTrace,
-    refreshConversations: async () => { await refreshHostLists(ctx) },
+    refreshConversations: async (options) => { await refreshHostLists(ctx, options?.fresh === true) },
     openConversation: (sessionId, targetView) => openHostConversation(ctx, sessionId, targetView, closeHost),
   })
   const face = makeFace()

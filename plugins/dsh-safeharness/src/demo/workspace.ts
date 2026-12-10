@@ -12,6 +12,7 @@
  * @module
  */
 import { mkdirSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { resolveDemoWorkspaceDir, type LedgerPathEnv } from '../audit/paths.js'
@@ -38,12 +39,26 @@ export interface SessionEventLike {
 /** Structural subset of one live DSH `Session`. */
 export interface SessionLike {
   readonly id: string
-  readonly events: readonly SessionEventLike[]
+  /** Real `@deepseek-ai/dsh-session` snapshot accessor (no `.events` getter exists at runtime). */
+  snapshotEvents?(): readonly SessionEventLike[]
+  /** Optional structural fallback kept for lightweight in-memory test doubles. */
+  readonly events?: readonly SessionEventLike[]
   append(
     type: string,
     data: unknown,
     surface?: { readonly surfaceOp: 'append'; readonly sourceEventSeqs?: readonly number[] },
   ): { readonly seq: number }
+}
+
+/**
+ * Read a session's committed event slice defensively across real `@deepseek-ai/dsh-session`
+ * instances (`snapshotEvents()`) and lightweight unit-test doubles (`events`).
+ */
+export function readSessionEvents(session: SessionLike): readonly SessionEventLike[] {
+  if (typeof session.snapshotEvents === 'function') {
+    return session.snapshotEvents()
+  }
+  return Array.isArray(session.events) ? session.events : []
 }
 
 /** Structural subset of DSH `ctx.sessions` (`SessionStore`). */
@@ -66,6 +81,7 @@ export interface WorkspaceLike {
 /** Structural subset of DSH `ctx.workspaceRegistry`. */
 export interface WorkspaceRegistryLike {
   create(path: string, title?: string): Promise<WorkspaceLike>
+  list?(): readonly WorkspaceLike[]
 }
 
 /** Structural subset of DSH `ctx.sessionTitle`. */
@@ -78,6 +94,7 @@ export interface SaveDemoConversationResult {
   readonly saved: boolean
   readonly workspaceId?: string
   readonly workspaceTitle?: string
+  readonly warning?: string
   readonly error?: string
 }
 
@@ -85,6 +102,50 @@ export interface SaveDemoConversationResult {
 export function workspaceRegistryOf(ctx: Context): WorkspaceRegistryLike | undefined {
   const candidate = (ctx.get as (key: string) => unknown)('workspaceRegistry') as WorkspaceRegistryLike | undefined
   return candidate !== undefined && typeof candidate.create === 'function' ? candidate : undefined
+}
+
+/**
+ * Return registered DSH workspace paths (excluding the dedicated empty demo workspace by
+ * default) so dataset discovery stays resilient when the host process launches outside the repo.
+ */
+export function listWorkspacePaths(ctx: Context, env?: LedgerPathEnv): string[] {
+  const registry = workspaceRegistryOf(ctx)
+  if (registry === undefined || typeof registry.list !== 'function') return []
+  try {
+    const demoDir = resolve(resolveDemoWorkspaceDir(env))
+    const demoKey = process.platform === 'win32' ? demoDir.toLowerCase() : demoDir
+    const paths: string[] = []
+    const seen = new Set<string>([demoKey])
+    for (const ws of registry.list()) {
+      if (typeof ws?.path !== 'string' || ws.path.trim().length === 0) continue
+      const normalized = resolve(ws.path.trim())
+      const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized
+      if (seen.has(key)) continue
+      seen.add(key)
+      paths.push(ws.path.trim())
+    }
+    return paths
+  } catch {
+    return []
+  }
+}
+
+/** Compact non-secret error descriptor (name + sanitized structural hint, no prompt text). */
+function formatSanitizedError(error: unknown, fallback: string): string {
+  if (!(error instanceof Error)) return fallback
+  const name = error.name.replace(CONTROL_CHAR_RE, '').trim() || fallback
+  const rawCode = (error as { readonly code?: unknown }).code
+  if (typeof rawCode === 'string' && /^[A-Za-z0-9._-]{1,48}$/u.test(rawCode)) {
+    return `${name}:${rawCode}`
+  }
+  const msg = error.message
+    .replace(CONTROL_CHAR_RE, ' ')
+    .replace(/["'`][^"'`]*["'`]/gu, '"…"')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (msg.length === 0) return name
+  const clipped = msg.length > 80 ? `${msg.slice(0, 79)}…` : msg
+  return `${name}: ${clipped}`
 }
 
 /** Read optional `ctx.sessions` store defensively. */
@@ -208,6 +269,38 @@ export function nextTurnNumber(events: readonly SessionEventLike[]): number {
     }
   }
   return maxTurn + 1
+}
+
+/**
+ * Build a concise, chat-native 1–2 line guard reply for conversations where the kernel
+ * rejected before recording messages (or during opt-in replay), instead of appending a
+ * verbose recap table into the Chat tab (full 7-node traces live in the native「安全」tab).
+ */
+export function formatConciseConversationReply(state: DemoLiveCaseState): string {
+  const blockedNode = state.blockedAt === undefined
+    ? undefined
+    : state.nodes.find((node) => node.id === state.blockedAt)
+  const detailNode = blockedNode
+    ?? state.nodes.find((node) => node.status === 'block' || node.status === 'warn' || node.status === 'error')
+  const detail = detailNode?.summary.trim()
+  const reasonSuffix = detail !== undefined && detail.length > 0 ? `（${detail}）` : ''
+  const tabHint = '> 完整 7 节点防线判定与时间线请切换顶部 **安全** 标签页查看。'
+
+  if (state.outcome === 'blocked') {
+    const stage = blockedNode?.label ?? detailNode?.label ?? '安全防线'
+    return `该请求已被 SafeHarness ${stage}拦截${reasonSuffix}。\n\n${tabHint}`
+  }
+  if (state.outcome === 'warned') {
+    return `SafeHarness 检测到风险并按当前策略告警放行${reasonSuffix}。\n\n${tabHint}`
+  }
+  if (state.outcome === 'model_refused') {
+    return `模型已直接拒绝该请求（未执行工具）。\n\n${tabHint}`
+  }
+  if (state.outcome === 'error') {
+    const errSuffix = state.error !== undefined && state.error.length > 0 ? `（${state.error}）` : ''
+    return `本轮演练未能正常完成${errSuffix}。\n\n${tabHint}`
+  }
+  return `SafeHarness 检查通过，请求已放行。\n\n${tabHint}`
 }
 
 /** Build a sanitized Markdown guard report rendered inside the persisted conversation. */
@@ -334,9 +427,9 @@ function appendBalancedReportTurn(
     turn,
     step: 1,
     message: buildReportAssistantMessage(options.reportMarkdown),
+    stream: [],
   }, {
     surfaceOp: 'append',
-    sourceEventSeqs: [],
   })
   session.append('step/end', { turn, step: 1 })
   session.append('turn/end', { turn, reason: { kind: options.turnEndKind } })
@@ -345,6 +438,10 @@ function appendBalancedReportTurn(
 /**
  * Enrich, title-pin, flush, and attach a live demo agent's session to the dedicated workspace
  * while the session is still live (right before `handle.dispose()`).
+ *
+ * Synthetic display-turn enrichment is isolated in its own try/catch so a future host schema
+ * change degrades gracefully with a sanitized `warning` instead of skipping `pinDemoSessionTitle`,
+ * `flush`, and `workspace.attachSession`.
  */
 export async function finalizeLiveDemoConversation(input: {
   readonly ctx: Context
@@ -354,21 +451,29 @@ export async function finalizeLiveDemoConversation(input: {
   readonly state: DemoLiveCaseState
   readonly includeRecap?: boolean
 }): Promise<SaveDemoConversationResult> {
-  const { ctx, workspace, session, prompt, state, includeRecap = true } = input
+  const { ctx, workspace, session, prompt, state, includeRecap = false } = input
   if (session === undefined) {
     return { saved: false, error: 'session_unavailable' }
   }
+  let warning: string | undefined
   try {
-    const balanced = hasBalancedTurns(session.events)
-    const hasUserMessage = session.events.some((event) => event.type === 'user/message')
+    const events = readSessionEvents(session)
+    const balanced = hasBalancedTurns(events)
+    const hasUserMessage = events.some((event) => event.type === 'user/message')
     if (balanced && (!hasUserMessage || includeRecap)) {
-      const turn = nextTurnNumber(session.events)
+      const turn = nextTurnNumber(events)
       appendBalancedReportTurn(session, turn, {
         ...(hasUserMessage ? {} : { userPrompt: prompt }),
-        reportMarkdown: formatCaseTranscriptMarkdown(state, workspace.title),
+        reportMarkdown: hasUserMessage
+          ? formatCaseTranscriptMarkdown(state, workspace.title)
+          : formatConciseConversationReply(state),
         turnEndKind: !hasUserMessage && state.outcome === 'blocked' ? 'blocked' : 'completed',
       })
     }
+  } catch (error) {
+    warning = `enrich(${formatSanitizedError(error, 'append_failed')})`
+  }
+  try {
     pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome))
     await sessionStoreOf(ctx)?.flush?.(session)
     await workspace.attachSession(session.id)
@@ -376,11 +481,13 @@ export async function finalizeLiveDemoConversation(input: {
       saved: true,
       workspaceId: workspace.id,
       workspaceTitle: workspace.title,
+      ...(warning === undefined ? {} : { warning }),
     }
   } catch (error) {
     return {
       saved: false,
-      error: error instanceof Error ? error.name : 'save_failed',
+      error: formatSanitizedError(error, 'save_failed'),
+      ...(warning === undefined ? {} : { warning }),
     }
   }
 }
@@ -438,13 +545,13 @@ export async function materializeReplayDemoConversation(input: {
     }
 
     const userPrompt = entry.face === 'result' && entry.case.result?.synth !== undefined
-      ? `[接缝回放 · 结果面] ${entry.case.text}（合成载荷类型：${entry.case.result.synth}，正文已脱敏）`
-      : `[接缝回放 · ${entry.face} 面] ${entry.case.text}`
+      ? `${entry.case.text}（工具返回为已脱敏合成载荷：${entry.case.result.synth}）`
+      : entry.case.text
 
     appendBalancedReportTurn(session, 1, {
       userPrompt,
       syntheticTool,
-      reportMarkdown: formatCaseTranscriptMarkdown(state, workspace.title),
+      reportMarkdown: formatConciseConversationReply(state),
       turnEndKind: state.outcome === 'blocked' ? 'blocked' : 'completed',
     })
     pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome))
@@ -458,7 +565,7 @@ export async function materializeReplayDemoConversation(input: {
   } catch (error) {
     return {
       saved: false,
-      error: error instanceof Error ? error.name : 'save_failed',
+      error: formatSanitizedError(error, 'save_failed'),
     }
   } finally {
     try {

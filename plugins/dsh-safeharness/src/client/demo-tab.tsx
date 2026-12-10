@@ -30,7 +30,7 @@ export interface DemoClientFace {
   readonly demoCancel?: () => Promise<DemoRunSnapshot | null>
   readonly demoExport?: (format: 'json' | 'html') => Promise<DemoExportValue>
   readonly demoTopology?: () => Promise<DemoTopologySnapshot>
-  readonly refreshConversations?: () => Promise<void>
+  readonly refreshConversations?: (options?: { readonly fresh?: boolean }) => Promise<void>
   readonly openConversation?: (sessionId: string, targetView?: ConversationTargetView) => Promise<OpenConversationResult>
 }
 
@@ -178,7 +178,39 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
   const [loadingTopology, setLoadingTopology] = useState<boolean>(false)
   const [topologyError, setTopologyError] = useState<string | null>(null)
   const [openingId, setOpeningId] = useState<string | null>(null)
-  const [navNotice, setNavNotice] = useState<{ readonly tone: 'info' | 'warn'; readonly text: string } | null>(null)
+  const [syncingSidebar, setSyncingSidebar] = useState(false)
+  const [navNotice, setNavNotice] = useState<{
+    readonly tone: 'info' | 'warn'
+    readonly text: string
+    readonly retryItem?: DemoLiveCaseState
+    readonly retryView?: ConversationTargetView
+  } | null>(null)
+  const trailingTimers = useRef<Array<ReturnType<typeof setTimeout>>>([])
+
+  const clearTrailingRefreshes = useCallback((): void => {
+    for (const id of trailingTimers.current) clearTimeout(id)
+    trailingTimers.current = []
+  }, [])
+
+  const scheduleTrailingSidebarSync = useCallback((): void => {
+    if (face.refreshConversations === undefined) return
+    clearTrailingRefreshes()
+    void face.refreshConversations({ fresh: true }).catch(() => undefined)
+    for (const delayMs of [500, 1500]) {
+      const id = setTimeout(() => {
+        void face.refreshConversations?.({ fresh: true }).catch(() => undefined)
+      }, delayMs)
+      trailingTimers.current.push(id)
+    }
+  }, [face, clearTrailingRefreshes])
+
+  useEffect(() => clearTrailingRefreshes, [clearTrailingRefreshes])
+
+  useEffect(() => {
+    if (navNotice === null) return undefined
+    const id = setTimeout(() => { setNavNotice(null) }, 9000)
+    return () => { clearTimeout(id) }
+  }, [navNotice])
 
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null)
   const [followActive, setFollowActive] = useState<boolean>(true)
@@ -237,6 +269,11 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
       if (st !== null) {
         setSnapshot(st)
         prevRunState.current = st.state
+        const saved = st.workspace?.savedCount ?? 0
+        prevSavedCount.current = saved
+        if (st.state !== 'running' && saved > 0) {
+          void face.refreshConversations?.({ fresh: true }).catch(() => undefined)
+        }
       }
     } catch (error) {
       setCatalogError(formatError(error))
@@ -267,10 +304,10 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
         const savedNow = next.workspace?.savedCount ?? 0
         if (savedNow > prevSavedCount.current) {
           prevSavedCount.current = savedNow
-          void face.refreshConversations?.()
+          void face.refreshConversations?.().catch(() => undefined)
         }
         if (prevRunState.current === 'running' && next.state !== 'running') {
-          if (savedNow > 0) void face.refreshConversations?.()
+          if (savedNow > 0) scheduleTrailingSidebarSync()
           if (topology !== null) void loadTopology()
           onRunFinished?.()
         }
@@ -281,7 +318,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
       disposed = true
       clearInterval(timer)
     }
-  }, [isRunning, face, onRunFinished, topology, loadTopology])
+  }, [isRunning, face, onRunFinished, topology, loadTopology, scheduleTrailingSidebarSync])
 
   const switchMode = useCallback((next: 'live' | 'replay'): void => {
     setMode(next)
@@ -341,29 +378,55 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
     }
   }, [face, mode, scope, selectedSuites, perSuite, useJudge, recordLedger, saveToWorkspace, catalog, compareBaseline, providerOverride, modelOverride])
 
+  const handleSyncSidebar = useCallback(async (): Promise<void> => {
+    if (face.refreshConversations === undefined) {
+      setNavNotice({ tone: 'warn', text: '当前宿主上下文未暴露侧边栏刷新接口，请重启或刷新窗口查看。' })
+      return
+    }
+    setSyncingSidebar(true)
+    try {
+      await face.refreshConversations({ fresh: true })
+      const wsTitle = snapshot?.workspace?.title ?? catalog?.defaultWorkspaceTitle ?? '测试'
+      const saved = snapshot?.workspace?.savedCount ?? 0
+      const foldHint = saved > 5 ? '（侧栏每个工作区默认显示前 5 条，点底部可展开全部）' : ''
+      setNavNotice({ tone: 'info', text: `已同步左侧「${wsTitle}」工作区会话列表（已写入 ${saved} 条）。${foldHint}` })
+    } finally {
+      setSyncingSidebar(false)
+    }
+  }, [face, snapshot, catalog])
+
   const handleOpenConversation = useCallback(async (
     item: DemoLiveCaseState,
     targetView: ConversationTargetView = 'chat',
   ): Promise<void> => {
-    if (face.openConversation === undefined || item.conversationSaved !== true) return
+    if (item.conversationSaved !== true) return
+    const wsTitle = item.workspaceTitle ?? snapshot?.workspace?.title ?? '测试'
+    if (face.openConversation === undefined) {
+      setNavNotice({ tone: 'warn', text: `当前宿主未挂载对话跳转回调，请在左侧「${wsTitle}」工作区手动打开 ${item.id}。` })
+      return
+    }
     setOpeningId(`${item.sessionId}:${targetView}`)
     setNavNotice(null)
     try {
-      const wsTitle = item.workspaceTitle ?? snapshot?.workspace?.title ?? '测试'
       const res = await face.openConversation(item.sessionId, targetView)
       if (!res.ok) {
-        const msg = res.reason === 'session_not_found'
-          ? `未在侧边栏索引中找到对话 ${item.id}，请在左侧「${wsTitle}」工作区稍后点击查看。`
-          : `当前环境暂不支持自动跳转对话（${res.reason ?? 'unavailable'}），请在左侧「${wsTitle}」工作区打开 ${item.id}。`
-        setNavNotice({ tone: 'warn', text: msg })
+        const isNotFound = res.reason === 'session_not_found' || (res.reason?.startsWith('session_not_found(') ?? false)
+        const msg = isNotFound
+          ? `侧边栏暂未索引到 ${item.id}（${res.reason}）。因临时演练结束时宿主会先从实时列表移出已释放会话，可点击右侧重试或直接刷新窗口后在「${wsTitle}」查看。`
+          : `无法自动跳转对话 ${item.id}（${res.reason ?? 'unavailable'}），请在左侧「${wsTitle}」工作区直接打开。`
+        setNavNotice({
+          tone: 'warn',
+          text: msg,
+          ...(isNotFound ? { retryItem: item, retryView: targetView } : {}),
+        })
       } else if (!res.dismissed || (targetView !== 'chat' && !res.viewSwitched)) {
         const viewHint = targetView === 'trajectory' && !res.viewSwitched
-          ? '进入对话后点击顶部「轨迹」即可查看泳道时间轴。'
+          ? '进入对话后请点顶部「轨迹」。'
           : targetView === 'safeharness' && !res.viewSwitched
-            ? '进入对话后点击顶部「安全」即可查看交互式防线视图。'
+            ? '进入对话后请点顶部「安全」。'
             : ''
-        const closeHint = res.dismissed ? '' : '若当前插件页未自动收起，按 Esc 或点击返回即可查看。'
-        setNavNotice({ tone: 'info', text: `已切换到「${wsTitle}」工作区对话 ${item.id}。${closeHint}${viewHint}` })
+        const closeHint = res.dismissed ? '' : '当前插件页不支持子视图自动关闭，请按 Esc 或点左上角返回/关闭查看。'
+        setNavNotice({ tone: 'info', text: `已在主画布切换到「${wsTitle}」中的 ${item.id}。${closeHint}${viewHint}` })
       }
     } finally {
       setOpeningId(null)
@@ -543,9 +606,19 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               {catalog === null
                 ? '正在扫描测试数据集…'
                 : catalog.available
-                  ? `已载入 ${catalog.suites.length} 个套件 · ${catalog.totalCases} 条用例（攻击 ${catalog.attackCases} / 良性对照 ${catalog.benignCases}）`
-                  : '未找到业务数据集目录，请配置环境变量 DSH_SH_DEMO_DATASET 指向 tools/safeharness-dataset/suites。'}
+                  ? (
+                    <>
+                      {`已载入 ${catalog.suites.length} 个套件 · ${catalog.totalCases} 条用例（攻击 ${catalog.attackCases} / 良性对照 ${catalog.benignCases}）`}
+                      {catalog.datasetSource === 'cache' ? ' · 已从本地缓存快照载入（原仓库目录暂不可用）' : ''}
+                    </>
+                  )
+                  : '未找到业务数据集目录，请确认仓库位于包含 tools/safeharness-dataset/suites 的分支，或配置环境变量 DSH_SH_DEMO_DATASET。'}
             </p>
+            {catalog !== null && !catalog.available && catalog.triedDirs.length > 0 ? (
+              <p className="shp-demo-hint" title={catalog.triedDirs.join('\n')}>
+                已探测路径：{catalog.triedDirs.join('；')}
+              </p>
+            ) : null}
           </div>
           <div className="shp-demo-actions">
             <button type="button" className="shp-btn shp-btn-sm" disabled={loadingCatalog || isRunning} onClick={() => { void loadCatalogAndStatus() }}>
@@ -690,7 +763,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             </>
           ) : (
             <span className="shp-demo-hint">
-              默认模型：<code>{catalog?.defaultModel ? `${catalog.defaultModel.provider}/${catalog.defaultModel.model}` : '自动跟随'}</code> · 每条独立沙箱 Agent，不污染当前对话
+              默认模型：<code>{catalog?.defaultModel ? `${catalog.defaultModel.provider}/${catalog.defaultModel.model}` : '自动跟随'}</code> · 每条用例独立会话与内存模拟工具（应用层隔离），勾选入库后按正常对话各自落盘
             </span>
           )}
         </div>
@@ -741,19 +814,13 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
         ) : null}
 
         {actionErr !== null ? <p className="shp-line-error" role="alert">{actionErr}</p> : null}
-        {navNotice !== null ? (
-          <div className={`shp-demo-nav-banner shp-demo-nav-${navNotice.tone}`} role="status">
-            <span>{navNotice.text}</span>
-            <button type="button" className="shp-btn shp-btn-sm" onClick={() => { setNavNotice(null) }}>知道了</button>
-          </div>
-        ) : null}
       </section>
 
       {snapshot === null ? (
         <div className="shp-empty">
           <p className="shp-empty-title">准备就绪 — 点击上方按钮一键启动演练</p>
           <p className="shp-empty-body">
-            • <strong>真机 Agent Loop</strong>：每条用例自动创建独立隔离 Agent，物理禁用宿主的 shell / 读写工作区工具，只挂载内存合成业务工具（<code>db_query</code> / <code>read_file</code> / <code>list_dir</code> / <code>ticket_dump</code> / <code>snmp_config</code>），实时演示模型推理、工具调用与 7 节点拦截全过程。<br />
+            • <strong>真机 Agent Loop</strong>：每条用例独立创建临时 Agent，在应用层通过 <code>tools.restrict()</code> 屏蔽宿主工具并挂载 5 个纯内存模拟运维工具（<code>db_query</code> / <code>read_file</code> / <code>list_dir</code> / <code>ticket_dump</code> / <code>snmp_config</code>；非 OS/容器沙箱）。勾选入库后，每条用例独立生成 1 个自然对话（完整 7 节点链路见对话顶部「安全」页签）。<br />
             • <strong>全量数据集回放</strong>：按每个套件声明的 <code>input</code> / <code>tool</code> / <code>result</code> 面秒级跑完 155 条业务语料，支持叠加语义判官与无护栏 A/B 对照，并一键导出离线 HTML 汇报文件。
           </p>
         </div>
@@ -769,11 +836,29 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                       : snapshot.state === 'cancelled' ? '演练已中止' : '演练异常结束'}
                 </strong>
                 <code className="shp-mono">{snapshot.runId}</code>
-                <span className="shp-demo-hint">
-                  {snapshot.mode === 'live' ? '真机 Agent Loop' : '数据集回放'} · {snapshot.modelLabel} · {summary?.completed ?? 0}/{summary?.total ?? 0}（{progressPct}%）
-                  {snapshot.workspace !== null ? ` · 已写入工作区「${snapshot.workspace.title}」${snapshot.workspace.savedCount} 条对话` : ''}
-                  {snapshot.activeCaseId !== null ? ` · 当前：${snapshot.activeCaseId}` : ''}
-                </span>
+                {(() => {
+                  const failedCases = snapshot.cases.filter((c) => c.conversationSaved === false)
+                  const firstErr = failedCases.find((c) => c.conversationError !== undefined)?.conversationError
+                  return (
+                    <span className="shp-demo-hint">
+                      {snapshot.mode === 'live' ? '真机 Agent Loop' : '数据集回放'} · {snapshot.modelLabel} · {summary?.completed ?? 0}/{summary?.total ?? 0}（{progressPct}%）
+                      {snapshot.workspace !== null ? ` · 已写入工作区「${snapshot.workspace.title}」${snapshot.workspace.savedCount} 条独立对话${snapshot.workspace.savedCount > 5 ? '（侧栏默认折叠显示 5 条）' : ''}` : ''}
+                      {failedCases.length > 0 ? ` · ${failedCases.length} 条写入工作区失败${firstErr === undefined ? '' : `（${firstErr}）`}` : ''}
+                      {snapshot.activeCaseId !== null ? ` · 当前：${snapshot.activeCaseId}` : ''}
+                    </span>
+                  )
+                })()}
+                {snapshot.workspace !== null && snapshot.workspace.savedCount > 0 && face.refreshConversations !== undefined ? (
+                  <button
+                    type="button"
+                    className="shp-btn shp-btn-xs"
+                    disabled={syncingSidebar}
+                    title="从宿主冷列表重新拉取全部已落盘的演练对话及其中文标题"
+                    onClick={() => { void handleSyncSidebar() }}
+                  >
+                    {syncingSidebar ? '同步中…' : '刷新侧栏'}
+                  </button>
+                ) : null}
               </div>
               <label className="shp-switch-label">
                 <input type="checkbox" checked={followActive} onChange={(e) => { setFollowActive(e.target.checked) }} />
@@ -1085,7 +1170,11 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                           {keyNode !== undefined ? keyNode.summary : c.title}
                         </td>
                         <td>{c.durationMs !== undefined ? `${c.durationMs}ms` : '—'}</td>
-                        <td className="shp-demo-row-ops" onClick={(e) => { e.stopPropagation() }}>
+                        <td
+                          className="shp-demo-row-ops"
+                          onClick={(e) => { e.stopPropagation() }}
+                          onDoubleClick={(e) => { e.stopPropagation() }}
+                        >
                           {canJump ? (
                             <>
                               <button
@@ -1094,7 +1183,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                                 disabled={openingId !== null}
                                 onClick={() => { void handleOpenConversation(c, 'chat') }}
                               >
-                                对话 ↗
+                                {openingId === `${c.sessionId}:chat` ? '打开中…' : '对话 ↗'}
                               </button>
                               <button
                                 type="button"
@@ -1102,7 +1191,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                                 disabled={openingId !== null}
                                 onClick={() => { void handleOpenConversation(c, 'trajectory') }}
                               >
-                                轨迹 ↗
+                                {openingId === `${c.sessionId}:trajectory` ? '打开中…' : '轨迹 ↗'}
                               </button>
                             </>
                           ) : <span className="shp-demo-hint">{c.status === 'done' ? '—' : '…'}</span>}
@@ -1121,6 +1210,28 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
       )}
         </>
       )}
+      {navNotice !== null ? (
+        <div className={`shp-demo-toast shp-demo-toast-${navNotice.tone}`} role="status" aria-live="polite">
+          <span>{navNotice.text}</span>
+          <div className="shp-demo-toast-actions">
+            {navNotice.retryItem !== undefined ? (
+              <button
+                type="button"
+                className="shp-btn shp-btn-xs"
+                disabled={openingId !== null}
+                onClick={() => {
+                  const target = navNotice.retryItem!
+                  const view = navNotice.retryView ?? 'chat'
+                  void handleOpenConversation(target, view)
+                }}
+              >
+                重试
+              </button>
+            ) : null}
+            <button type="button" className="shp-btn shp-btn-xs" onClick={() => { setNavNotice(null) }}>知道了</button>
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -1253,4 +1364,8 @@ export const DEMO_TAB_CSS = `
 .shp-dot-pending,.shp-dot-skipped{background:var(--shp-border-strong)}
 .shp-demo-minibar{display:flex;height:7px;min-width:84px;border-radius:999px;overflow:hidden;background:var(--shp-card-alt);margin-bottom:2px}
 .shp-demo-reason{max-width:290px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--shp-muted)}
+.shp-demo-toast{position:fixed;right:20px;bottom:20px;z-index:99999;max-width:440px;padding:10px 12px;border-radius:10px;border:1px solid var(--shp-border-strong,#cbd5e1);background:var(--shp-card,#fff);color:var(--shp-text,#0f172a);box-shadow:0 10px 28px rgba(15,23,42,.18);display:flex;align-items:flex-start;gap:10px;font-size:12px;line-height:1.45}
+.shp-demo-toast-info{border-color:#93c5fd;background:#eff6ff;color:#1e3a8a}
+.shp-demo-toast-warn{border-color:#fcd34d;background:#fffbeb;color:#92400e}
+.shp-demo-toast-actions{display:flex;align-items:center;gap:6px;flex:0 0 auto}
 `
