@@ -70,6 +70,19 @@ export interface SessionStoreLike {
   flush?(session: SessionLike): Promise<boolean>
 }
 
+/** Minimal subset of DSH `ctx.agents` needed to open a durable write-handled session without LLM calls. */
+interface ReplayAgentHandleLike {
+  readonly agent: { readonly session: SessionLike }
+  dispose(): Promise<void>
+}
+
+interface ReplayAgentRegistryLike {
+  create(options: {
+    readonly sessionId: string
+    readonly meta?: { readonly cwd?: string; readonly origin?: 'subagent' }
+  }): Promise<ReplayAgentHandleLike>
+}
+
 /** Structural subset of one DSH `Workspace` handle. */
 export interface WorkspaceLike {
   readonly id: string
@@ -152,6 +165,12 @@ function formatSanitizedError(error: unknown, fallback: string): string {
 export function sessionStoreOf(ctx: Context): SessionStoreLike | undefined {
   const candidate = (ctx.get as (key: string) => unknown)('sessions') as SessionStoreLike | undefined
   return candidate !== undefined && typeof candidate === 'object' ? candidate : undefined
+}
+
+/** Read optional `ctx.agents` registry defensively (used by Replay persistence to acquire an active write handle). */
+function replayAgentRegistryOf(ctx: Context): ReplayAgentRegistryLike | undefined {
+  const candidate = (ctx.get as (key: string) => unknown)('agents') as ReplayAgentRegistryLike | undefined
+  return candidate !== undefined && typeof candidate.create === 'function' ? candidate : undefined
 }
 
 /** Read optional `ctx.sessionTitle` service defensively. */
@@ -495,6 +514,11 @@ export async function finalizeLiveDemoConversation(input: {
 /**
  * Materialize one deterministic replay case as a clean, redacted DSH conversation inside
  * the dedicated workspace (opt-in from Replay mode). Never copies raw `result.synth` values.
+ *
+ * Prefers `ctx.agents.create()` (without calling `followup()`, so zero LLM traffic is spent)
+ * so DSH's session-persistence backend opens an active write handle and durably writes the
+ * `.jsonl.zstd` log to disk; falls back to raw `sessions.prepare/enter/announce` when
+ * `ctx.agents` is absent (lightweight hosts / unit tests).
  */
 export async function materializeReplayDemoConversation(input: {
   readonly ctx: Context
@@ -504,19 +528,29 @@ export async function materializeReplayDemoConversation(input: {
 }): Promise<SaveDemoConversationResult> {
   const { ctx, workspace, entry, state } = input
   const store = sessionStoreOf(ctx)
-  if (
-    store === undefined
-    || typeof store.prepare !== 'function'
-    || typeof store.enter !== 'function'
-    || typeof store.announce !== 'function'
-  ) {
+  const agents = replayAgentRegistryOf(ctx)
+  const canUseStoreFallback = store !== undefined
+    && typeof store.prepare === 'function'
+    && typeof store.enter === 'function'
+    && typeof store.announce === 'function'
+  if (agents === undefined && !canUseStoreFallback) {
     return { saved: false, error: 'session_store_unavailable' }
   }
   let detach: (() => void) | undefined
+  let agentHandle: ReplayAgentHandleLike | undefined
   try {
-    const session = store.prepare(state.sessionId, { meta: { cwd: workspace.path } })
-    detach = store.enter(session)
-    store.announce(session)
+    let session: SessionLike
+    if (agents !== undefined) {
+      agentHandle = await agents.create({
+        sessionId: state.sessionId,
+        meta: { cwd: workspace.path },
+      })
+      session = agentHandle.agent.session
+    } else {
+      session = store!.prepare!(state.sessionId, { meta: { cwd: workspace.path } })
+      detach = store!.enter!(session)
+      store!.announce!(session)
+    }
 
     let syntheticTool: Parameters<typeof appendBalancedReportTurn>[2]['syntheticTool']
     if (entry.face === 'tool' && entry.case.tool !== undefined) {
@@ -555,7 +589,7 @@ export async function materializeReplayDemoConversation(input: {
       turnEndKind: state.outcome === 'blocked' ? 'blocked' : 'completed',
     })
     pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome))
-    await store.flush?.(session)
+    await store?.flush?.(session)
     await workspace.attachSession(session.id)
     return {
       saved: true,
@@ -568,6 +602,13 @@ export async function materializeReplayDemoConversation(input: {
       error: formatSanitizedError(error, 'save_failed'),
     }
   } finally {
+    if (agentHandle !== undefined) {
+      try {
+        await agentHandle.dispose()
+      } catch {
+        // Ignore teardown failures after flushing and attaching.
+      }
+    }
     try {
       detach?.()
     } catch {

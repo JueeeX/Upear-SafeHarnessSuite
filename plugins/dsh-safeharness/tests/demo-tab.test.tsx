@@ -11,6 +11,7 @@ import { DemoTab, type DemoClientFace } from '../src/client/demo-tab.js'
 import { apply, openHostConversation, type ClientContextLike, type PanelFace } from '../src/client/index.js'
 import { SafeHarnessPanel } from '../src/client/panel.js'
 import { SessionSecurityView } from '../src/client/session-security-view.js'
+import { BlockedTurnNoticeView, safeharnessBlockedDefinition } from '../src/client/blocked-turn-node.js'
 import { LOOP_NODE_SPECS } from '../src/demo/observer.js'
 import type { DemoCatalogValue, DemoRunSnapshot, DemoTopologySnapshot, PanelPayload } from '../src/panel/protocol.js'
 
@@ -479,5 +480,64 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     })
     expect(container.textContent).toContain('F:/repo/tools/safeharness-dataset/suites')
     expect(container.textContent).toContain('2 条写入工作区失败（Error: attach_failed）')
+  })
+
+  it('opens conversations via uiWorkspace.openSession and layout.selectPanel(null) when SessionController has no open() (1.24.2)', async () => {
+    const opened: string[] = []
+    const panels: (string | null)[] = []
+    const ctx: ClientContextLike = {
+      get: (name) => {
+        if (name === 'sessions') {
+          return {
+            refresh: async () => undefined,
+            list: { getSnapshot: () => ({ byId: { 'sh-demo-001': { id: 'sh-demo-001' } } }) },
+          }
+        }
+        if (name === 'uiWorkspace') {
+          return { openSession: (id: string) => { opened.push(id) } }
+        }
+        if (name === 'layout') {
+          return { selectPanel: (panelId: string | null) => { panels.push(panelId) } }
+        }
+        return undefined
+      },
+      slots: {
+        inject: () => () => undefined,
+        register: () => () => undefined,
+      },
+    }
+    const result = await openHostConversation(ctx, 'sh-demo-001', 'chat')
+    expect(result).toEqual({ ok: true, dismissed: true, viewSwitched: true })
+    expect(opened).toEqual(['sh-demo-001'])
+    expect(panels).toEqual([null])
+  })
+
+  it('renders a zero-pollution blocked-turn notice card only when a blocked turn has no assistant message (1.24.2)', async () => {
+    const startMatch = { event: { type: 'turn/start', seq: 1, data: { turn: 1 } }, location: { kind: 'turn' } }
+    const endBlockedMatch = { event: { type: 'turn/end', seq: 2, time: 1000, data: { turn: 1, reason: { kind: 'blocked' } } } }
+    const assistantMatch = { event: { type: 'assistant/message', seq: 2, data: { turn: 1 } } }
+
+    const s0 = safeharnessBlockedDefinition.start({ key: 'k', id: '1', matches: [startMatch] }, startMatch)
+    const sBlocked = safeharnessBlockedDefinition.update({ key: 'k', id: '1', state: s0, matches: [startMatch, endBlockedMatch] }, endBlockedMatch)
+    const viewNode = safeharnessBlockedDefinition.buildViewNode({ key: 'k', id: '1', state: sBlocked, start: startMatch, matches: [startMatch, endBlockedMatch] })
+    expect(viewNode).not.toBeNull()
+    expect(viewNode?.kind).toBe('safeharness-blocked')
+
+    const sWithReply = safeharnessBlockedDefinition.update({ key: 'k', id: '1', state: sBlocked, matches: [startMatch, assistantMatch, endBlockedMatch] }, assistantMatch)
+    expect(safeharnessBlockedDefinition.buildViewNode({ key: 'k', id: '1', state: sWithReply, start: startMatch, matches: [startMatch, assistantMatch, endBlockedMatch] })).toBeNull()
+
+    const onSec = vi.fn(() => true)
+    const onTraj = vi.fn(() => true)
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<BlockedTurnNoticeView onOpenSecurityView={onSec} onOpenTrajectory={onTraj} />)
+    })
+    expect(container.textContent).toContain('SafeHarness 输入防线已拦截本轮请求')
+    const secBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('查看安全视图'))
+    expect(secBtn).toBeDefined()
+    await act(async () => { secBtn!.click() })
+    expect(onSec).toHaveBeenCalledTimes(1)
   })
 })

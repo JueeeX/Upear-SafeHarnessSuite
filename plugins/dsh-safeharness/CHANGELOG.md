@@ -2,6 +2,14 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.24.2 — 2026-12-11
+
+**修复全量数据集回放会话未持久化落盘导致未出现在「测试」工作区的问题，适配桌面端 `uiWorkspace.openSession()` 与 `layout.selectPanel(null)` 修复对话跳转 `sessions_unavailable`，并为普通手动对话的输入防线拦截新增零上下文污染的原生拦截提示卡片。**
+
+- **修复 Replay 模式会话真实落盘与工作区归属**（`src/demo/workspace.ts`）：`materializeReplayDemoConversation()` 优先经 `ctx.agents.create({ sessionId, meta: { cwd } })` 创建（不调用 `followup()`，0 次 LLM 调用），借助宿主官方事务打开 active write handle 确保 `.jsonl.zstd` 日志真实写盘并出现在「测试」工作区；无 `ctx.agents` 时保留 `sessions.prepare/enter/announce` 兼容回退。
+- **适配真实 DSH Desktop 对话跳转与面板切换**（`src/client/index.tsx`）：`openHostConversation()` 优先使用 `ctx.uiWorkspace.openSession(sessionId)`（应对桌面端 `SessionController` 无 `open()` 方法导致的 `sessions_unavailable`），并通过 `ctx.layout.selectPanel(null)` 一键离开插件全页切回主对话画布，保留 `sessions.open()` 与弹窗 `Escape` 兜底。
+- **普通手动对话输入拦截原生提示卡片**（`src/client/blocked-turn-node.tsx`、`src/client/index.tsx`）：通过 `ctx.uiConversation.events.register()`（兼容 `conversationEvents`）与 `conversation.chat.node` slot 注册 `safeharness-blocked` 节点，当某回合以 `turn/end (blocked)` 结束且无 `assistant/message` 时直接渲染通用拦截卡片（附一键切往「安全视图」/「轨迹」按钮），不向后续 LLM 历史写入任何伪造或恶意消息，且对历史已拦截会话同样生效。
+
 ## 1.24.1 — 2026-12-11
 
 **修复跨步攻击链卡片溢出与 AI 起草规则失败，重构规则页按安全问题与业务数据集分类展示，统一「自动化测试」/「安全视图」命名，并将拓扑图与 Agent Loop 流程图对齐至全部 6 个检查点。**
