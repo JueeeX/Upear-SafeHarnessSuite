@@ -216,6 +216,8 @@ export interface PanelRule {
   readonly origin: string
   /** Pattern for a rule; `first → then` summary for a chain. */
   readonly detail: string
+  /** Static operator-facing rule description (never matched content). */
+  readonly reason?: string
   /** Hits inside the current event window (coarse activity, not a verdict). */
   readonly hits: number
 }

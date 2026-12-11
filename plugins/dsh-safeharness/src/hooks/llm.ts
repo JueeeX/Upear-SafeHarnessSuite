@@ -659,29 +659,48 @@ export function createDrafterFor(ctx: Context, runtime: Runtime): RuleDrafter {
   })
 }
 
+/** Read optional `ctx.agentDefaultModel` current selection defensively as fallback route. */
+function defaultModelSelection(ctx: Context): { readonly provider: string; readonly model: string } | undefined {
+  try {
+    const svc = (ctx.get as (key: string) => unknown)('agentDefaultModel') as
+      | { currentSelection?: () => { provider?: unknown; model?: unknown } }
+      | undefined
+    const sel = svc?.currentSelection?.()
+    if (sel !== undefined && typeof sel.provider === 'string' && sel.provider.trim().length > 0
+      && typeof sel.model === 'string' && sel.model.trim().length > 0) {
+      return { provider: sel.provider.trim(), model: sel.model.trim() }
+    }
+  } catch {
+    // Service absent or not yet ready.
+  }
+  return undefined
+}
+
 /**
  * Build the drafting model call from `ctx.llm` (same rationale as the judge: use the
  * host's LLM service, never our own HTTP client).
  *
- * The route is `draft.provider`/`draft.model` when set and the judge route otherwise:
- * most deployments already have exactly one auxiliary route configured, and forcing
- * operators to repeat it would only create a second thing to get wrong.
+ * Route fallback chain: `draft.provider/model` -> `output.judge.provider/model` ->
+ * host `agentDefaultModel.currentSelection()`. Passing empty provider/model strings to
+ * `ctx.llm.stream()` causes the host to emit a terminal `finish: error` frame.
  */
 function draftCallOf(
   ctx: Context,
   runtime: Runtime,
-): ((prompt: string, options: { signal: AbortSignal; maxTokens: number }) => AsyncIterable<{ type: string; text?: string }>) | undefined {
+): ((prompt: string, options: { signal: AbortSignal; maxTokens: number; reasoningEffort?: string }) => AsyncIterable<StreamChunk>) | undefined {
   const service = ctx.get('llm') as { stream?: (options: unknown) => AsyncIterable<StreamChunk> } | undefined
   const dispatch = service?.stream?.bind(service)
   if (dispatch === undefined) return undefined
   return (prompt, options) => {
     const draft = runtime.config.draft
     const judge = runtime.config.output.judge
-    const provider = draft.provider.trim() === '' ? judge.provider : draft.provider
-    const model = draft.model.trim() === '' ? judge.model : draft.model
+    const hostDefault = defaultModelSelection(ctx)
+    const provider = draft.provider.trim() || judge.provider.trim() || hostDefault?.provider || ''
+    const model = draft.model.trim() || judge.model.trim() || hostDefault?.model || ''
+    const effort = (options.reasoningEffort ?? judge.reasoningEffort).trim()
     const request = {
-      provider,
-      model,
+      ...(provider.length > 0 ? { provider } : {}),
+      ...(model.length > 0 ? { model } : {}),
       system: prompt,
       messages: [createUserMessage({
         content: [{ type: 'text', text: prompt }],
@@ -690,6 +709,7 @@ function draftCallOf(
         source: { kind: 'plugin', plugin: '@upear/dsh-safeharness' } as never,
       })],
       maxTokens: options.maxTokens,
+      ...(effort.length > 0 ? { reasoningEffort: effort as never } : {}),
       signal: options.signal,
       [DRAFT_REQUEST_MARK]: true,
     }

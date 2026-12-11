@@ -148,6 +148,7 @@ function toPanelRules(runtime: Runtime, hits: ReadonlyMap<string, number>): Pane
       category: rule.category,
       origin: rule.origin,
       detail: rule.source.slice(0, MAX_RULE_DETAIL),
+      ...(rule.reason.length > 0 ? { reason: rule.reason.slice(0, MAX_RULE_DETAIL) } : {}),
       hits: hits.get(rule.name) ?? 0,
     })
   }
@@ -157,8 +158,9 @@ function toPanelRules(runtime: Runtime, hits: ReadonlyMap<string, number>): Pane
       name: chain.name,
       severity: chain.severity,
       category: chain.category,
-      origin: '',
+      origin: 'chains.yaml',
       detail: `${chain.firstSource ?? '(any tool)'} → ${chain.thenSource ?? '(any tool)'}${chain.maxGap > 0 ? ` · gap ≤ ${chain.maxGap}` : ''}`,
+      ...(chain.reason.length > 0 ? { reason: chain.reason.slice(0, MAX_RULE_DETAIL) } : {}),
       hits: hits.get(chain.name) ?? 0,
     })
   }

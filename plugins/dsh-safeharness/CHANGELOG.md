@@ -2,6 +2,16 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.24.1 — 2026-12-11
+
+**修复跨步攻击链卡片溢出与 AI 起草规则失败，重构规则页按安全问题与业务数据集分类展示，统一「自动化测试」/「安全视图」命名，并将拓扑图与 Agent Loop 流程图对齐至全部 6 个检查点。**
+
+- **修复跨步攻击链拦截规则溢出**（`src/client/topology-view.tsx`）：为 `.shp-tp-chain-card` 增加 `min-width: 0; overflow: hidden;`，链端点正则改为纵向断词折行（`overflow-wrap: anywhere`），消除长正则撑破卡片的问题。
+- **修复 AI 起草规则失败**（`src/draft/rule.ts`、`src/hooks/llm.ts`、`src/config.ts`）：监听 `finish` 帧中的 `error`/`aborted` 透传真实失败码（不再误报 `the model returned no text`）；`draftCallOf()` 增加 `draft → judge → agentDefaultModel` 三级路由回退并透传 `reasoningEffort`；默认 `draft.maxTokens` 提升至 `4096`，思考模型首次空文本时在剩余超时内自动升额（≥8192）重试一次；新增 `extractJsonCandidate()` 容错提取被少量文字包裹的 JSON。
+- **规则页按安全问题与业务数据集分类展示**（`src/panel/protocol.ts`、`src/panel/status.ts`、`src/client/panel.tsx`）：`PanelRule` 补充静态说明字段 `reason`，`RulesTab` 重构为按安全问题分类的折叠卡片组，标注对应业务数据集，支持分类胶囊筛选、来源筛选、全部展开/折叠与行内中文说明。
+- **交互命名统一**（`src/client/panel.tsx`、`src/client/demo-tab.tsx`、`src/client/index.tsx`、`src/client/topology-view.tsx`、`src/demo/workspace.ts`、`src/demo/manager.ts`、`README.md`）：主面板「演练台」更名为「自动化测试」，对话顶栏「安全」更名为「安全视图」。
+- **对齐全部 6 个安全检查点与流程图排版**（`src/demo/topology.ts`、`src/client/topology-view.tsx`、`src/demo/observer.ts`、`src/client/demo-tab.tsx`、`src/client/session-security-view.tsx`）：拓扑画布拆清 ① 输入 / ② 工具事前 / ③ 单调兜底（`ctx.tools.guard`）/ ④ 结果 / ⑤ 输出 / ⑥ 审批桥（`approval/request`）；`observer.ts` 接入 `approval_asked`/`approval_decided`；7 节点流图上方补充 6 检查点覆盖条并修复桌面端单行等高排列。
+
 ## 1.24.0 — 2026-12-10
 
 **优化演练工作区对话真实感、修复侧边栏列表在临时 Agent 释放后的刷新竞态与跳转按钮无可见反馈问题，并重构「模拟运维智能体与工具结构」视图（同步校准非 OS/容器沙箱口径）。**

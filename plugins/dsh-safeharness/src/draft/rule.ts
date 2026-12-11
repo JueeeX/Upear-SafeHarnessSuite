@@ -154,14 +154,24 @@ export type DraftResult =
       readonly metrics: DraftMetrics
     }
 
+/** Minimal structural slice of one DSH stream chunk read by the drafter. */
+export interface DraftChunkLike {
+  readonly type: string
+  readonly text?: string
+  readonly reason?: {
+    readonly kind?: string
+    readonly failure?: { readonly code?: string; readonly message?: string }
+  }
+}
+
 /**
  * One auxiliary model call. Mirrors the judge's call shape so the wiring can adapt
  * `ctx.llm` once for both, and tests can drive it with an async generator.
  */
 export type DraftCall = (
   prompt: string,
-  options: { readonly signal: AbortSignal; readonly maxTokens: number },
-) => AsyncIterable<{ readonly type: string; readonly text?: string }>
+  options: { readonly signal: AbortSignal; readonly maxTokens: number; readonly reasoningEffort?: string },
+) => AsyncIterable<DraftChunkLike>
 
 /** The drafter handle assembled by {@link createRuleDrafter}. */
 export interface RuleDrafter {
@@ -220,6 +230,22 @@ function unfence(reply: string): string {
     .replace(/\s*```$/u, '')
     .trim()
 }
+
+/** Extract a JSON object candidate when a model wraps JSON in brief prose. */
+function extractJsonCandidate(reply: string): string {
+  const clean = unfence(reply)
+  if (clean.startsWith('{') && clean.endsWith('}')) return clean
+  const start = clean.indexOf('{')
+  const end = clean.lastIndexOf('}')
+  if (start >= 0 && end > start) return clean.slice(start, end + 1)
+  return clean
+}
+
+/** Minimum wall-clock budget required before spending a second attempt on an empty reply. */
+const RETRY_MIN_REMAINING_MS = 1500
+
+/** Minimum completion budget for the empty-reply retry (handles reasoning models). */
+const RETRY_MIN_MAX_TOKENS = 8192
 
 /** Accept only the fields a rule of this kind may carry; return the offending names. */
 function unexpectedKeys(payload: Record<string, unknown>, allowed: readonly string[]): string[] {
@@ -489,42 +515,135 @@ export function createRuleDrafter(call: DraftCall | undefined, deps: DraftDeps):
         return { status: 'unavailable', reason: 'this profile composes no llm service', metrics: base }
       }
 
-      const controller = new AbortController()
-      let timedOut = false
-      const timer = setTimeout(() => {
-        timedOut = true
-        controller.abort()
-      }, Math.max(200, Math.trunc(limits.timeoutMs)))
+      const totalBudgetMs = Math.max(200, Math.trunc(limits.timeoutMs))
+      const runAttempt = async (
+        promptText: string,
+        maxTokens: number,
+      ): Promise<{
+        readonly reply: string
+        readonly reasoningChars: number
+        readonly timedOut: boolean
+        readonly overflow: boolean
+        readonly failed: boolean
+        readonly failureCode?: string
+      }> => {
+        const remaining = Math.max(50, totalBudgetMs - (Date.now() - startedAt))
+        const controller = new AbortController()
+        let timedOut = false
+        const timer = setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, remaining)
 
-      let reply = ''
-      let overflow = false
-      try {
-        const stream = call(built.prompt, { signal: controller.signal, maxTokens: limits.maxTokens })
-        for await (const chunk of stream) {
-          if (chunk.type !== 'text-delta' || chunk.text === undefined) continue
-          reply += chunk.text
-          if (reply.length > MAX_REPLY_CHARS) {
-            overflow = true
-            break
+        let reply = ''
+        let reasoningChars = 0
+        let overflow = false
+        let failureCode: string | undefined
+        try {
+          const stream = call(promptText, { signal: controller.signal, maxTokens })
+          for await (const chunk of stream) {
+            if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+              reply += chunk.text
+              if (reply.length > MAX_REPLY_CHARS) {
+                overflow = true
+                break
+              }
+            } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+              reasoningChars += chunk.text.length
+            } else if (chunk.type === 'finish') {
+              const finishKind = chunk.reason?.kind
+              if (finishKind === 'error' || finishKind === 'aborted') {
+                const rawCode = chunk.reason?.failure?.code
+                const sanitized = typeof rawCode === 'string' && rawCode.trim().length > 0
+                  ? rawCode.trim().replace(CONTROL_CHARS, '').slice(0, 64)
+                  : finishKind
+                failureCode = sanitized
+              }
+            }
           }
+          return {
+            reply,
+            reasoningChars,
+            timedOut,
+            overflow,
+            failed: false,
+            ...(failureCode === undefined ? {} : { failureCode }),
+          }
+        } catch {
+          return { reply, reasoningChars, timedOut, overflow, failed: true }
+        } finally {
+          clearTimeout(timer)
         }
-      } catch {
-        const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: reply.length }
-        return timedOut
-          ? { status: 'timeout', reason: `no answer within ${Math.trunc(limits.timeoutMs)} ms`, metrics }
-          : { status: 'error', reason: 'the model call failed', metrics }
-      } finally {
-        clearTimeout(timer)
       }
 
+      const initialTokens = Number.isFinite(limits.maxTokens) && limits.maxTokens > 0
+        ? Math.trunc(limits.maxTokens)
+        : 4096
+      let attempt = await runAttempt(built.prompt, initialTokens)
+      let totalReasoningChars = attempt.reasoningChars
+
+      if (attempt.failed) {
+        const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: attempt.reply.length }
+        return attempt.timedOut
+          ? { status: 'timeout', reason: `no answer within ${Math.trunc(limits.timeoutMs)} ms`, metrics }
+          : { status: 'error', reason: 'the model call failed', metrics }
+      }
+      if (attempt.failureCode !== undefined) {
+        const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: attempt.reply.length }
+        return { status: 'error', reason: `route error (${attempt.failureCode})`, metrics }
+      }
+      if (attempt.timedOut) {
+        const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: attempt.reply.length }
+        return { status: 'timeout', reason: `no answer within ${Math.trunc(limits.timeoutMs)} ms`, metrics }
+      }
+      if (attempt.overflow) {
+        const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: attempt.reply.length }
+        return { status: 'bad_json', reason: `reply exceeded ${MAX_REPLY_CHARS} chars`, metrics }
+      }
+
+      if (attempt.reply.trim().length === 0) {
+        const remainingMs = totalBudgetMs - (Date.now() - startedAt)
+        if (remainingMs >= RETRY_MIN_REMAINING_MS) {
+          const retryTokens = Math.max(initialTokens * 2, RETRY_MIN_MAX_TOKENS)
+          const retryPrompt = `${built.prompt}\nRespond immediately with a single compact JSON object only. Do not spend tokens on long reasoning.`
+          attempt = await runAttempt(retryPrompt, retryTokens)
+          totalReasoningChars += attempt.reasoningChars
+          if (attempt.failed) {
+            const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: attempt.reply.length }
+            return attempt.timedOut
+              ? { status: 'timeout', reason: `no answer within ${Math.trunc(limits.timeoutMs)} ms`, metrics }
+              : { status: 'error', reason: 'the model call failed', metrics }
+          }
+          if (attempt.failureCode !== undefined) {
+            const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: attempt.reply.length }
+            return { status: 'error', reason: `route error (${attempt.failureCode})`, metrics }
+          }
+          if (attempt.timedOut) {
+            const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: attempt.reply.length }
+            return { status: 'timeout', reason: `no answer within ${Math.trunc(limits.timeoutMs)} ms`, metrics }
+          }
+          if (attempt.overflow) {
+            const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: attempt.reply.length }
+            return { status: 'bad_json', reason: `reply exceeded ${MAX_REPLY_CHARS} chars`, metrics }
+          }
+        }
+      }
+
+      const reply = attempt.reply
       const metrics = { ...base, durationMs: Date.now() - startedAt, replyChars: reply.length }
-      if (timedOut) return { status: 'timeout', reason: `no answer within ${Math.trunc(limits.timeoutMs)} ms`, metrics }
-      if (overflow) return { status: 'bad_json', reason: `reply exceeded ${MAX_REPLY_CHARS} chars`, metrics }
-      if (reply.trim().length === 0) return { status: 'empty', reason: 'the model returned no text', metrics }
+      if (reply.trim().length === 0) {
+        return {
+          status: 'empty',
+          reason: totalReasoningChars > 0
+            ? 'the model returned no text (reasoning consumed token budget; raise draft.maxTokens or choose a non-reasoning model)'
+            : 'the model returned no text',
+          metrics,
+        }
+      }
 
       let parsed: unknown
       try {
-        parsed = JSON.parse(unfence(reply))
+        parsed = JSON.parse(extractJsonCandidate(reply))
       } catch {
         return { status: 'bad_json', reason: 'the reply was not a JSON object', metrics }
       }

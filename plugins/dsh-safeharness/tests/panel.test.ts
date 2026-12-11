@@ -157,6 +157,7 @@ describe('buildPanelPayload', () => {
       category: 'credential_leak',
       origin: 'inform.yaml',
       detail: 'password\\s*=',
+      reason: 'credential assignment',
       hits: 0,
     })
     expect(payload.rulesDetail[1]).toMatchObject({

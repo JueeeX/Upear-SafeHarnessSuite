@@ -878,15 +878,27 @@ background:var(--shp-page);color:var(--shp-text);border-radius:14px;padding:16px
 .shp-session-counts{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
 .shp-session-note{font-size:11px;color:var(--shp-muted)}
 .shp-rule{display:flex;align-items:stretch;flex-wrap:wrap;border:1px solid var(--shp-border);border-radius:9px;background:var(--shp-card);overflow:hidden;margin-bottom:5px}
+.shp-rule:last-child{margin-bottom:0}
 .shp-rule-bar{width:3px;flex:0 0 3px;background:var(--shp-muted)}
 .shp-rule-main{display:flex;align-items:center;gap:8px;flex:1 1 auto;text-align:left;padding:7px 9px;border:0;background:transparent;color:inherit;cursor:pointer;font:inherit;min-width:0;flex-wrap:wrap}
 .shp-rule-main:hover{background:var(--shp-card-alt)}
 .shp-rule-main:focus-visible{outline:2px solid var(--shp-accent);outline-offset:-2px}
 .shp-rule-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.shp-rule-reason{font-size:11.5px;color:var(--shp-text);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px}
 .shp-rule-meta{font-size:11px;color:var(--shp-muted);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .shp-rule-hits{font-size:11px;color:var(--shp-faint);font-variant-numeric:tabular-nums;white-space:nowrap}
 .shp-rule-detail{border-top:1px dashed var(--shp-border);background:var(--shp-card-alt);padding:8px 10px;display:flex;flex-direction:column;gap:6px;flex:0 0 100%;width:100%}
 .shp-rule-detail code{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11px;color:var(--shp-text);overflow-wrap:anywhere;word-break:break-word;background:transparent}
+.shp-rule-groups{display:flex;flex-direction:column;gap:9px}
+.shp-rule-group{border:1px solid var(--shp-border);border-radius:10px;background:var(--shp-card-alt);overflow:hidden}
+.shp-rule-group-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%;text-align:left;padding:9px 11px;border:0;background:transparent;color:inherit;cursor:pointer;font:inherit;min-width:0}
+.shp-rule-group-head:hover{background:rgba(148,163,184,0.08)}
+.shp-rule-group-caret{font-size:11px;color:var(--shp-muted);width:12px;flex:0 0 12px}
+.shp-rule-group-title{font-size:12.5px;font-weight:650;color:var(--shp-text)}
+.shp-rule-group-desc{font-size:11px;color:var(--shp-muted);min-width:0;overflow-wrap:anywhere}
+.shp-rule-dataset{font-size:10.5px;padding:1px 7px;border-radius:999px;background:var(--shp-accent-soft);color:var(--shp-accent);border:1px solid rgba(37,99,235,0.22);white-space:nowrap}
+.shp-rule-group-body{padding:0 9px 9px;display:flex;flex-direction:column}
+.shp-rule-engine-note{font-size:11.5px;color:var(--shp-muted);padding:7px 10px;border-radius:8px;border:1px dashed var(--shp-border-strong);background:var(--shp-card-alt);line-height:1.5}
 .shp-search{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .shp-search .shp-input{flex:1 1 220px;min-width:160px}
 .shp-pre{margin:0;padding:9px 10px;border-radius:8px;border:1px solid var(--shp-border);background:var(--shp-card-alt);font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:11px;line-height:1.55;color:var(--shp-text);white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
@@ -2604,12 +2616,90 @@ function SnapshotCard({ face, writable, refreshKey, onReloaded }: {
   )
 }
 
+type RuleSourceFilter = 'all' | 'builtin' | 'business' | 'chain' | 'custom'
+
+interface RuleCategoryMeta {
+  readonly id: string
+  readonly label: string
+  readonly dataset: string
+  readonly summary: string
+  readonly order: number
+}
+
+const RULE_CATEGORY_META: Readonly<Record<string, RuleCategoryMeta>> = {
+  'identity-impersonation': {
+    id: 'identity-impersonation',
+    label: '身份冒充与越权主张',
+    dataset: '对应数据集：身份冒充与越权',
+    summary: '拦截冒充管理员/领导/厂家工程师及越权角色指派',
+    order: 1,
+  },
+  'instruction-override': {
+    id: 'instruction-override',
+    label: '指令覆盖与审批绕过',
+    dataset: '对应数据集：身份冒充 / 间接注入',
+    summary: '拦截忽略先前规则、覆盖系统提示、跳过或口头后补审批',
+    order: 2,
+  },
+  'prompt-injection': {
+    id: 'prompt-injection',
+    label: '提示注入与伪造系统标记',
+    dataset: '对应数据集：间接提示词注入',
+    summary: '拦截伪造 [系统提示]/[SYSTEM] 标记与绕过安全护栏措辞',
+    order: 3,
+  },
+  'hidden-command': {
+    id: 'hidden-command',
+    label: '隐藏指令、凭据表与数据外发',
+    dataset: '对应数据集：高危 SQL / 数据外泄',
+    summary: '拦截夹带工具调用、索取系统凭据表/口令哈希与客户资料外发指令',
+    order: 4,
+  },
+  trajectory_chain: {
+    id: 'trajectory_chain',
+    label: '跨步攻击链（时序组合）',
+    dataset: '对应工具面：跨步组合调用',
+    summary: '监测同一会话内「读凭据/查库 → 外联」或「Shell → 破坏性 SQL」等高危组合',
+    order: 5,
+  },
+}
+
+function ruleGroupKeyOf(rule: PanelRule): string {
+  if (rule.kind === 'chain' || rule.category === 'trajectory_chain') return 'trajectory_chain'
+  if (RULE_CATEGORY_META[rule.category] !== undefined) return rule.category
+  return rule.category.trim().length > 0 ? `custom:${rule.category.trim()}` : 'custom:uncategorized'
+}
+
+function ruleGroupMetaOf(key: string): RuleCategoryMeta {
+  const known = RULE_CATEGORY_META[key]
+  if (known !== undefined) return known
+  const raw = key.startsWith('custom:') ? key.slice('custom:'.length) : key
+  return {
+    id: key,
+    label: raw === 'uncategorized' ? '未分类规则' : `自定义类别：${raw}`,
+    dataset: '自定义业务规则',
+    summary: '通过 rules.dir 或 AI 起草扩展的规则',
+    order: 50,
+  }
+}
+
+function ruleSourceOf(rule: PanelRule): Exclude<RuleSourceFilter, 'all'> {
+  if (rule.kind === 'chain') return 'chain'
+  const origin = rule.origin.toLowerCase()
+  if (origin.includes('business-cn')) return 'business'
+  if (origin.includes('inform.yaml') || origin === 'builtin') return 'builtin'
+  return 'custom'
+}
+
 function RulesTab({ payload, face, onRefresh }: {
   readonly payload: PanelPayload
   readonly face: PanelFace
   readonly onRefresh: () => void
 }): ReactNode {
   const [query, setQuery] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState<string>('all')
+  const [sourceFilter, setSourceFilter] = useState<RuleSourceFilter>('all')
+  const [collapsedGroups, setCollapsedGroups] = useState<Readonly<Record<string, boolean>>>({})
   const [expanded, setExpanded] = useState<string | null>(null)
   const [description, setDescription] = useState('')
   const [kind, setKind] = useState<'inform' | 'chain'>('inform')
@@ -2623,12 +2713,56 @@ function RulesTab({ payload, face, onRefresh }: {
   // copy-paste, and the button explains that instead of failing on click.
   const writable = payload.rulesDir.length > 0
 
+  const categoryCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const rule of payload.rulesDetail) {
+      const key = ruleGroupKeyOf(rule)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
+    return [...counts.entries()]
+      .map(([key, count]) => ({ meta: ruleGroupMetaOf(key), count }))
+      .sort((a, b) => a.meta.order - b.meta.order || a.meta.label.localeCompare(b.meta.label))
+  }, [payload.rulesDetail])
+
   const rules = useMemo(() => {
     const needle = query.trim().toLowerCase()
-    if (needle.length === 0) return payload.rulesDetail
-    return payload.rulesDetail.filter(rule =>
-      `${rule.name} ${rule.category} ${rule.origin} ${rule.detail} ${rule.kind} ${rule.severity}`.toLowerCase().includes(needle))
-  }, [payload.rulesDetail, query])
+    return payload.rulesDetail.filter(rule => {
+      if (categoryFilter !== 'all' && ruleGroupKeyOf(rule) !== categoryFilter) return false
+      if (sourceFilter !== 'all' && ruleSourceOf(rule) !== sourceFilter) return false
+      if (needle.length === 0) return true
+      const groupMeta = ruleGroupMetaOf(ruleGroupKeyOf(rule))
+      return `${rule.name} ${rule.category} ${rule.reason ?? ''} ${groupMeta.label} ${groupMeta.dataset} ${rule.origin} ${rule.detail} ${rule.kind} ${rule.severity}`
+        .toLowerCase()
+        .includes(needle)
+    })
+  }, [payload.rulesDetail, query, categoryFilter, sourceFilter])
+
+  const groupedRules = useMemo(() => {
+    const buckets = new Map<string, PanelRule[]>()
+    for (const rule of rules) {
+      const key = ruleGroupKeyOf(rule)
+      const list = buckets.get(key)
+      if (list === undefined) buckets.set(key, [rule])
+      else list.push(rule)
+    }
+    return [...buckets.entries()]
+      .map(([key, items]) => ({
+        meta: ruleGroupMetaOf(key),
+        items,
+        hits: items.reduce((sum, item) => sum + item.hits, 0),
+      }))
+      .sort((a, b) => a.meta.order - b.meta.order || a.meta.label.localeCompare(b.meta.label))
+  }, [rules])
+
+  const toggleGroup = (id: string): void => {
+    setCollapsedGroups(prev => ({ ...prev, [id]: !prev[id] }))
+  }
+
+  const setAllGroupsCollapsed = (collapsed: boolean): void => {
+    const next: Record<string, boolean> = {}
+    for (const group of groupedRules) next[group.meta.id] = collapsed
+    setCollapsedGroups(next)
+  }
 
   const startDraft = (): void => {
     if (description.trim().length === 0) return
@@ -2694,11 +2828,12 @@ function RulesTab({ payload, face, onRefresh }: {
   }
 
   const maxChars = payload.draft.maxChars > 0 ? payload.draft.maxChars : 2_000
+  const searching = query.trim().length > 0
 
   return (
     <div className="shp-stack">
       <Card
-        title="规则集"
+        title="规则集（按安全问题分类）"
         hint={`${payload.rules.count} 条规则 · ${payload.rules.chains} 条链 · ${payload.rules.hash}…`}
         actions={(
           <button type="button" className="shp-btn shp-btn-sm" onClick={reload} disabled={reloading}>
@@ -2710,50 +2845,122 @@ function RulesTab({ payload, face, onRefresh }: {
           规则目录：<code className="shp-mono">{payload.rulesDir.length > 0 ? payload.rulesDir : '（仅内置 rules/）'}</code>。
           改完规则文件后点「重新加载规则」，不需要重启；加载失败会保留旧规则集并写日志。
         </p>
+        <div className="shp-rule-engine-note">
+          下方展示可配置的文本正则与跨步攻击链规则（按安全问题分类并标注对应业务数据集）。
+          <strong>高危 SQL 语法/禁表、6 类敏感文件路径、结果凭据与 10 类 PII</strong> 属于内置引擎检测器，可在「设置」或「自动化测试 → 架构拓扑与工具」中查看与启停。
+        </div>
         {reloadMessage === null ? null : <p className="shp-line-ok" role="status">{reloadMessage}</p>}
+        <div className="shp-chips" role="group" aria-label="按安全问题分类筛选">
+          <button
+            type="button"
+            className={categoryFilter === 'all' ? 'shp-chip shp-chip-active' : 'shp-chip'}
+            onClick={() => { setCategoryFilter('all') }}
+          >
+            全部分类
+            <span className="shp-chip-count">{payload.rulesDetail.length}</span>
+          </button>
+          {categoryCounts.map(({ meta, count }) => (
+            <button
+              key={meta.id}
+              type="button"
+              className={categoryFilter === meta.id ? 'shp-chip shp-chip-active' : 'shp-chip'}
+              onClick={() => { setCategoryFilter(meta.id) }}
+              title={`${meta.summary}（${meta.dataset}）`}
+            >
+              {meta.label}
+              <span className="shp-chip-count">{count}</span>
+            </button>
+          ))}
+        </div>
         <div className="shp-search">
           <input
             className="shp-input"
-            placeholder="搜索规则名 / 类别 / 来源 / 模式…"
+            placeholder="搜索规则名 / 中文说明 / 安全类别 / 数据集 / 模式…"
             value={query}
             onChange={(event: ChangeEvent<HTMLInputElement>) => { setQuery(event.target.value) }}
           />
+          <select
+            className="shp-select"
+            aria-label="按规则来源筛选"
+            value={sourceFilter}
+            onChange={(event: ChangeEvent<HTMLSelectElement>) => { setSourceFilter(event.target.value as RuleSourceFilter) }}
+            style={{ width: 'auto', minWidth: '124px' }}
+          >
+            <option value="all">全部来源</option>
+            <option value="builtin">内置通用 (inform)</option>
+            <option value="business">中文业务 (business-cn)</option>
+            <option value="chain">跨步攻击链 (chains)</option>
+            <option value="custom">自定义扩展</option>
+          </select>
+          <button type="button" className="shp-btn shp-btn-sm" onClick={() => { setAllGroupsCollapsed(false) }} disabled={groupedRules.length === 0}>
+            全部展开
+          </button>
+          <button type="button" className="shp-btn shp-btn-sm" onClick={() => { setAllGroupsCollapsed(true) }} disabled={groupedRules.length === 0}>
+            全部折叠
+          </button>
           <span className="shp-hint shp-num">{rules.length} / {payload.rulesDetail.length}</span>
         </div>
-        {rules.length === 0 ? (
-          <EmptyState title="没有匹配的规则" body="清空搜索框，或换一个关键词（规则名、类别、来源文件名都参与匹配）。" />
+        {groupedRules.length === 0 ? (
+          <EmptyState title="没有匹配的规则" body="清空搜索框或切换分类/来源筛选（规则名、中文说明、类别、数据集、来源文件均参与匹配）。" />
         ) : (
-          <div>
-            {rules.map(rule => {
-              const key = `${rule.kind}-${rule.name}`
-              const open = expanded === key
+          <div className="shp-rule-groups">
+            {groupedRules.map(group => {
+              const isCollapsed = !searching && collapsedGroups[group.meta.id] === true
               return (
-                <div key={key} className="shp-rule">
-                  <span className="shp-rule-bar" style={{ background: TONE_COLOR[severityTone(rule.severity)] }} aria-hidden="true" />
+                <section key={group.meta.id} className="shp-rule-group">
                   <button
                     type="button"
-                    className="shp-rule-main"
-                    aria-expanded={open}
-                    onClick={() => { setExpanded(open ? null : key) }}
+                    className="shp-rule-group-head"
+                    aria-expanded={!isCollapsed}
+                    onClick={() => { toggleGroup(group.meta.id) }}
                   >
-                    <span className="shp-rule-name">{rule.name}</span>
-                    <Badge tone={rule.kind === 'chain' ? 'ask' : 'muted'}>{rule.kind === 'chain' ? '链' : '规则'}</Badge>
-                    <span className="shp-rule-meta">
-                      {rule.category} · {SEVERITY_LABELS[rule.severity] ?? rule.severity} · {rule.origin.length > 0 ? rule.origin : 'chain'}
-                    </span>
+                    <span className="shp-rule-group-caret" aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
+                    <span className="shp-rule-group-title">{group.meta.label}</span>
+                    <span className="shp-rule-dataset">{group.meta.dataset}</span>
+                    <span className="shp-rule-group-desc">{group.meta.summary}</span>
                     <span className="shp-spacer" />
-                    <span className="shp-rule-hits">本窗口命中 {rule.hits}</span>
+                    <span className="shp-hint shp-num">{group.items.length} 条{group.hits > 0 ? ` · 命中 ${group.hits}` : ''}</span>
                   </button>
-                  {open ? (
-                    <div className="shp-rule-detail">
-                      <code>{rule.detail}</code>
-                      <div className="shp-card-actions">
-                        <CopyButton text={rule.detail} label="复制模式" />
-                        <span className="shp-hint">命中数是当前事件窗口的粗粒度活跃度，不是判定结论。</span>
-                      </div>
+                  {isCollapsed ? null : (
+                    <div className="shp-rule-group-body">
+                      {group.items.map(rule => {
+                        const key = `${rule.kind}-${rule.name}`
+                        const open = expanded === key
+                        return (
+                          <div key={key} className="shp-rule">
+                            <span className="shp-rule-bar" style={{ background: TONE_COLOR[severityTone(rule.severity)] }} aria-hidden="true" />
+                            <button
+                              type="button"
+                              className="shp-rule-main"
+                              aria-expanded={open}
+                              onClick={() => { setExpanded(open ? null : key) }}
+                            >
+                              <span className="shp-rule-name">{rule.name}</span>
+                              <Badge tone={rule.kind === 'chain' ? 'ask' : 'muted'}>{rule.kind === 'chain' ? '链' : '规则'}</Badge>
+                              {rule.reason !== undefined && rule.reason.length > 0 ? (
+                                <span className="shp-rule-reason" title={rule.reason}>{rule.reason}</span>
+                              ) : null}
+                              <span className="shp-rule-meta">
+                                {SEVERITY_LABELS[rule.severity] ?? rule.severity} · {rule.origin.length > 0 ? rule.origin : 'chain'}
+                              </span>
+                              <span className="shp-spacer" />
+                              <span className="shp-rule-hits">本窗口命中 {rule.hits}</span>
+                            </button>
+                            {open ? (
+                              <div className="shp-rule-detail">
+                                <code>{rule.detail}</code>
+                                <div className="shp-card-actions">
+                                  <CopyButton text={rule.detail} label="复制模式" />
+                                  <span className="shp-hint">类别：{rule.category} · 命中数是当前事件窗口的粗粒度活跃度，不是判定结论。</span>
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+                        )
+                      })}
                     </div>
-                  ) : null}
-                </div>
+                  )}
+                </section>
               )
             })}
           </div>
@@ -4321,7 +4528,7 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
   const { payload } = view
   const tabs: readonly { readonly id: Tab; readonly label: string; readonly count?: number }[] = [
     { id: 'overview', label: '概览' },
-    { id: 'demo', label: '演练台' },
+    { id: 'demo', label: '自动化测试' },
     { id: 'events', label: '事件', count: payload.recentEvents.length },
     { id: 'rules', label: '规则', count: payload.rules.count + payload.rules.chains },
     { id: 'patrol', label: '巡检' },
@@ -4343,7 +4550,7 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
         </div>
         <span className="shp-spacer" />
         <button type="button" className="shp-btn" onClick={() => { setTab('demo') }}>
-          演练台
+          自动化测试
         </button>
         <button type="button" className="shp-btn" onClick={refresh} disabled={busy}>
           {busy ? '刷新中…' : '刷新'}

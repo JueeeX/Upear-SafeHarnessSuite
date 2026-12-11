@@ -331,7 +331,7 @@ interface ClientWorkspacesLike {
 
 function tabLabelsFor(view: ConversationTargetView): readonly string[] {
   if (view === 'trajectory') return ['轨迹', 'trajectory']
-  if (view === 'safeharness') return ['安全', 'safeharness']
+  if (view === 'safeharness') return ['安全视图', '安全', 'safeharness']
   return ['对话', 'chat']
 }
 
@@ -524,13 +524,13 @@ export function apply(ctx: ClientContextLike): void {
     locale: 'safeHarness',
   }, ({ view, close }) => (view === 'page' ? <SafeHarnessPanel {...(close === undefined ? face : makeFace(close))} /> : null)))
 
-  // Native 3rd conversation tab (`对话 | 轨迹 | 安全`, 1.23.0), using the exact same
+  // Native 3rd conversation tab (`对话 | 轨迹 | 安全视图`, 1.23.0), using the exact same
   // session-scoped `conversation.view` slot as built-in `dsh-client-ui-trajectory`.
   ctx.slots.inject(CONVERSATION_VIEW_SLOT, () => ctx.slots.register<SessionSecurityViewProps>({
     name: CONVERSATION_VIEW_SLOT,
     id: ROW_ID,
     order: 20,
-    label: () => '安全',
+    label: () => '安全视图',
     inject: (sessionId): SessionSecurityViewProps => ({
       sessionId: typeof sessionId === 'string' ? sessionId : '',
       loadTrace: loadSessionTrace,

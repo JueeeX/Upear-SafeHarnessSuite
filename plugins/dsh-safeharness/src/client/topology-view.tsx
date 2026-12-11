@@ -212,7 +212,7 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
               {loading ? '刷新中…' : '刷新拓扑'}
             </button>
             <button type="button" className="shp-btn shp-btn-sm" onClick={onOpenDemoRun}>
-              返回演练执行
+              返回测试执行
             </button>
           </div>
         </div>
@@ -263,7 +263,7 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
 
             <div className="shp-tp-box shp-tp-box-guard">
               <div className="shp-tp-box-head">
-                <span className="shp-tp-kicker">防线 ① · 输入筛查</span>
+                <span className="shp-tp-kicker">检查点 ① · 输入防线</span>
                 <span className={`shp-tp-pill ${modeTone(g.inputMode)}`}>{g.inputMode}</span>
               </div>
               <div className="shp-tp-box-title">规范化 + 提示注入检测</div>
@@ -330,7 +330,7 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
               <div className="shp-tp-mod">
                 <span className="shp-tp-mod-k">可观测落点</span>
                 <span className="shp-tp-mini">
-                  对话页签：<strong>对话 / 轨迹 / 安全</strong>
+                  对话页签：<strong>对话 / 轨迹 / 安全视图</strong>
                 </span>
                 <span className="shp-tp-mini" title={snapshot.ledgerPath}>
                   账本：<code>{shortPath(snapshot.ledgerPath || 'ledger.ndjson')}</code>
@@ -343,20 +343,41 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
             ) : null}
           </div>
 
-          {/* Row 3: Dual Tool/Result Guard Fence */}
+          {/* Row 3: Six-checkpoint Guard Fence (② Pre-Execute, ③ Monotonic Guard, ⑥ Approval, ④ Result, ⑤ Output) */}
           <div className="shp-tp-fence-strip">
             <div className="shp-tp-fence-item">
-              <span className="shp-tp-fence-dir">↓ 防线 ② 工具事前</span>
+              <span className="shp-tp-fence-dir">↓ 检查点 ② 工具事前</span>
               <span className={`shp-tp-pill ${modeTone(g.toolsMode)}`}>{g.toolsMode}</span>
               <span className="shp-tp-mini">
-                SQL <code>{g.sqlScan}</code>（禁表 {g.deniedSqlTables}）· 路径 <code>{g.sensitivePathScan}</code> · 形状 {g.argSchemaCount} · 链 {g.chainCount}
+                <code>tools/pre-execute</code> · SQL <code>{g.sqlScan}</code>（禁表 {g.deniedSqlTables}）· 路径 <code>{g.sensitivePathScan}</code> · 形状 {g.argSchemaCount} · 链 {g.chainCount}
               </span>
             </div>
             <div className="shp-tp-fence-item">
-              <span className="shp-tp-fence-dir">↑ 防线 ③ 结果与输出</span>
-              <span className={`shp-tp-pill ${modeTone(g.resultsMode)}`}>{g.resultsMode} / {g.outputMode}</span>
+              <span className="shp-tp-fence-dir">↓ 检查点 ③ 单调兜底</span>
+              <span className={`shp-tp-pill ${modeTone(g.toolsMode)}`}>{g.toolsMode === 'enforce' ? '不可逆拒绝' : g.toolsMode}</span>
               <span className="shp-tp-mini">
-                阻断项：<code>{g.blockOn.join(', ') || '无'}</code> · 判官 {j.resultMode} / {j.outputScope}
+                <code>ctx.tools.guard</code> · 同步内联兜底（禁用工具/参数上限），后续插件无法改回放行
+              </span>
+            </div>
+            <div className="shp-tp-fence-item">
+              <span className="shp-tp-fence-dir">↑ 检查点 ④ 结果守卫</span>
+              <span className={`shp-tp-pill ${modeTone(g.resultsMode)}`}>{g.resultsMode}</span>
+              <span className="shp-tp-mini">
+                <code>tools/post-execute</code> · 阻断项：<code>{g.blockOn.join(', ') || '无'}</code> · 判官 <code>{j.resultMode}</code>
+              </span>
+            </div>
+            <div className="shp-tp-fence-item">
+              <span className="shp-tp-fence-dir">↑ 检查点 ⑤ 输出复查</span>
+              <span className={`shp-tp-pill ${modeTone(g.outputMode)}`}>{g.outputMode}</span>
+              <span className="shp-tp-mini">
+                <code>llm/stream</code> · 流式凭据脱敏 / 缓冲替换 · 判官 <code>{j.outputScope}</code>
+              </span>
+            </div>
+            <div className="shp-tp-fence-item">
+              <span className="shp-tp-fence-dir">⇄ 检查点 ⑥ 审批桥</span>
+              <span className={`shp-tp-pill ${modeTone(g.approvalMode === 'policy' ? 'enforce' : 'warn')}`}>{g.approvalMode ?? 'delegate'}</span>
+              <span className="shp-tp-mini">
+                <code>approval/request</code> · 一次性授权 <code>allowOnce</code> / 复用拒绝 / 委托人工并写入对账审计对
               </span>
             </div>
           </div>
@@ -699,12 +720,13 @@ export const TOPOLOGY_VIEW_CSS = `
 .shp-tp-tool-reserved{border-color:#fcd34d;color:#92400e}
 .shp-tp-tool-selected{outline:2px solid #2563eb;outline-offset:1px;opacity:1}
 .shp-tp-tool-meta{font-size:9.5px;color:#475569;text-decoration:none}
-.shp-tp-chains{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:8px}
-.shp-tp-chain-card{border:1px solid var(--shp-border,#e2e8f0);border-radius:8px;padding:8px 10px;background:var(--shp-card-alt,#f8fafc);display:flex;flex-direction:column;gap:5px}
-.shp-tp-chain-top{display:flex;align-items:center;justify-content:space-between;font-size:12px}
-.shp-tp-chain-edge{display:flex;align-items:center;flex-wrap:wrap;gap:5px;font-size:11px}
-.shp-tp-ep{background:var(--shp-card,#fff);border:1px solid var(--shp-border,#cbd5e1);border-radius:5px;padding:1px 6px}
-.shp-tp-edge-line{color:#dc2626;font-size:10.5px;font-weight:600}
+.shp-tp-chains{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px;margin-top:8px}
+.shp-tp-chain-card{border:1px solid var(--shp-border,#e2e8f0);border-radius:8px;padding:9px 10px;background:var(--shp-card-alt,#f8fafc);display:flex;flex-direction:column;gap:6px;min-width:0;overflow:hidden}
+.shp-tp-chain-top{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;min-width:0}
+.shp-tp-chain-top code{min-width:0;overflow-wrap:anywhere;word-break:break-word}
+.shp-tp-chain-edge{display:flex;flex-direction:column;align-items:stretch;gap:4px;font-size:11px;min-width:0}
+.shp-tp-ep{display:block;max-width:100%;box-sizing:border-box;background:var(--shp-card,#fff);border:1px solid var(--shp-border,#cbd5e1);border-radius:5px;padding:4px 7px;font-size:10.5px;line-height:1.4;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
+.shp-tp-edge-line{color:#dc2626;font-size:10.5px;font-weight:600;align-self:flex-start}
 .shp-tp-badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}
 .shp-tp-badge-sim{background:#dcfce7;color:#166534}
 .shp-tp-badge-host{background:#e0e7ff;color:#3730a3}

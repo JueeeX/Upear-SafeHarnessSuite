@@ -129,6 +129,16 @@ export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode 
               </div>
             ) : null}
 
+            <div className="shp-sv-cp-bar" aria-label="六个安全检查点覆盖映射">
+              <strong>6 检查点：</strong>
+              <span>① 输入 <code>agent/pre-step</code></span>
+              <span>② 工具事前 <code>tools/pre-execute</code></span>
+              <span>③ 单调兜底 <code>ctx.tools.guard</code></span>
+              <span>④ 结果 <code>tools/post-execute</code></span>
+              <span>⑤ 输出 <code>llm/stream</code></span>
+              <span>⑥ 审批 <code>approval/request</code></span>
+            </div>
+
             <div className="shp-sv-flow">
               {trace.nodes.map((node, idx) => (
                 <div key={node.id} className="shp-sv-slot">
@@ -202,6 +212,8 @@ const SESSION_SECURITY_CSS = `
 .shp-sv-chip-info{background:#dbeafe;color:#1d4ed8}
 .shp-sv-demo-meta{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;background:rgba(148,163,184,0.1);font-size:12px}
 .shp-sv-baseline{flex-basis:100%;color:var(--dsw-alias-label-secondary,#475569)}
+.shp-sv-cp-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 9px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,#e2e8f0);background:rgba(148,163,184,0.07);font-size:11px;color:var(--dsw-alias-label-secondary,#475569)}
+.shp-sv-cp-bar code{font-size:10px}
 .shp-sv-flow{display:flex;align-items:stretch;gap:4px;overflow-x:auto;padding:4px 0}
 .shp-sv-slot{display:flex;align-items:center;gap:4px;flex:1 0 132px}
 .shp-sv-node{flex:1;height:100%;box-sizing:border-box;border:1px solid var(--dsw-alias-border-l2,#cbd5e1);border-radius:9px;padding:8px 9px;display:flex;flex-direction:column;gap:3px;font-size:11.5px}

@@ -175,11 +175,11 @@ describe.skipIf(!built)('lib/client.js', () => {
     expect(row.options.locale).toBe('safeHarness')
     expect(typeof row.component).toBe('function')
 
-    // Native 3rd conversation tab (`对话 | 轨迹 | 安全`, 1.23.0).
+    // Native 3rd conversation tab (`对话 | 轨迹 | 安全视图`, 1.23.0).
     expect(convView.options.name).toBe('conversation.view')
     expect(convView.options.id).toBe('safeharness')
     expect(convView.options.order).toBe(20)
-    expect(convView.options.label?.()).toBe('安全')
+    expect(convView.options.label?.()).toBe('安全视图')
     expect(typeof convView.component).toBe('function')
 
     // The head control that opens the manual: a list entry, so it needs an id.

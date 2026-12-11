@@ -101,6 +101,7 @@ export interface DemoTopologySnapshot {
     readonly resultsMode: string
     readonly blockOn: readonly string[]
     readonly outputMode: string
+    readonly approvalMode?: string
   }
   readonly counts: {
     readonly sandboxBuiltin: number
@@ -381,6 +382,7 @@ export function buildTopologySnapshot(input: {
       resultsMode: config.results.mode,
       blockOn: [...config.results.blockOn],
       outputMode: config.output.mode,
+      approvalMode: config.approval.mode,
     },
     counts: {
       sandboxBuiltin: BUILTIN_SANDBOX_TOOLS.length,

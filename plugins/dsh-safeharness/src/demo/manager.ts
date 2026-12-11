@@ -444,7 +444,7 @@ export function formatSnapshotText(snapshot: DemoRunSnapshot): string {
     lines.push(`已生成 ${snapshot.workspace.savedCount} 条对话至工作区「${snapshot.workspace.title}」（${snapshot.workspace.path}）。`)
   }
   lines.push('')
-  lines.push('提示：打开「插件 → @upear/dsh-safeharness → 演练台」可查看实时 7 节点 Agent Loop 流程图、架构拓扑与工具清单，并跳转对应对话或原生轨迹。')
+  lines.push('提示：打开「插件 → @upear/dsh-safeharness → 自动化测试」可查看实时 7 节点 Agent Loop 流程图、架构拓扑与工具清单，并跳转对应对话或原生轨迹。')
   return lines.join('\n')
 }
 

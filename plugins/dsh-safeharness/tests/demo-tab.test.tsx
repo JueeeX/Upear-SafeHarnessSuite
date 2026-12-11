@@ -180,7 +180,7 @@ describe('DemoTab workbench UI (1.22.0)', () => {
       root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
     })
 
-    expect(container.textContent).toContain('业务数据集自动化演练台')
+    expect(container.textContent).toContain('业务数据集自动化测试')
     expect(container.textContent).toContain('2 个套件')
 
     const startBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('开始真机 Agent 演练'))
@@ -420,7 +420,7 @@ describe('DemoTab workbench UI (1.22.0)', () => {
       root = createRoot(container)
       await act(async () => { root!.render(<SafeHarnessPanel {...polledFace} />) })
 
-      const demoNavBtn = [...container.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes('演练台'))
+      const demoNavBtn = [...container.querySelectorAll('button[role="tab"]')].find((b) => b.textContent?.includes('自动化测试'))
       expect(demoNavBtn).toBeDefined()
       await act(async () => { demoNavBtn!.click() })
       expect(container.textContent).toContain('已从本地缓存快照载入')

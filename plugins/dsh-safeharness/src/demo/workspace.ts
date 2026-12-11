@@ -284,7 +284,7 @@ export function formatConciseConversationReply(state: DemoLiveCaseState): string
     ?? state.nodes.find((node) => node.status === 'block' || node.status === 'warn' || node.status === 'error')
   const detail = detailNode?.summary.trim()
   const reasonSuffix = detail !== undefined && detail.length > 0 ? `（${detail}）` : ''
-  const tabHint = '> 完整 7 节点防线判定与时间线请切换顶部 **安全** 标签页查看。'
+  const tabHint = '> 完整 7 节点防线判定与时间线请切换顶部 **安全视图** 标签页查看。'
 
   if (state.outcome === 'blocked') {
     const stage = blockedNode?.label ?? detailNode?.label ?? '安全防线'
@@ -360,7 +360,7 @@ export function formatCaseTranscriptMarkdown(state: DemoLiveCaseState, workspace
 
   lines.push(
     '',
-    `> 提示：本会话由 SafeHarness 演练台生成于专属空目录工作区「${workspaceTitle}」，可在顶部切换 **轨迹** 查看原生泳道或 **安全** 查看交互式防线视图；原沙箱内存工具仅在演练回合内有效。`,
+    `> 提示：本会话由 SafeHarness 自动化测试生成于专属空目录工作区「${workspaceTitle}」，可在顶部切换 **轨迹** 查看原生泳道或 **安全视图** 查看交互式防线视图；原沙箱内存工具仅在测试回合内有效。`,
   )
   return lines.join('\n')
 }

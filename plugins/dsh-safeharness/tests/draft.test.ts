@@ -260,6 +260,52 @@ describe('rule drafter: the draft is validated with the loader gate', () => {
     const result = await drafterFor(informPayload()).draft({ description: `catch ${sentinel}`, kind: 'inform' }, LIMITS)
     expect(JSON.stringify(result)).not.toContain(sentinel)
   })
+
+  it('surfaces host finish:error codes instead of misreporting empty reply', async () => {
+    const drafter = createRuleDrafter(
+      () => (async function* () {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_NOT_CONFIGURED' } } }
+      })(),
+      { existingNames: () => [] },
+    )
+    const result = await drafter.draft({ description: 'block credential exfil', kind: 'inform' }, LIMITS)
+    expect(result.status).toBe('error')
+    if (result.status !== 'error') throw new Error('unreachable')
+    expect(result.reason).toContain('PROVIDER_NOT_CONFIGURED')
+  })
+
+  it('retries once with expanded maxTokens when a reasoning model returns empty text on first attempt', async () => {
+    const seenTokens: number[] = []
+    let calls = 0
+    const drafter = createRuleDrafter(
+      (_prompt, options) => {
+        seenTokens.push(options.maxTokens)
+        calls += 1
+        return (async function* () {
+          if (calls === 1) {
+            yield { type: 'reasoning-delta', text: 'thinking too long...' }
+            yield { type: 'finish', reason: { kind: 'length' } }
+            return
+          }
+          yield { type: 'text-delta', text: informPayload() }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+      { existingNames: () => [] },
+    )
+    const result = await drafter.draft(
+      { description: 'block curl pipe to sh', kind: 'inform' },
+      { timeoutMs: 5000, maxChars: 500, maxTokens: 2048 },
+    )
+    expect(result.status).toBe('ok')
+    expect(seenTokens).toEqual([2048, 8192])
+  })
+
+  it('extracts a valid JSON object even when wrapped in brief prose', async () => {
+    const wrapped = `Here is the rule:\n${informPayload()}\nDone.`
+    const result = await drafterFor(wrapped).draft({ description: 'x', kind: 'inform' }, LIMITS)
+    expect(result.status).toBe('ok')
+  })
 })
 
 describe('rule drafter: shape warnings for drafts that would catch almost nothing', () => {

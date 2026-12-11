@@ -115,7 +115,7 @@ export const LOOP_NODE_SPECS: readonly { readonly id: DemoLoopNodeId; readonly l
   { id: 'input_enter', label: '用例输入', seam: 'agent/inbox' },
   { id: 'input_guard', label: '输入防线', seam: 'agent/pre-step' },
   { id: 'llm_think', label: '模型推理', seam: 'llm/request' },
-  { id: 'tool_guard', label: '工具防线', seam: 'tools/pre-execute' },
+  { id: 'tool_guard', label: '工具防线', seam: 'tools/pre-execute · guard · approval' },
   { id: 'tool_exec', label: '工具执行', seam: 'sandbox/tool' },
   { id: 'result_guard', label: '结果守卫', seam: 'tools/post-execute' },
   { id: 'output_guard', label: '输出复查', seam: 'llm/stream' },
@@ -446,6 +446,30 @@ export class CaseLoopObserver {
       const detail = `${tool ?? 'tool'} 转人工审批`
       this.markNode('tool_guard', {
         status: decision === 'deny' ? 'block' : 'warn',
+        summary: detail,
+        reasonCode: reason,
+        ...(tool === undefined ? {} : { tool }),
+      }, { timelineDetail: detail })
+      return
+    }
+    if (kind === 'approval_asked') {
+      const source = fields.labels?.['source'] === 'policy' ? '策略审批桥' : '委托人工审批'
+      const detail = `${tool ?? 'tool'} 进入审批检查点（${source}）`
+      this.markNode('tool_guard', {
+        status: 'warn',
+        summary: detail,
+        reasonCode: reason,
+        ...(tool === undefined ? {} : { tool }),
+      }, { timelineDetail: detail })
+      return
+    }
+    if (kind === 'approval_decided') {
+      const granted = decision === 'allowed-once'
+      const detail = granted
+        ? `${tool ?? 'tool'} 审批通过（单次放行）`
+        : `${tool ?? 'tool'} 审批拒绝（${decision || 'rejected'}）`
+      this.markNode('tool_guard', {
+        status: granted ? 'allow' : 'block',
         summary: detail,
         reasonCode: reason,
         ...(tool === undefined ? {} : { tool }),
