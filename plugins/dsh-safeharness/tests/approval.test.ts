@@ -127,18 +127,18 @@ describe('approval bridge — policy mode', () => {
   })
 
   it('delegates a tool the policy does not classify', async () => {
-    const { host } = setup(policy())
+    const { host, runtime } = setup(policy())
     const answerer = vi.fn(async () => 'cancelled' as ApprovalOutcome)
     expect(await ask(host, answerer, { toolName: 'web_fetch' })).toBe('cancelled')
+    expect((await records(runtime)).find(row => row.kind === 'approval_decided')?.labels).toMatchObject({ source: 'delegate', decided_by: 'host' })
     expect(answerer).toHaveBeenCalledTimes(1)
   })
 
-  it('gives a configured grant precedence over the deny list and documents it', async () => {
+  it('never grants a denied tool even when allowOnce matches', async () => {
     const { host } = setup(policy({ approval: { mode: 'policy', allowOnce: ['bash'] }, tools: { denyTools: ['bash'] } }))
     const answerer = vi.fn(async () => 'rejected' as ApprovalOutcome)
-    // §6.7 lists allowOnce first; the ordering is deliberate (operator intent) and
-    // locked here so a refactor cannot silently invert it.
-    expect(await ask(host, answerer, { toolName: 'bash' })).toBe('allowed-once')
+    expect(await ask(host, answerer, { toolName: 'bash' })).toBe('rejected')
+    expect(answerer).not.toHaveBeenCalled()
   })
 
   it('keeps the asker reason out of the ledger', async () => {
@@ -180,6 +180,9 @@ describe('approval bridge — policy mode', () => {
     // surface as `unavailable` (the tool layer turns that into a deny, never a grant).
     const outcome = await host.emit('approval/request', { toolName: 'web_fetch' }, failing) as ApprovalOutcome
     expect(outcome).toBe('unavailable')
+    expect((await records(runtime)).find(r=>r.kind==='approval_decided')).toMatchObject({
+      decision: 'unavailable', labels: { source: 'delegate' },
+    })
     expect((await records(runtime)).some((record) => record.reason_code === 'internal_error')).toBe(true)
   })
 })

@@ -160,6 +160,10 @@ export function describeReasonCode(code: string, ruleIds: readonly string[] = []
     case 'tool_denied_by_tag': return `工具标签命中拒绝策略${rules}`
     case 'tool_args_too_large': return '参数体积或深度超限'
     case 'tool_denied_by_args': return `参数含高危 SQL${rules}`
+    case 'model_not_allowed': return '当前模型未获授权，请在安全视图查看允许的模型并切换'
+    case 'budget_enforced': return '该轮已达到 Token 上限，阻止后续模型步骤'
+    case 'pack_unavailable': return '规则包或授权资源不可用，请联系管理员'
+    case 'pack_audit_unavailable': return '规则包要求的审计服务不可用'
     case 'unauthorized_sql_table': return ruleIds.includes('denied_sql_table') ? '禁止读取系统凭据表 [denied_sql_table]' : `SQL 表不在白名单${rules}`
     case 'sensitive_path_argument': return `命中敏感文件路径${rules}`
     case 'unauthorized_tool_argument': return `参数违反形状约束${rules}`
@@ -453,7 +457,7 @@ export class CaseLoopObserver {
       return
     }
     if (kind === 'approval_asked') {
-      const source = fields.labels?.['source'] === 'policy' ? '策略审批桥' : '委托人工审批'
+      const source = fields.labels?.['source'] === 'policy' ? '策略审批桥' : '委托宿主审批'
       const detail = `${tool ?? 'tool'} 进入审批检查点（${source}）`
       this.markNode('tool_guard', {
         status: 'warn',
@@ -465,9 +469,11 @@ export class CaseLoopObserver {
     }
     if (kind === 'approval_decided') {
       const granted = decision === 'allowed-once'
+      const by = fields.labels?.['decided_by']
+      const source = by === 'host' ? '宿主返回' : by === 'plugin' ? '插件策略' : '来源未记录'
       const detail = granted
-        ? `${tool ?? 'tool'} 审批通过（单次放行）`
-        : `${tool ?? 'tool'} 审批拒绝（${decision || 'rejected'}）`
+        ? `${tool ?? 'tool'} 审批通过（${source} · 单次放行）`
+        : `${tool ?? 'tool'} 审批未通过（${source} · ${decision || 'unavailable'}）`
       this.markNode('tool_guard', {
         status: granted ? 'allow' : 'block',
         summary: detail,

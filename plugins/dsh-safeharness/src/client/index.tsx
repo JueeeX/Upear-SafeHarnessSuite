@@ -139,12 +139,13 @@ export interface ClientContextLike {
 
 /** What the registration injects into the component. */
 export interface PanelFace {
+  readonly packs?: import('../packs/types.js').PackCall
   /** Read one fresh payload from the Host. */
   readonly load: () => Promise<PanelPayload>
   /** Run one patrol on the Host (POST; the Host enforces single-flight + cooldown). */
   readonly patrol: () => Promise<PanelPatrolReport>
   /** Ask the drafting route for one candidate rule (never applied). */
-  readonly draft: (input: { readonly description: string; readonly kind: 'inform' | 'chain' }) => Promise<PanelDraftValue>
+  readonly draft: (input: { readonly session?: string; readonly description: string; readonly kind: 'inform' | 'chain' }) => Promise<PanelDraftValue>
   /** Arm/disarm the optional patrol timer. */
   readonly schedule: (input: { readonly enabled: boolean; readonly intervalMinutes: number | null }) => Promise<PanelSchedule>
   /** Re-read the rule directory without restarting the host. */
@@ -514,7 +515,9 @@ export function apply(ctx: ClientContextLike): void {
   const loadSessionTrace = async (sessionId: string): Promise<DemoSessionTraceValue> =>
     (await call(PANEL_DEMO_ENDPOINT, { op: 'session-trace', sessionId })) as DemoSessionTraceValue
 
+  const packs: import('../packs/types.js').PackCall = async body => await call('packs',body) as import('../packs/types.js').PackView
   const makeFace = (closeHost?: () => void): PanelFace => ({
+    packs,
     load: async () => (await call(PANEL_STATUS_ENDPOINT)) as PanelPayload,
     patrol: async () => (await call(PANEL_PATROL_ENDPOINT)) as PanelPatrolReport,
     draft: async (input) => (await call(PANEL_DRAFT_ENDPOINT, input)) as PanelDraftValue,
@@ -586,6 +589,7 @@ export function apply(ctx: ClientContextLike): void {
     inject: (sessionId): SessionSecurityViewProps => ({
       sessionId: typeof sessionId === 'string' ? sessionId : '',
       loadTrace: loadSessionTrace,
+      packs,
       onSwitchToTrajectory: () => clickConversationTab('trajectory'),
     }),
   }, SessionSecurityView))

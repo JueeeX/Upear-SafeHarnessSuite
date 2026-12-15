@@ -7,6 +7,7 @@
  * Works for both demo sessions under the「测试」workspace and ordinary daily chats.
  * @module
  */
+import { PackPanel } from './packs.js'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type {
   DemoCaseOutcome,
@@ -15,6 +16,7 @@ import type {
 } from '../panel/protocol.js'
 
 export interface SessionSecurityViewProps {
+  readonly packs?: import('../packs/types.js').PackCall
   readonly sessionId: string
   readonly loadTrace: (sessionId: string) => Promise<DemoSessionTraceValue>
   readonly onSwitchToTrajectory?: () => boolean
@@ -73,6 +75,7 @@ export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode 
   return (
     <div className="shp-sv-root">
       <style>{SESSION_SECURITY_CSS}</style>
+      {props.packs && <PackPanel call={props.packs} session={sessionId}/>}
       <div className="shp-sv-card">
         <div className="shp-sv-head">
           <div className="shp-sv-title-row">

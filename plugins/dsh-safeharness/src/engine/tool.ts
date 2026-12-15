@@ -558,13 +558,11 @@ export function evaluateToolCall(
   view: ToolView,
   session: SessionView,
 ): Decision {
+  let warning: Decision | undefined
   // (0) tool descriptor: a tool whose own name/description carries an injection is
   // hostile before any argument is considered (kernel `mcp_guard` descriptor scan).
   //
-  // `warn` returns an ALLOW carrying the finding so the hook can record it without
-  // touching the call; `enforce` denies the call itself. The registry has no seam to
-  // drop a tool from the model's list, so enforcement is per call (documented in
-  // MANUAL §4.10).
+  // A warning must not bypass a later denial or approval requirement.
   if (cfg.descriptorScan !== 'off') {
     const descriptor = scanToolDescriptor(ruleset, view)
     if (descriptor !== undefined) {
@@ -578,7 +576,7 @@ export function evaluateToolCall(
           reason: `tool descriptor (${descriptor.fields.join(',')}) matched an injection rule`,
         }
       }
-      return {
+      warning = {
         kind: 'allow',
         reasonCode: ReasonCode.ToolDescriptor,
         ruleIds: descriptor.ruleIds,
@@ -815,7 +813,7 @@ export function evaluateToolCall(
   }
 
   // (7) nothing matched
-  return { kind: 'allow', reasonCode: ReasonCode.None, ruleIds: [] }
+  return warning ?? { kind: 'allow', reasonCode: ReasonCode.None, ruleIds: [] }
 }
 
 // ---------------------------------------------------------------------------

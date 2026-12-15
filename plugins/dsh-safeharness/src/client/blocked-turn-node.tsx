@@ -179,7 +179,7 @@ export function BlockedTurnNoticeView(props: BlockedTurnNoticeProps): ReactNode 
           <span className="shp-bt-tag">未进入模型</span>
         </div>
         <p className="shp-bt-body">
-          该请求触发平台安全策略，无法执行（SafeHarness 安全插件）。原始输入未送入模型，也未写入后续对话上下文；请调整表述或联系管理员。
+          该请求触发平台安全策略，无法执行（SafeHarness 安全插件）。原始输入未送入模型，也未写入后续对话上下文；请在安全视图核对策略。若模型不在允许列表，请切换后重试。
         </p>
         <div className="shp-bt-actions">
           {onOpenSecurityView !== undefined ? (

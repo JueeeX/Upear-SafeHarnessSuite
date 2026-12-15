@@ -86,9 +86,11 @@ function toPanelEvent(
   const ruleIds = record.rule_ids === undefined ? [] : record.rule_ids.slice(0, MAX_RULE_IDS)
   return {
     ts: record.ts,
+    ...(record.labels?.policy_hash ? {policyHash:record.labels.policy_hash,packs:record.labels.packs} : {}),
     kind: record.kind,
     decision: record.decision ?? '',
-    reasonCode: record.reason_code ?? '',
+    reasonCode: record.reason_code === 'approval_allowed_once' && record.labels?.decided_by
+      ? 'approval_' + record.labels.decided_by + '_allowed' : record.reason_code ?? '',
     ...(record.tool === undefined ? {} : { tool: record.tool }),
     ...(record.severity === undefined ? {} : { severity: record.severity }),
     ...(record.category === undefined ? {} : { category: record.category }),

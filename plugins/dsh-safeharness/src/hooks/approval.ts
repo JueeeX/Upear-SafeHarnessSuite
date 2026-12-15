@@ -56,9 +56,11 @@ export interface ApprovalRequestLike {
  * @param runtime - shared config, ledger and counters.
  * @returns true when the listener was registered.
  */
-export function installApprovalHook(ctx: Context, runtime: Runtime): boolean {
+export function installApprovalHook(ctx: Context, root: Runtime): boolean {
   try {
     ctx.on('approval/request', async (request, next): Promise<ApprovalOutcome> => {
+      const runtime = root.packs?.current(sessionIdOf(request), request?.agent) ?? root
+      if (runtime.policy?.error) return 'unavailable'
       const mode = runtime.config.approval.mode
       const agent = request?.agent as
         | {
@@ -97,6 +99,7 @@ export function installApprovalHook(ctx: Context, runtime: Runtime): boolean {
           // A failing answerer must not escape as an exception or become a grant:
           // `unavailable` is the honest outcome and the tool layer denies it.
           runtime.internalError('approval:delegate', error)
+          recordDecision(runtime, request, 'unavailable', 'delegate')
           return 'unavailable'
         }
       }
@@ -113,23 +116,19 @@ export function installApprovalHook(ctx: Context, runtime: Runtime): boolean {
         const toolName = nameOf(request)
         const cfg = runtime.config
 
-        // 1) Configured one-time grant.
-        if (matchNamePattern(toolName, cfg.approval.allowOnce) && grantIsAvailable(runtime, request, toolName)) {
-          recordDecision(runtime, request, 'allowed-once', 'policy')
-          return 'allowed-once'
-        }
-
-        // 2) A denial the tool surface already enforces. Refusing here is not a
-        // second policy engine: it is the same configured denial, applied to the
-        // approval channel so an `ask` cannot be used to reach a denied tool.
         if (toolIsDenied(runtime, toolName)) {
           recordDecision(runtime, request, 'rejected', 'policy')
           return 'rejected'
         }
+        if (!matchNamePattern(toolName, runtime.policy?.mandatoryAsk ?? [])
+          && matchNamePattern(toolName, cfg.approval.allowOnce) && grantIsAvailable(root, request, toolName)) {
+          recordDecision(runtime, request, 'allowed-once', 'policy')
+          return 'allowed-once'
+        }
 
         // 3) Delegate: the bridge has no argument visibility, so the human decides.
         const outcome = await next()
-        recordDecision(runtime, request, outcome, 'policy')
+        recordDecision(runtime, request, outcome, 'delegate')
         return outcome
       } catch (error) {
         // Never auto-approve on a bug. Delegating keeps the human in the loop; if
@@ -137,16 +136,19 @@ export function installApprovalHook(ctx: Context, runtime: Runtime): boolean {
         // (the tool layer turns every non-grant into a deny).
         runtime.internalError('approval', error)
         try {
-          return await next()
+          const outcome = await next()
+          recordDecision(runtime, request, outcome, 'delegate')
+          return outcome
         } catch (retryError) {
           runtime.internalError('approval:delegate', retryError)
+          recordDecision(runtime, request, 'unavailable', 'delegate')
           return 'unavailable'
         }
       }
     }, { prepend: true })
     return true
   } catch (error) {
-    runtime.internalError('approval:register', error)
+    root.internalError('approval:register', error)
     return false
   }
 }
@@ -219,7 +221,8 @@ function recordDecision(
     reason_code: outcome === 'allowed-once' ? 'approval_allowed_once' : outcome === 'rejected' ? 'approval_rejected' : 'approval_not_granted',
     // The asker's prose reason can quote tool arguments, so only its length is kept.
     detail_chars: typeof request?.reason === 'string' ? request.reason.length : 0,
-    labels: { source },
+    labels: { source, decided_by: source === 'delegate' ? 'host' : 'plugin' },
+    ...(typeof request?.callId === 'string' ? { call_id: request.callId } : {}),
   })
   if (outcome === 'allowed-once') runtime.count('allow', sessionIdOf(request))
   else runtime.count('deny', sessionIdOf(request))

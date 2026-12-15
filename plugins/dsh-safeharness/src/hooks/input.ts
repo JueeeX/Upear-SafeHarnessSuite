@@ -31,6 +31,7 @@ import { SidecarError } from '../engine/sidecar.js'
 import { normalizeInput } from '../engine/normalize.js'
 import type { Decision } from '../engine/types.js'
 import { ReasonCode } from '../engine/types.js'
+import { allowedModel } from '../packs/manager.js'
 import { foundSomething, type Runtime } from '../runtime.js'
 import { maxSeverity } from '../engine/index.js'
 import { createInputJudge } from '../judge/input.js'
@@ -59,7 +60,9 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
   /** Failure codes already reported; one ledger line per distinct cause, not per turn. */
   const reported = new Set<string>()
   /** Input judge handle; route is read per call and `ok` verdicts are cached briefly by digest. */
-  const inputJudge = withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime)), {
+  const root = runtime
+  const judges = new WeakMap<Runtime, ReturnType<typeof makeJudge>>()
+  const makeJudge = (runtime:Runtime) => withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime)), {
     routeKey: () => `${runtime.config.output.judge.provider}/${runtime.config.output.judge.model}`,
   })
 
@@ -83,7 +86,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
    * @returns the decision plus whether enforcement must proceed even in `warn`
    *   mode (hardened + unavailable engine) and the sidecar failure code, if any.
    */
-  const evaluate = async (text: string): Promise<{ decision: Decision; blocked: boolean; sidecarError?: string }> => {
+  const evaluate = async (runtime: Runtime, text: string): Promise<{ decision: Decision; blocked: boolean; sidecarError?: string }> => {
     const evaluateAsync = runtime.engine.evaluateInputAsync
     if (typeof evaluateAsync !== 'function') {
       return { decision: runtime.engine.evaluateInput(text), blocked: false }
@@ -106,6 +109,9 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
   ctx.on('agent/pre-step', async (payload, next): Promise<PreStepDecision> => {
     const sessionId = sessionIdOf(payload.agent)
     const agentId = agentIdOf(payload.agent)
+    const runtime = root.packs?.enter(sessionId, payload.agent, payload.turn) ?? root
+    const inputJudge = judges.get(runtime) ?? makeJudge(runtime)
+    judges.set(runtime, inputJudge)
     // Posture must answer for the sessions that actually run, and this is the
     // first seam of every turn: resolve the session's sandbox mode here once, so
     // a conversation that starts after the plugin loaded is still counted.
@@ -132,6 +138,18 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       runtime.internalError('input:budget', error)
     }
 
+    const selection = (payload as { modelSelection?: { provider?: string; model?: string } }).modelSelection
+    const budget = runtime.budget.snapshot(sessionId)
+    const code = runtime.policy?.error ? 'pack_unavailable'
+      : !allowedModel(runtime, selection) ? 'model_not_allowed'
+      : runtime.policy?.enforceBudget && budget.limit > 0 && budget.used >= budget.limit ? 'budget_enforced'
+      : runtime.policy && !runtime.ledgerPermitsEnforcement() ? 'pack_audit_unavailable' : ''
+    if (code) {
+      runtime.count('deny', sessionId)
+      await runtime.auditStrict('input_denied', { ...runtime.sessionFields(sessionId,agentId),
+        decision: 'deny', reason_code: code }).catch(() => { runtime.counters.auditBlocked++ })
+      return { kind: 'reject' }
+    }
     const mode = runtime.config.input.mode
     if (mode === 'off') return next()
 
@@ -181,14 +199,14 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       if (scanned.length === 0 && commentPayload.length === 0) return next()
 
       const primary = scanned.length > 0
-        ? await evaluate(scanned)
+        ? await evaluate(runtime, scanned)
         : { decision: { kind: 'allow' as const, reasonCode: ReasonCode.None, ruleIds: [] }, blocked: false }
       let decision = primary.decision
       let blocked = primary.blocked
       let sidecarError = primary.sidecarError
       let hiddenInComment = false
       if (commentPayload.length > 0) {
-        const commentEval = await evaluate(commentPayload)
+        const commentEval = await evaluate(runtime, commentPayload)
         if (commentEval.blocked) blocked = true
         if (sidecarError === undefined && commentEval.sidecarError !== undefined) {
           sidecarError = commentEval.sidecarError

@@ -21,7 +21,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { contentDigest } from '../util/hash.js'
 import { ReasonCode } from '../engine/types.js'
 import type { ResultFinding } from '../engine/types.js'
-import { collectArgumentStrings, matchNamePattern } from '../engine/tool.js'
+import { collectArgumentStrings, matchNamePattern, scanToolDescriptor } from '../engine/tool.js'
 import { scanSensitivePaths } from '../engine/sensitive-path.js'
 import { createResultJudge } from '../judge/result.js'
 import { judgeLedgerMetrics, withJudgeCache } from '../judge/client.js'
@@ -44,9 +44,18 @@ const BLOCK_FEEDBACK: ContentBlock[] = [{ type: 'text', text: RESULT_BLOCK_TEXT 
 export function installToolHooks(ctx: Context, runtime: Runtime): void {
   const startedAt = new Map<string, number>()
   /** Optional result-surface semantic judge (1.22.0), cached briefly by content digest. */
-  const resultJudge = withJudgeCache(createResultJudge(judgeCallOf(ctx, runtime)), {
+  const root = runtime
+  const judges = new WeakMap<Runtime, ReturnType<typeof makeJudge>>()
+  const makeJudge = (runtime:Runtime) => withJudgeCache(createResultJudge(judgeCallOf(ctx, runtime)), {
     routeKey: () => `${runtime.config.output.judge.provider}/${runtime.config.output.judge.model}`,
   })
+
+  const executions = new WeakMap<object,Runtime>()
+  function forExec(exec: ToolExecution) {
+    const scoped = executions.get(exec) ?? root.packs?.current(sessionIdOf(exec.agent),exec.agent) ?? root
+    executions.set(exec,scoped)
+    return scoped
+  }
 
   /** Record the monotonic start time of one call, bounded. */
   function markStart(exec: ToolExecution): void {
@@ -72,6 +81,11 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // (a) tools/pre-execute — async policy gate
   // ---------------------------------------------------------------------------
   ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
+    const runtime = forExec(exec)
+    if (root.packs && root.packs.tools.size < 512) root.packs.tools.add(exec.name)
+    if (runtime.policy?.error || (runtime.policy && !runtime.ledgerPermitsEnforcement())) {
+      return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+    }
     const cfg = runtime.config.tools
     if (cfg.mode === 'off') return next()
 
@@ -141,23 +155,18 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         }
       }
 
-      // A descriptor hit in `warn` mode is the one ALLOW that still carries a
-      // finding: the call proceeds, but the tool itself is recorded once per
-      // session (kernel `mcp_guard` warns per listing; a DSH session lists a tool
-      // once, so warning once per session is the equivalent).
-      if (decision.kind === 'allow' && decision.reasonCode === ReasonCode.ToolDescriptor) {
-        if (runtime.state.noteDescriptorFlag(sessionId, view.name)) {
+      // Keep the warning even when a later gate decides to ask or deny.
+      if (cfg.descriptorScan === 'warn') {
+        const warning = decision.reasonCode === ReasonCode.ToolDescriptor
+          ? decision : decision.kind !== 'allow' ? scanToolDescriptor(runtime.engine.ruleset, view) : undefined
+        if (warning && runtime.state.noteDescriptorFlag(sessionId, view.name)) {
           runtime.audit('tool_descriptor_flagged', {
-            ...base,
-            decision: 'warn',
-            reason_code: decision.reasonCode,
-            rule_ids: [...decision.ruleIds],
-            severity: decision.severity,
-            category: decision.category,
+            ...base, decision: 'warn', reason_code: ReasonCode.ToolDescriptor,
+            rule_ids: [...warning.ruleIds], severity: warning.severity, category: 'descriptor_injection',
           })
           runtime.count('warn', sessionId)
         }
-        return next()
+        if (decision.reasonCode === ReasonCode.ToolDescriptor) return next()
       }
 
       if (!foundSomething(decision) || decision.kind === 'allow') {
@@ -193,7 +202,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
           return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
         }
         runtime.count('ask', sessionId)
-        return { kind: 'ask', reason: TOOL_DENIAL_TEXT }
+        return { kind: 'ask', reason: 'SafeHarness 要求在执行此操作前审批，请核对工具及参数。' }
       }
 
       try {
@@ -219,6 +228,8 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // (b) ctx.tools.guard — synchronous, in-memory only, cannot be overridden
   // ---------------------------------------------------------------------------
   ctx.tools.guard((exec) => {
+    const runtime = executions.get(exec) ?? (root.packs ? root.packs.guard(sessionIdOf(exec.agent)) : root)
+    if (!runtime || runtime.policy?.error) return TOOL_DENIAL_TEXT
     const cfg = runtime.config.tools
     if (cfg.mode !== 'enforce') return undefined
     try {
@@ -244,6 +255,10 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // (d) tools/post-execute — result scanning (credential leak / injection marker)
   // ---------------------------------------------------------------------------
   ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
+    const runtime = forExec(exec)
+    if (runtime.policy?.error) return { kind: 'block', feedback: BLOCK_FEEDBACK }
+    const resultJudge = judges.get(runtime) ?? makeJudge(runtime)
+    judges.set(runtime, resultJudge)
     const cfg = runtime.config.results
     const downstream = await next()
     if (cfg.mode === 'off') return downstream
@@ -353,6 +368,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // ---------------------------------------------------------------------------
   ctx.on('tools/result', (exec, result: ToolExecutionResult) => {
     try {
+      const runtime = forExec(exec)
       const start = takeStart(exec)
       const sessionId = sessionIdOf(exec.agent)
       const agentId = agentIdOf(exec.agent)

@@ -97,6 +97,8 @@ export const PANEL_DEMO_ENDPOINT = 'demo'
  * must never be the reason a new field reaches a browser.
  */
 export interface PanelEvent {
+  readonly policyHash?: string
+  readonly packs?: string
   /** ISO-8601 UTC timestamp of the record. */
   readonly ts: string
   /** Record kind (`input_denied`, `tool_denied`, `tool_result_flagged`, …). */

@@ -72,6 +72,8 @@ export type AuditObserver = (kind: AuditKind, fields: AuditFields) => void
 
 /** What a hook may rely on. */
 export interface Runtime {
+  packs?: import('./packs/manager.js').PackManager
+  readonly policy?: import('./packs/types.js').PolicyInfo
   readonly config: ResolvedConfig
   readonly engine: Engine
   readonly ledger: Ledger

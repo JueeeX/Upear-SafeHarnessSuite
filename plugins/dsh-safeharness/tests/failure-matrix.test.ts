@@ -529,7 +529,7 @@ describe('§7 failure-semantics matrix', () => {
       toolExecution('mcp__files', { path: 'notes.txt' }),
       () => ({ kind: 'allow' }),
     )) as { kind: string; reason?: string }
-    expect(asked).toEqual({ kind: 'ask', reason: TOOL_DENIAL_TEXT })
+    expect(asked).toEqual({ kind: 'ask', reason: expect.stringContaining('执行此操作前审批') })
     const askedRecord = (await recordsOf(withSeam.runtime)).find((record) => record.kind === 'tool_asked')
     expect(askedRecord?.decision).toBe('ask')
 

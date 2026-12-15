@@ -220,7 +220,7 @@ export interface DraftToolLimits {
  * `rules.dir`, or edit `rules.inline`), so a model — or a prompt injection aimed at
  * the model — can never widen or narrow the rule set by calling a tool.
  */
-export function draftRuleTool(drafter: RuleDrafter, limits: () => DraftToolLimits): ToolDefinition {
+export function draftRuleTool(drafter: RuleDrafter, limits: () => DraftToolLimits, forAgent?: (agent: {session?: {id?:unknown}}) => RuleDrafter): ToolDefinition {
   return defineTool({
     name: 'safeharness_draft_rule',
     description:
@@ -244,7 +244,7 @@ export function draftRuleTool(drafter: RuleDrafter, limits: () => DraftToolLimit
       schema: { type: 'json' },
       render: (_args, value) => asText(value),
     },
-    async execute(args) {
+    async execute(args, exec) {
       const cfg = limits()
       if (!cfg.enabled) {
         return toJson({ applied: false, status: 'disabled', detail: 'rule drafting is disabled (config `draft.enabled: false`)' })
@@ -254,7 +254,8 @@ export function draftRuleTool(drafter: RuleDrafter, limits: () => DraftToolLimit
       if (description.trim().length === 0) {
         return toJson({ applied: false, status: 'invalid', reason: 'a non-empty description is required', metrics: {} })
       }
-      const result: DraftResult = await drafter.draft({ description, kind }, {
+      const target = exec?.agent && forAgent ? forAgent(exec.agent) : drafter
+      const result: DraftResult = await target.draft({ description, kind }, {
         timeoutMs: cfg.timeoutMs,
         maxChars: cfg.maxChars,
         maxTokens: cfg.maxTokens,

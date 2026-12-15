@@ -1,16 +1,9 @@
-# SafeHarness for DeepSeek Harness
+# SafeHarness · 智能体安全中心
 
-> 版本 `1.24.4` · 宿主 DSH `0.2.2-rc.5`（兼容 `0.2.2-rc.3`）· Node ≥ 24 · 运行时零第三方依赖 · Apache-2.0
+在对话的「安全视图」选择业务场景、加强审批或限制工具。管理员在下方切换到「管理视图（演示）」即可编辑、试算和绑定规则包。两种视图共用本机权限，尚未接入账号鉴权。
 
-DSH 的智能体安全插件：输入防线、工具调用管控、工具结果守卫（凭据 / 注入 / PII）、输出复查、语义 judge、审批桥、审计账本、姿态自检与外部巡检，以一个 profile 级 Cordis 插件包交付。
+插件随 DSH 运行，可停用插件的操作者也能绕过防护。脱敏账本支持完整性校验，不能防止删除。
 
-**安装**（装完即挂载）：`& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.24.4.tgz"`
-**面板**：插件 → `@upear/dsh-safeharness` —— 概览 / 自动化测试（含「架构拓扑与工具」及「测试」工作区对话/轨迹联动）/ 事件 / 规则 / 巡检 / 设置；会话顶栏原生附带 `安全视图` 标签页
+[使用手册](https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md) · [变更记录](https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md) · [示例配置](https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/tree/main/examples) · DSH 0.2.2-rc.5 / rc.3 · Node ≥ 24 · Apache-2.0
 
-**完整文档（GitHub）**
-
-- 手册：https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md
-- 变更：https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md
-- 示例 patch：https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/tree/main/examples
-
-**安全边界**：插件运行在 DSH 进程内，能停用它的操作者也能绕过它；账本只保证「脱敏且可校验完整」，不保证「不可删除」。详见手册 §11。
+版本 `1.25.0` · 安装  `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.25.0.tgz"`

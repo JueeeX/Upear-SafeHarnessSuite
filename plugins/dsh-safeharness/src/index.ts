@@ -22,6 +22,7 @@ import { Sidecar, SidecarError } from './engine/sidecar.js'
 import type { RuleSet } from './engine/types.js'
 import { tryLoadRuleSet } from './engine/rules.js'
 import { detectProfileNameFromPath, resolveLedgerDir, resolvePanelStatePath, resolveRulesHistoryDir, resolveSessionIndexPath } from './audit/paths.js'
+import { PackManager } from './packs/manager.js'
 import { createLedger } from './audit/ledger.js'
 import { Config, resolveConfig, type SafeHarnessConfig, type ResolvedConfig } from './config.js'
 import { createRuntime, type LoggerLike, type Runtime } from './runtime.js'
@@ -471,6 +472,8 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
   // text, tool arguments or model output (see state.ts and README §limits).
   const sessionState = new SessionStateStore({ path: resolveSessionIndexPath(), logger })
   const runtime = createRuntime({ config: cfg, engine, ledger, logger, state: sessionState })
+  const packs = new PackManager(runtime, ctx, resolve(resolveLedgerDir('', undefined, profileName), '..', 'packs'))
+  runtime.packs = packs
 
   const hooks: HookFlags = {
     input: false,
@@ -568,6 +571,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     // Flush the metadata index before the process goes away; the ledger closes
     // after it so a late record still lands.
     sessionState.dispose()
+    packs.close()
     // Stop the child first: after `ledger.close()` its records would be dropped.
     void sidecarEngine?.stop()
     void ledger.close()
@@ -580,6 +584,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
       // before the first pre-step. Capturing on every event means the metadata
       // index learns a rename/suggestion without waiting for the next turn.
       const sessionId = sessionIdOf({ session })
+      if (sessionId && (event as { type?: string }).type === 'turn/end') packs.finish(sessionId)
       runtime.state.describe(sessionId, {
         workspace: sessionWorkspaceOf({ session }),
         createdAt: sessionCreatedAtOf({ session }),
@@ -679,7 +684,11 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     postureTool(posture),
     patrolTool(patrol),
     auditQueryTool(runtime),
-    draftRuleTool(drafter, draftLimits),
+    draftRuleTool(drafter, draftLimits, agent => {
+      const scoped = packs.current(sessionIdOf(agent),agent)
+      if (scoped.policy?.error) throw new Error('SafeHarness: 规则包不可用')
+      return scoped === runtime ? drafter : createDrafterFor(ctx,scoped)
+    }),
     rulesCheckTool(runtime),
     judgeProbeTool(judgeTarget),
   ]) {
@@ -879,11 +888,12 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
       schedule: () => schedule.snapshot(),
     },
     patrolRunner,
-    draft: input => drafter.draft(input, {
-      timeoutMs: runtime.config.draft.timeoutMs,
-      maxChars: runtime.config.draft.maxChars,
-      maxTokens: runtime.config.draft.maxTokens,
-    }),
+    draft: ({session,...input}) => {
+      const scoped = session ? packs.forDraft(session) : runtime
+      const target = session ? createDrafterFor(ctx,scoped) : drafter
+      const {timeoutMs,maxChars,maxTokens} = scoped.config.draft
+      return target.draft(input,{timeoutMs,maxChars,maxTokens})
+    },
     schedule,
     reloadRules: reloadRulesForPanel,
     ruleWriter,

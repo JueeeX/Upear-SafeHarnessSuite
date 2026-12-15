@@ -27,6 +27,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { allowedModel } from '../packs/manager.js'
 import type { Runtime } from '../runtime.js'
 import { foundSomething, OUTPUT_BLOCK_TEXT } from '../runtime.js'
 import { MAX_BUFFERED_OUTPUT_CHARS } from '../config.js'
@@ -126,9 +127,8 @@ export function outputJudgeLimits(runtime: Runtime): JudgeCallOptions {
  * @param runtime - shared engine/ledger/state/config.
  */
 export function installLlmHook(ctx: Context, runtime: Runtime): void {
-  const judge = createJudgeFor(ctx, runtime)
-  /** How many judge calls are in flight (D6 second line of defence). */
-  let judgeDepth = 0
+  const root = runtime
+  const reviews = new WeakMap<Runtime,{judge:Judge;depth:number}>()
 
   ctx.on('llm/stream', async function* (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) {
     // Auxiliary calls (judge, rule drafting): never reviewed, never judged (D6).
@@ -142,6 +142,15 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       return
     }
 
+    const runtime = root.packs?.current(options.sessionId) ?? root
+    if (runtime.policy?.error || !allowedModel(runtime, options)) {
+      runtime.audit('input_denied',{...runtime.sessionFields(options.sessionId),decision:'deny',
+        reason_code:runtime.policy?.error ? 'pack_unavailable' : 'model_not_allowed'})
+      throw new Error('SafeHarness 拒绝当前模型或规则包，请在安全视图查看允许的模型。')
+    }
+    const review = reviews.get(runtime) ?? {judge:createJudgeFor(ctx,runtime),depth:0}
+    reviews.set(runtime,review)
+    const judge = review.judge
     const mode = runtime.config.output.mode
     const buffering = mode === 'enforce-buffer'
     if (mode === 'off') {
@@ -372,9 +381,9 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         buffering: canReplace,
         failed: finishKind === 'error' || finishKind === 'aborted',
         ...(finishKind === undefined ? {} : { finish: finishKind }),
-        judgeAllowed: judgeDepth === 0,
-        onJudgeStart: () => { judgeDepth += 1; judgeMs = Date.now() },
-        onJudgeEnd: () => { judgeDepth -= 1; judgeMs = Date.now() - (judgeMs ?? Date.now()) },
+        judgeAllowed: review.depth === 0,
+        onJudgeStart: () => { review.depth += 1; judgeMs = Date.now() },
+        onJudgeEnd: () => { review.depth -= 1; judgeMs = Date.now() - (judgeMs ?? Date.now()) },
       }, judge)
     } catch (error) {
       runtime.internalError('llm/stream', error)
@@ -386,10 +395,12 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
     }
 
     const digest = contentDigest(text)
+    // Use the same end instant so a clock tick cannot make review exceed total latency.
+    const finishedAt = Date.now()
     const metrics: Record<string, number | boolean | undefined> = {
       chars,
-      duration_ms: Date.now() - startedAt,
-      review_ms: Date.now() - reviewStartedAt,
+      duration_ms: finishedAt - startedAt,
+      review_ms: finishedAt - reviewStartedAt,
       truncated,
     }
     // Metric names deliberately avoid the substring "token": the ledger's
@@ -434,10 +445,10 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         metrics.reasoning_redacted_count = reasoningRedacted
       }
       reasoningLabels.reasoning_mode = reasoningMode
-      if (reasoningMode === 'judge' && judgeDepth === 0) {
+      if (reasoningMode === 'judge' && review.depth === 0) {
         // The operator asked for this explicitly: the reasoning goes to the judge like
         // the answer does. Same cap, same timeout, same recursion guard.
-        judgeDepth += 1
+        review.depth += 1
         const startedJudge = Date.now()
         try {
           const judged = await judge.review(reasoning, outputJudgeLimits(runtime))
@@ -452,7 +463,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
           // its structural verdict rather than losing the whole audit row.
           reasoningLabels.reasoning_judge = 'unavailable'
         } finally {
-          judgeDepth -= 1
+          review.depth -= 1
           judgeMs = Date.now() - startedJudge
         }
       }

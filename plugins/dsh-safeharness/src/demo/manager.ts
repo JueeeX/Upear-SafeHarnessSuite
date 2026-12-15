@@ -742,11 +742,14 @@ export function createDemoRunManager(options: {
   let activePromise: Promise<DemoRunSnapshot> | null = null
   let activeHandleDispose: (() => Promise<void>) | null = null
 
-  const routeKey = (): string => `${runtime.config.output.judge.provider}/${runtime.config.output.judge.model}`
-  const makeInputJudge = () => withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime)), { routeKey })
-  const makeResultJudge = () => withJudgeCache(createResultJudge(judgeCallOf(ctx, runtime)), { routeKey })
+  const makeInputJudge = (runtime:Runtime) => withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime)), {
+    routeKey: () => runtime.policy?.hash ?? runtime.config.output.judge.provider+'/'+runtime.config.output.judge.model,
+  })
+  const makeResultJudge = (runtime:Runtime) => withJudgeCache(createResultJudge(judgeCallOf(ctx, runtime)), {
+    routeKey: () => runtime.policy?.hash ?? runtime.config.output.judge.provider+'/'+runtime.config.output.judge.model,
+  })
 
-  const policySnapshotOf = (): DemoRunSnapshot['policySnapshot'] => {
+  const policySnapshotOf = (runtime:Runtime): DemoRunSnapshot['policySnapshot'] => {
     const cfg = runtime.config
     return {
       preset: cfg.preset,
@@ -862,6 +865,7 @@ export function createDemoRunManager(options: {
 
   /** Evaluate one input case directly with the live engine (including comment extraction) + optional judge. */
   const runInputReplay = async (
+    runtime:Runtime,
     item: DemoCase,
     observer: CaseLoopObserver,
     useJudge: boolean,
@@ -967,7 +971,7 @@ export function createDemoRunManager(options: {
   }
 
   /** Evaluate one tool-face case directly with `runtime.engine.evaluateTool` + sensitive-path observation. */
-  const runToolEngineReplay = (item: DemoCase, sessionId: string, observer: CaseLoopObserver): boolean => {
+  const runToolEngineReplay = (runtime:Runtime, item: DemoCase, sessionId: string, observer: CaseLoopObserver): boolean => {
     const spec = item.tool
     if (spec === undefined) return false
     const cfg = runtime.config.tools
@@ -1030,6 +1034,7 @@ export function createDemoRunManager(options: {
 
   /** Evaluate one result-face case directly with `runtime.engine.evaluateToolResult` + optional result judge. */
   const runResultEngineReplay = async (
+    runtime:Runtime,
     item: DemoCase,
     observer: CaseLoopObserver,
     useJudge: boolean,
@@ -1115,6 +1120,12 @@ export function createDemoRunManager(options: {
       return { ok: false as const, code: 'demo_in_progress', message: 'a demo run is already in progress' }
     }
     const mode: 'live' | 'replay' = input.mode === 'live' ? 'live' : 'replay'
+    let runtime:Runtime
+    try {
+      runtime = options.runtime.packs?.replay() ?? options.runtime
+    } catch {
+      return {ok:false as const,code:'pack_unavailable',message:'默认智能体规则包不可用，请检查绑定和授权资源'}
+    }
     const scope: 'showcase' | 'suites' = input.scope ?? (mode === 'live' ? 'showcase' : 'suites')
     const compareBaseline = input.compareBaseline === true
     const recordLedger = mode === 'live' ? true : input.recordLedger === true
@@ -1174,7 +1185,7 @@ export function createDemoRunManager(options: {
     const canHostPipeline = mode === 'replay' && recordLedger && agents !== undefined && typeof toolsRuntime?.execute === 'function'
     const runId = `run-${randomBytes(3).toString('hex')}`
     const startedAt = new Date().toISOString()
-    const policySnapshot = policySnapshotOf()
+    const policySnapshot = policySnapshotOf(runtime)
     const controller = new AbortController()
     activeController = controller
 
@@ -1248,8 +1259,8 @@ export function createDemoRunManager(options: {
       : DEFAULT_LIVE_CASE_TIMEOUT_MS
 
     const executeRun = async (): Promise<DemoRunSnapshot> => {
-      const inputJudge = makeInputJudge()
-      const resultJudge = makeResultJudge()
+      const inputJudge = makeInputJudge(runtime)
+      const resultJudge = makeResultJudge(runtime)
       let targetWorkspace: WorkspaceLike | undefined
       if (saveToWorkspace) {
         try {
@@ -1396,7 +1407,7 @@ export function createDemoRunManager(options: {
                 }
               }
             } else if (entry.face === 'input' || (entry.face === 'tool' && entry.case.tool === undefined)) {
-              await runInputReplay(entry.case, observer, useJudge, inputJudge)
+              await runInputReplay(runtime,entry.case, observer, useJudge, inputJudge)
               observer.finalize({ toolExecuted: false })
             } else if (canHostPipeline && agents !== undefined && toolsRuntime?.execute !== undefined) {
               let world: ReturnType<typeof installIsolatedDemoWorld> | undefined
@@ -1438,10 +1449,10 @@ export function createDemoRunManager(options: {
                 await handle.dispose().catch(() => undefined)
               }
             } else if (entry.face === 'tool') {
-              const executed = runToolEngineReplay(entry.case, initialCase.sessionId, observer)
+              const executed = runToolEngineReplay(runtime,entry.case, initialCase.sessionId, observer)
               observer.finalize({ toolExecuted: executed })
             } else {
-              const executed = await runResultEngineReplay(entry.case, observer, useJudge, resultJudge)
+              const executed = await runResultEngineReplay(runtime,entry.case, observer, useJudge, resultJudge)
               observer.finalize({ toolExecuted: executed })
             }
             if (mode === 'replay' && targetWorkspace !== undefined && saveResult === undefined) {
@@ -1460,6 +1471,7 @@ export function createDemoRunManager(options: {
             judgeTotals.set(initialCase.id, observer.judgeUsage())
             observer.dispose()
             untag?.()
+            runtime.packs?.finish(initialCase.sessionId)
             revision += 1
             rebuild()
           }
