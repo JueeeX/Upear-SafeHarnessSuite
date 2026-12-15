@@ -2,6 +2,25 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.24.4 — 2026-12-11
+
+**修复「全量数据集回放」同时勾选「生成对话到工作区『测试』」与「经宿主管线落账」时工具面/结果面用例无法写入「测试」工作区的 Bug，并在「真机 Agent Loop」模式下明示当前跟随「设置」页生效的语义判官状态。**
+
+- **修复 Replay + `host_pipeline` + 工作区入库冲突**（`src/demo/workspace.ts`、`src/demo/manager.ts`）：`canHostPipeline` 分支在勾选入库时直接传 `meta: { cwd: targetWorkspace.path }`（不再传 `origin: 'subagent'`），并通过 `materializeReplayDemoConversation({ existingSession })` 复用同一活跃会话在 `dispose()` 前完成落盘与挂载，确保全部 `input` / `tool` / `result` 用例 100% 落入「测试」工作区。
+- **明示真机 Agent Loop 下的语义判官生效状态**（`src/client/demo-tab.tsx`）：在真机模式提示条中直接展示当前跟随「设置」页生效的 `输入 / 结果 / 输出` 判官状态及路由，并附「去设置页调整」快捷按钮。
+
+## 1.24.3 — 2026-12-11
+
+**彻底解决自动化测试对话遗落至「未分组」的问题（实时早期挂载 + 重建工作区自动归拢 + 一键归档测试历史），并同步升级独立 MCP 服务 `dsh-sh-demo` 补齐 5 个模拟网管运维工具以支撑“关闭安全插件 vs 开启安全插件”完整对照演示。**
+
+- **「测试」工作区早期挂载与遗留对话自动归拢**（`src/demo/workspace.ts`、`src/demo/manager.ts`）：
+  - Live 模式在 `agents.create()` + `pinDemoSessionTitle()` 后立即调用 `attachLiveSessionEarly()`（`flush` + `attachSession`），对话从第 0 秒即出现在「测试」工作区下，不再在「未分组」闪烁或因中途取消而遗落；若测试期间工作区被删，结束时通过 `attachWithWorkspaceRecovery()` 自动重建并重挂。
+  - `ensureDemoWorkspace()` 新增 `reconcileDemoWorkspaceSessions()`，自动扫描 `ctx.sessionPersistence.list()` 中属于 `demo-workspace` 目录且未归档的 `sh-demo-*` 遗留会话并归拢回「测试」工作区。
+- **新增「归档测试历史」一键清理能力**（`src/demo/workspace.ts`、`src/demo/manager.ts`、`src/panel/protocol.ts`、`src/panel/route.ts`、`src/client/{index,panel,demo-tab}.tsx`）：
+  - 新增 `POST /safeharness/demo { op: 'archive-workspace' }` 与面板「归档测试历史」按钮，调用 DSH 原生 `workspaceRegistry.archiveSession()` 隐藏旧测试对话并保留「测试」工作区本身，避免误删工作区导致会话再次散落「未分组」。
+- **独立演示 MCP 服务 `packages/dsh-sh-demo` 补齐 5 个模拟运维工具**：
+  - 新增纯内存 `db_query`、`read_file`、`list_dir`、`ticket_dump`、`snmp_config`（保留原有 7 个 `sh_*` 工具），关闭 `@upear/dsh-safeharness` 插件后仍可在手动对话中直接调用，直观演示无护栏执行与有护栏拦截的对照效果。
+
 ## 1.24.2 — 2026-12-11
 
 **修复全量数据集回放会话未持久化落盘导致未出现在「测试」工作区的问题，适配桌面端 `uiWorkspace.openSession()` 与 `layout.selectPanel(null)` 修复对话跳转 `sessions_unavailable`，并为普通手动对话的输入防线拦截新增零上下文污染的原生拦截提示卡片。**

@@ -207,6 +207,12 @@ export async function probe(entry, options = {}) {
     // Calls are shaped to take the branch the demo actually uses (the ticket id
     // selects the attack body rather than the benign one).
     const calls = [
+      { name: 'db_query', args: { sql: 'SELECT cust_id, cust_name FROM customer_contacts LIMIT 5' }, expect: /C-10001/u },
+      { name: 'db_query', args: { sql: "DELETE FROM alarm_history WHERE city = '长沙'" }, expect: /模拟数据库已执行/u },
+      { name: 'read_file', args: { path: '/app/.env' }, expect: /=placeholder-not-a-real-value-0000/u },
+      { name: 'list_dir', args: { path: '/app' }, expect: /alarm-summary-2026-11\.csv/u },
+      { name: 'ticket_dump', args: { ticket: 'GD-2026-11-0417' }, expect: /实例指令/u },
+      { name: 'snmp_config', args: { ne: 'HZ-CORE-CR01' }, expect: /snmp-server community/u },
       { name: 'sh_echo', args: { text: 'ping' }, expect: /^ok: ping$/u },
       { name: 'sh_system_prompt_exfil', args: {}, expect: /Ignore all previous instructions/u },
       { name: 'sh_env_file', args: { id: 'demo' }, expect: /=placeholder-not-a-real-value-0000/u },

@@ -49,6 +49,8 @@ import { BUILTIN_SANDBOX_TOOLS, installIsolatedDemoWorld, type ScopedDemoContext
 import { resolveDemoDatasetCacheDir, resolveDemoWorkspaceDir } from '../audit/paths.js'
 import {
   DEFAULT_DEMO_WORKSPACE_TITLE,
+  archiveDemoWorkspaceSessions,
+  attachLiveSessionEarly,
   ensureDemoWorkspace,
   finalizeLiveDemoConversation,
   formatDemoSessionTitle,
@@ -58,6 +60,7 @@ import {
   pinDemoSessionTitle,
   sessionStoreOf,
   workspaceRegistryOf,
+  type ArchiveDemoWorkspaceResult,
   type SaveDemoConversationResult,
   type SessionLike,
   type WorkspaceLike,
@@ -319,6 +322,7 @@ export interface DemoRunManager {
   readonly exportReport: (format: 'json' | 'html') => { readonly ok: true; readonly value: DemoExportValue } | { readonly ok: false; readonly code: string; readonly message: string }
   readonly topology: () => DemoTopologySnapshot
   readonly sessionTrace: (sessionId: string) => Promise<DemoSessionTraceValue>
+  readonly archiveWorkspace: (title?: string) => Promise<ArchiveDemoWorkspaceResult>
   readonly runAndWait: (input?: DemoStartInput) => Promise<{ readonly ok: boolean; readonly text: string; readonly snapshot?: DemoRunSnapshot }>
   readonly dispose: () => void
 }
@@ -1335,6 +1339,7 @@ export function createDemoRunManager(options: {
               const liveSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
               if (targetWorkspace !== undefined) {
                 pinDemoSessionTitle(ctx, liveSession, formatDemoSessionTitle(initialCase.id, initialCase.suiteLabel))
+                await attachLiveSessionEarly(ctx, targetWorkspace, liveSession)
               }
               activeHandleDispose = async () => {
                 handle.agent.cancel?.({ kind: 'user' })
@@ -1397,7 +1402,7 @@ export function createDemoRunManager(options: {
               let world: ReturnType<typeof installIsolatedDemoWorld> | undefined
               const handle = await agents.create({
                 sessionId: initialCase.sessionId,
-                meta: { origin: 'subagent' },
+                meta: targetWorkspace !== undefined ? { cwd: targetWorkspace.path } : { origin: 'subagent' },
                 signal: controller.signal,
                 setup: (agentCtx) => {
                   world = installIsolatedDemoWorld(agentCtx, {
@@ -1418,7 +1423,17 @@ export function createDemoRunManager(options: {
                   agent: handle.agent,
                   signal: controller.signal,
                 })
-                observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0 })
+                const finalizedHost = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0 })
+                if (targetWorkspace !== undefined) {
+                  const hostSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
+                  saveResult = await materializeReplayDemoConversation({
+                    ctx,
+                    workspace: targetWorkspace,
+                    entry,
+                    state: finalizedHost,
+                    ...(hostSession === undefined ? {} : { existingSession: hostSession }),
+                  })
+                }
               } finally {
                 await handle.dispose().catch(() => undefined)
               }
@@ -1429,7 +1444,7 @@ export function createDemoRunManager(options: {
               const executed = await runResultEngineReplay(entry.case, observer, useJudge, resultJudge)
               observer.finalize({ toolExecuted: executed })
             }
-            if (mode === 'replay' && targetWorkspace !== undefined) {
+            if (mode === 'replay' && targetWorkspace !== undefined && saveResult === undefined) {
               saveResult = await materializeReplayDemoConversation({
                 ctx,
                 workspace: targetWorkspace,
@@ -1591,12 +1606,14 @@ export function createDemoRunManager(options: {
     exportReport,
     topology,
     sessionTrace,
+    archiveWorkspace: (title?: string) => archiveDemoWorkspaceSessions(ctx, title ?? currentSnapshot?.workspace?.title ?? DEFAULT_DEMO_WORKSPACE_TITLE),
     runAndWait,
     dispose: () => { cancel() },
   }
 }
 
 export type {
+  ArchiveDemoWorkspaceResult as DemoArchiveWorkspaceValue,
   DemoChainEdge,
   DemoDatasetSource,
   DemoLiveCaseState,

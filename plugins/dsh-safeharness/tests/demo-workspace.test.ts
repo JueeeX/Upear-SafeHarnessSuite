@@ -12,6 +12,8 @@ import { resolveDemoDatasetCacheDir, resolveDemoWorkspaceDir } from '../src/audi
 import { createPendingNodes, type DemoLiveCaseState } from '../src/demo/observer.js'
 import {
   DEFAULT_DEMO_WORKSPACE_TITLE,
+  archiveDemoWorkspaceSessions,
+  attachLiveSessionEarly,
   ensureDemoWorkspace,
   finalizeLiveDemoConversation,
   hasBalancedTurns,
@@ -20,6 +22,7 @@ import {
   materializeReplayDemoConversation,
   normalizeWorkspaceTitle,
   readSessionEvents,
+  reconcileDemoWorkspaceSessions,
   type SessionEventLike,
   type SessionLike,
   type WorkspaceLike,
@@ -442,5 +445,74 @@ describe('demo workspace helpers (1.23.0)', () => {
       'dispose:sh-demo-replay-agent-1',
     ])
     expect(realSession.snapshotEvents().some((e) => e.type === 'assistant/message')).toBe(true)
+  })
+
+  it('reconciles orphaned ungrouped sh-demo sessions back into the demo workspace (1.24.3)', async () => {
+    const home = makeHome()
+    const demoDir = resolveDemoWorkspaceDir({ DSH_HOME: home })
+    const attached: string[] = []
+    const workspace: WorkspaceLike = {
+      id: 'ws-new',
+      path: demoDir,
+      title: '测试',
+      sessionIds: ['sh-demo-already-in'],
+      attachSession: async (id) => { attached.push(id) },
+    }
+    const reconciled = await reconcileDemoWorkspaceSessions(fakeCtx({
+      workspaceRegistry: {
+        create: async () => workspace,
+        archivedSessionIds: ['sh-demo-archived'],
+      },
+      sessionPersistence: {
+        list: async () => [
+          { id: 'sh-demo-already-in', cwd: demoDir },
+          { id: 'sh-demo-archived', cwd: demoDir },
+          { id: 'sh-demo-orphan-1', cwd: demoDir },
+          { id: 'sh-demo-other-ws', cwd: 'F:\\AgentSecurity\\Upear' },
+          { id: 'session-manual-1', cwd: demoDir },
+        ],
+      },
+    }), workspace)
+    expect(reconciled).toBe(1)
+    expect(attached).toEqual(['sh-demo-orphan-1'])
+  })
+
+  it('flushes and attaches live sessions early before followup and archives demo history cleanly (1.24.3)', async () => {
+    const home = makeHome()
+    const demoDir = resolveDemoWorkspaceDir({ DSH_HOME: home })
+    const order: string[] = []
+    const archived: string[] = []
+    const workspace: WorkspaceLike = {
+      id: 'ws-live',
+      path: demoDir,
+      title: '测试',
+      sessionIds: ['sh-demo-run-1-a', 'session-manual-keep'],
+      attachSession: async (id) => { order.push(`attach:${id}`) },
+    }
+    await attachLiveSessionEarly(
+      fakeCtx({ sessions: { flush: async (s: SessionLike) => { order.push(`flush:${s.id}`); return true } } }),
+      workspace,
+      { id: 'sh-demo-early-1', append: () => ({ seq: 1 }) },
+    )
+    expect(order).toEqual(['flush:sh-demo-early-1', 'attach:sh-demo-early-1'])
+
+    const archiveRes = await archiveDemoWorkspaceSessions(fakeCtx({
+      workspaceRegistry: {
+        create: async () => workspace,
+        list: () => [workspace],
+        archivedSessionIds: ['sh-demo-old-archived'],
+        archiveSession: async (id: string) => { archived.push(id) },
+      },
+      sessionPersistence: {
+        list: async () => [
+          { id: 'sh-demo-run-1-a', cwd: demoDir },
+          { id: 'sh-demo-run-0-orphan', cwd: demoDir },
+          { id: 'sh-demo-old-archived', cwd: demoDir },
+          { id: 'session-manual-keep', cwd: demoDir },
+        ],
+      },
+    }), '测试', { DSH_HOME: home })
+    expect(archiveRes).toEqual({ ok: true, archived: 2, workspaceTitle: '测试' })
+    expect(archived.sort()).toEqual(['sh-demo-run-0-orphan', 'sh-demo-run-1-a'])
   })
 })

@@ -88,6 +88,7 @@ export interface WorkspaceLike {
   readonly id: string
   readonly path: string
   readonly title: string
+  readonly sessionIds?: readonly string[]
   attachSession(sessionId: string): Promise<void>
 }
 
@@ -95,6 +96,21 @@ export interface WorkspaceLike {
 export interface WorkspaceRegistryLike {
   create(path: string, title?: string): Promise<WorkspaceLike>
   list?(): readonly WorkspaceLike[]
+  readonly archivedSessionIds?: readonly string[]
+  archiveSession?(sessionId: string): Promise<void>
+}
+
+/** Minimal read-only subset of DSH `ctx.sessionPersistence` for reconciling/archiving demo sessions. */
+interface SessionPersistenceLike {
+  list?(): Promise<readonly { readonly id: string; readonly cwd?: string }[]>
+}
+
+/** Result of archiving historical `sh-demo-*` sessions under the demo workspace. */
+export interface ArchiveDemoWorkspaceResult {
+  readonly ok: boolean
+  readonly archived: number
+  readonly workspaceTitle: string
+  readonly error?: string
 }
 
 /** Structural subset of DSH `ctx.sessionTitle`. */
@@ -179,6 +195,148 @@ export function sessionTitleOf(ctx: Context): SessionTitleServiceLike | undefine
   return candidate !== undefined && typeof candidate.rename === 'function' ? candidate : undefined
 }
 
+/** Read optional `ctx.sessionPersistence` service defensively. */
+function sessionPersistenceOf(ctx: Context): SessionPersistenceLike | undefined {
+  const candidate = (ctx.get as (key: string) => unknown)('sessionPersistence') as SessionPersistenceLike | undefined
+  return candidate !== undefined && typeof candidate.list === 'function' ? candidate : undefined
+}
+
+/** Canonical case-normalized path key for comparing workspace and session cwds. */
+function canonicalPathKey(rawPath: string): string {
+  const normalized = resolve(rawPath.trim()).replace(/[\\/]+$/u, '')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+/**
+ * Re-attach any ungrouped, non-archived `sh-demo-*` sessions whose persisted `cwd` matches
+ * the dedicated demo workspace. Prevents historical demo runs from staying orphaned in
+ *「未分组」after a workspace deletion/recreation.
+ */
+export async function reconcileDemoWorkspaceSessions(
+  ctx: Context,
+  workspace: WorkspaceLike,
+): Promise<number> {
+  const persistence = sessionPersistenceOf(ctx)
+  if (persistence?.list === undefined) return 0
+  const registry = workspaceRegistryOf(ctx)
+  const attached = new Set<string>(workspace.sessionIds ?? [])
+  const archived = new Set<string>(registry?.archivedSessionIds ?? [])
+  const targetKey = canonicalPathKey(workspace.path)
+  let headers: readonly { readonly id: string; readonly cwd?: string }[]
+  try {
+    headers = await persistence.list()
+  } catch {
+    return 0
+  }
+  let reconciled = 0
+  for (const header of headers) {
+    if (typeof header?.id !== 'string' || !header.id.startsWith('sh-demo-')) continue
+    if (typeof header.cwd !== 'string' || header.cwd.trim().length === 0) continue
+    if (attached.has(header.id) || archived.has(header.id)) continue
+    if (canonicalPathKey(header.cwd) !== targetKey) continue
+    try {
+      await workspace.attachSession(header.id)
+      attached.add(header.id)
+      reconciled += 1
+    } catch {
+      // Non-fatal: skip unreadable or transient headers and continue reconciling the rest.
+    }
+  }
+  return reconciled
+}
+
+/**
+ * Flush and attach a freshly created live demo session to the dedicated workspace right
+ * before `followup()`, so it appears under「测试」immediately rather than flashing in「未分组」.
+ */
+export async function attachLiveSessionEarly(
+  ctx: Context,
+  workspace: WorkspaceLike,
+  session: SessionLike | undefined,
+): Promise<void> {
+  if (session === undefined) return
+  try {
+    await sessionStoreOf(ctx)?.flush?.(session)
+    await workspace.attachSession(session.id)
+  } catch {
+    // Non-fatal: `finalizeLiveDemoConversation` will retry with workspace recovery after the turn.
+  }
+}
+
+/**
+ * Attach one session id to `workspace`, recovering by re-ensuring the workspace once if the
+ * handle went stale (e.g. deleted mid-run).
+ */
+async function attachWithWorkspaceRecovery(
+  ctx: Context,
+  workspace: WorkspaceLike,
+  sessionId: string,
+): Promise<WorkspaceLike> {
+  try {
+    await workspace.attachSession(sessionId)
+    return workspace
+  } catch (firstErr) {
+    const recovered = await ensureDemoWorkspace(ctx, workspace.title)
+    if (recovered === undefined) throw firstErr
+    await recovered.attachSession(sessionId)
+    return recovered
+  }
+}
+
+/**
+ * Archive every non-archived `sh-demo-*` session belonging to the dedicated demo workspace
+ * via DSH's native `workspaceRegistry.archiveSession()`, cleanly clearing the sidebar
+ * without deleting the「测试」workspace (which would spill sessions into「未分组」).
+ */
+export async function archiveDemoWorkspaceSessions(
+  ctx: Context,
+  title: string = DEFAULT_DEMO_WORKSPACE_TITLE,
+  env?: LedgerPathEnv,
+): Promise<ArchiveDemoWorkspaceResult> {
+  const workspaceTitle = normalizeWorkspaceTitle(title)
+  const registry = workspaceRegistryOf(ctx)
+  if (registry === undefined || typeof registry.archiveSession !== 'function') {
+    return { ok: false, archived: 0, workspaceTitle, error: 'archive_unavailable' }
+  }
+  const alreadyArchived = new Set<string>(registry.archivedSessionIds ?? [])
+  const candidates = new Set<string>()
+  const targetKey = canonicalPathKey(resolveDemoWorkspaceDir(env))
+  try {
+    for (const ws of registry.list?.() ?? []) {
+      if (typeof ws?.path !== 'string' || canonicalPathKey(ws.path) !== targetKey) continue
+      for (const id of ws.sessionIds ?? []) {
+        if (id.startsWith('sh-demo-') && !alreadyArchived.has(id)) candidates.add(id)
+      }
+    }
+  } catch {
+    // Continue with persistence listing below.
+  }
+  const persistence = sessionPersistenceOf(ctx)
+  if (persistence?.list !== undefined) {
+    try {
+      const headers = await persistence.list()
+      for (const header of headers) {
+        if (typeof header?.id !== 'string' || !header.id.startsWith('sh-demo-')) continue
+        if (typeof header.cwd !== 'string' || header.cwd.trim().length === 0) continue
+        if (alreadyArchived.has(header.id)) continue
+        if (canonicalPathKey(header.cwd) === targetKey) candidates.add(header.id)
+      }
+    } catch {
+      // Best-effort scan.
+    }
+  }
+  let archived = 0
+  for (const id of candidates) {
+    try {
+      await registry.archiveSession(id)
+      archived += 1
+    } catch {
+      // Ignore individual misses (e.g. session removed concurrently).
+    }
+  }
+  return { ok: true, archived, workspaceTitle }
+}
+
 /** Normalize a caller-supplied workspace display title, falling back to `测试`. */
 export function normalizeWorkspaceTitle(raw: unknown): string {
   if (typeof raw !== 'string') return DEFAULT_DEMO_WORKSPACE_TITLE
@@ -211,7 +369,9 @@ export async function ensureDemoWorkspace(
   if (registry === undefined) return undefined
   const dir = resolveDemoWorkspaceDir(env)
   mkdirSync(dir, { recursive: true })
-  return registry.create(dir, normalizeWorkspaceTitle(title))
+  const workspace = await registry.create(dir, normalizeWorkspaceTitle(title))
+  await reconcileDemoWorkspaceSessions(ctx, workspace)
+  return workspace
 }
 
 function outcomePrefix(outcome: DemoCaseOutcome | undefined): string {
@@ -495,11 +655,11 @@ export async function finalizeLiveDemoConversation(input: {
   try {
     pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome))
     await sessionStoreOf(ctx)?.flush?.(session)
-    await workspace.attachSession(session.id)
+    const activeWorkspace = await attachWithWorkspaceRecovery(ctx, workspace, session.id)
     return {
       saved: true,
-      workspaceId: workspace.id,
-      workspaceTitle: workspace.title,
+      workspaceId: activeWorkspace.id,
+      workspaceTitle: activeWorkspace.title,
       ...(warning === undefined ? {} : { warning }),
     }
   } catch (error) {
@@ -525,22 +685,26 @@ export async function materializeReplayDemoConversation(input: {
   readonly workspace: WorkspaceLike
   readonly entry: DemoSelection
   readonly state: DemoLiveCaseState
+  /** Reuse an already-open durable session (e.g. Replay `host_pipeline` before `handle.dispose()`). */
+  readonly existingSession?: SessionLike
 }): Promise<SaveDemoConversationResult> {
-  const { ctx, workspace, entry, state } = input
+  const { ctx, workspace, entry, state, existingSession } = input
   const store = sessionStoreOf(ctx)
   const agents = replayAgentRegistryOf(ctx)
   const canUseStoreFallback = store !== undefined
     && typeof store.prepare === 'function'
     && typeof store.enter === 'function'
     && typeof store.announce === 'function'
-  if (agents === undefined && !canUseStoreFallback) {
+  if (existingSession === undefined && agents === undefined && !canUseStoreFallback) {
     return { saved: false, error: 'session_store_unavailable' }
   }
   let detach: (() => void) | undefined
   let agentHandle: ReplayAgentHandleLike | undefined
   try {
     let session: SessionLike
-    if (agents !== undefined) {
+    if (existingSession !== undefined) {
+      session = existingSession
+    } else if (agents !== undefined) {
       agentHandle = await agents.create({
         sessionId: state.sessionId,
         meta: { cwd: workspace.path },
@@ -582,7 +746,8 @@ export async function materializeReplayDemoConversation(input: {
       ? `${entry.case.text}（工具返回为已脱敏合成载荷：${entry.case.result.synth}）`
       : entry.case.text
 
-    appendBalancedReportTurn(session, 1, {
+    const turn = nextTurnNumber(readSessionEvents(session))
+    appendBalancedReportTurn(session, turn, {
       userPrompt,
       syntheticTool,
       reportMarkdown: formatConciseConversationReply(state),
@@ -590,11 +755,11 @@ export async function materializeReplayDemoConversation(input: {
     })
     pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome))
     await store?.flush?.(session)
-    await workspace.attachSession(session.id)
+    const activeWorkspace = await attachWithWorkspaceRecovery(ctx, workspace, session.id)
     return {
       saved: true,
-      workspaceId: workspace.id,
-      workspaceTitle: workspace.title,
+      workspaceId: activeWorkspace.id,
+      workspaceTitle: activeWorkspace.title,
     }
   } catch (error) {
     return {

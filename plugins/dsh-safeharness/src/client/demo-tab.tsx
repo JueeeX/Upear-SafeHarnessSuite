@@ -9,6 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
+  DemoArchiveWorkspaceValue,
   DemoCaseOutcome,
   DemoCatalogValue,
   DemoExportValue,
@@ -30,6 +31,7 @@ export interface DemoClientFace {
   readonly demoCancel?: () => Promise<DemoRunSnapshot | null>
   readonly demoExport?: (format: 'json' | 'html') => Promise<DemoExportValue>
   readonly demoTopology?: () => Promise<DemoTopologySnapshot>
+  readonly demoArchiveWorkspace?: (workspaceTitle?: string) => Promise<DemoArchiveWorkspaceValue>
   readonly refreshConversations?: (options?: { readonly fresh?: boolean }) => Promise<void>
   readonly openConversation?: (sessionId: string, targetView?: ConversationTargetView) => Promise<OpenConversationResult>
 }
@@ -214,6 +216,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
 
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null)
   const [followActive, setFollowActive] = useState<boolean>(true)
+  const [archivingWorkspace, setArchivingWorkspace] = useState<boolean>(false)
   const [suiteFilter, setSuiteFilter] = useState<string>('all')
   const [kindFilter, setKindFilter] = useState<CaseFilterKind>('all')
   const [search, setSearch] = useState<string>('')
@@ -458,6 +461,28 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
     }
   }, [face])
 
+  const handleArchiveWorkspace = useCallback(async (): Promise<void> => {
+    if (face.demoArchiveWorkspace === undefined || archivingWorkspace) return
+    setArchivingWorkspace(true)
+    setActionErr(null)
+    try {
+      const res = await face.demoArchiveWorkspace(catalog?.defaultWorkspaceTitle)
+      if (face.refreshConversations !== undefined) {
+        await face.refreshConversations({ fresh: true }).catch(() => undefined)
+      }
+      setNavNotice({
+        tone: 'info',
+        text: res.archived > 0
+          ? `已归档 ${res.archived} 条历史测试对话（工作区「${res.workspaceTitle}」已保留，避免遗落至未分组）。`
+          : `工作区「${res.workspaceTitle}」暂无需要归档的历史测试对话。`,
+      })
+    } catch (error) {
+      setActionErr(formatError(error))
+    } finally {
+      setArchivingWorkspace(false)
+    }
+  }, [face, archivingWorkspace, catalog])
+
   const focusedCase = useMemo<DemoLiveCaseState | null>(() => {
     if (snapshot === null || snapshot.cases.length === 0) return null
     if (followActive && snapshot.activeCaseId !== null) {
@@ -624,6 +649,17 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             <button type="button" className="shp-btn shp-btn-sm" disabled={loadingCatalog || isRunning} onClick={() => { void loadCatalogAndStatus() }}>
               {loadingCatalog ? '扫描中…' : '刷新目录'}
             </button>
+            {catalog?.workspaceAvailable && face.demoArchiveWorkspace !== undefined && !isRunning ? (
+              <button
+                type="button"
+                className="shp-btn shp-btn-sm"
+                disabled={archivingWorkspace}
+                title="归档历史测试对话（保留「测试」工作区，避免删工作区导致对话散落到「未分组」）"
+                onClick={() => { void handleArchiveWorkspace() }}
+              >
+                {archivingWorkspace ? '归档中…' : '归档测试历史'}
+              </button>
+            ) : null}
             {snapshot !== null && !isRunning ? (
               <>
                 <button type="button" className="shp-btn shp-btn-sm" disabled={exporting !== null} onClick={() => { void handleExport('html') }}>
@@ -763,7 +799,17 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             </>
           ) : (
             <span className="shp-demo-hint">
-              默认模型：<code>{catalog?.defaultModel ? `${catalog.defaultModel.provider}/${catalog.defaultModel.model}` : '自动跟随'}</code> · 每条用例独立会话与内存模拟工具（应用层隔离），勾选入库后按正常对话各自落盘
+              主模型：<code>{catalog?.defaultModel ? `${catalog.defaultModel.provider}/${catalog.defaultModel.model}` : '自动跟随'}</code>
+              {' · '}
+              语义判官（跟随设置页）：
+              <code>
+                {judgeReady && catalog !== null
+                  ? `输入:${catalog.judgeRoute.inputMode} / 结果:${catalog.judgeRoute.resultMode} / 输出:${catalog.judgeRoute.enabled ? 'on' : 'off'} (${catalog.judgeRoute.model})`
+                  : '未配置'}
+              </code>
+              {' '}
+              <button type="button" className="shp-btn shp-btn-xs" onClick={onOpenSettings}>去设置页调整</button>
+              {' · 端到端真实走完 Agent Loop（含模型推理与内存模拟工具）'}
             </span>
           )}
         </div>

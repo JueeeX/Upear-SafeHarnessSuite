@@ -42,6 +42,7 @@ import {
   PANEL_STATUS_ENDPOINT,
 } from '../panel/protocol.js'
 import type {
+  DemoArchiveWorkspaceValue,
   DemoCatalogValue,
   DemoExportValue,
   DemoRunSnapshot,
@@ -187,6 +188,8 @@ export interface PanelFace {
   readonly demoTopology?: () => Promise<DemoTopologySnapshot>
   /** Read SafeHarness 7-node trace for one conversation session (1.23.0). */
   readonly demoSessionTrace?: (sessionId: string) => Promise<DemoSessionTraceValue>
+  /** Archive historical `sh-demo-*` sessions under the demo workspace via native DSH archive (1.24.3). */
+  readonly demoArchiveWorkspace?: (workspaceTitle?: string) => Promise<DemoArchiveWorkspaceValue>
   /** Refresh DSH client sidebar baselines for workspaces and sessions (1.23.0; `fresh` in 1.24.0). */
   readonly refreshConversations?: (options?: { readonly fresh?: boolean }) => Promise<void>
   /** Switch DSH's main canvas to a persisted session and best-effort dismiss the modal (1.23.0). */
@@ -536,6 +539,10 @@ export function apply(ctx: ClientContextLike): void {
     demoExport: async (format) => (await call(PANEL_DEMO_ENDPOINT, { op: 'export', format })) as DemoExportValue,
     demoTopology: async () => (await call(PANEL_DEMO_ENDPOINT, { op: 'topology' })) as DemoTopologySnapshot,
     demoSessionTrace: loadSessionTrace,
+    demoArchiveWorkspace: async (workspaceTitle) => (await call(PANEL_DEMO_ENDPOINT, {
+      op: 'archive-workspace',
+      ...(workspaceTitle === undefined ? {} : { workspaceTitle }),
+    })) as DemoArchiveWorkspaceValue,
     refreshConversations: async (options) => { await refreshHostLists(ctx, options?.fresh === true) },
     openConversation: (sessionId, targetView) => openHostConversation(ctx, sessionId, targetView, closeHost),
   })

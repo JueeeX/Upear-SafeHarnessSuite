@@ -593,6 +593,19 @@ async function demoEnvelope(manager: DemoRunManager | undefined, body: Record<st
   if (op === 'status') return { ok: true, value: manager.status() }
   if (op === 'cancel') return { ok: true, value: manager.cancel() }
   if (op === 'topology') return { ok: true, value: manager.topology() }
+  if (op === 'archive-workspace') {
+    if (body.workspaceTitle !== undefined && !isValidWorkspaceTitle(body.workspaceTitle)) {
+      return { ok: false, error: { code: 'invalid_body', message: 'workspaceTitle must be a 1-64 char string without control characters' } }
+    }
+    try {
+      const archived = await manager.archiveWorkspace(typeof body.workspaceTitle === 'string' ? body.workspaceTitle.trim() : undefined)
+      return archived.ok
+        ? { ok: true, value: archived }
+        : { ok: false, error: { code: archived.error ?? 'archive_failed', message: 'failed to archive demo workspace sessions' } }
+    } catch {
+      return { ok: false, error: { code: 'archive_failed', message: 'failed to archive demo workspace sessions' } }
+    }
+  }
   if (op === 'session-trace') {
     const rawId = body.sessionId
     if (typeof rawId !== 'string' || rawId.trim().length === 0 || rawId.length > 160 || /[\u0000-\u001f\u007f]/u.test(rawId)) {
@@ -661,7 +674,7 @@ async function demoEnvelope(manager: DemoRunManager | undefined, body: Record<st
       ? { ok: true, value: started.snapshot }
       : { ok: false, error: { code: started.code, message: started.message } }
   }
-  return { ok: false, error: { code: 'invalid_body', message: 'op must be catalog, start, status, cancel, export, topology or session-trace' } }
+  return { ok: false, error: { code: 'invalid_body', message: 'op must be catalog, start, status, cancel, export, topology, session-trace or archive-workspace' } }
 }
 
 /** Stable, content-free message per patrol failure code. */

@@ -329,7 +329,9 @@ describe('createDemoRunManager (1.22.0)', () => {
       expect(liveRes.ok).toBe(true)
       expect(seenMetas[0]?.origin).toBeUndefined()
       expect(typeof seenMetas[0]?.cwd).toBe('string')
-      expect(flushed).toHaveLength(1)
+      // 1.24.3: flushed + attached early before followup() and idempotently again at finalize.
+      expect(flushed).toHaveLength(2)
+      expect(new Set(flushed).size).toBe(1)
       expect(attached).toEqual(flushed)
       expect(liveRes.snapshot?.workspace?.title).toBe('测试')
       expect(liveRes.snapshot?.workspace?.savedCount).toBe(1)
@@ -427,5 +429,76 @@ describe('createDemoRunManager (1.22.0)', () => {
     } finally {
       process.chdir(prevCwd)
     }
+  })
+
+  it('persists ALL input, tool, and result cases to workspace「测试」when Replay enables both recordLedger and saveToWorkspace (1.24.4)', async () => {
+    const dir = makeSuitesDir(SAMPLE_SUITES)
+
+    const createdCalls: Array<{ readonly sessionId: string; readonly cwd?: string; readonly origin?: string }> = []
+    const attached: string[] = []
+    const workspaceRegistry = {
+      create: async (path: string, title?: string) => ({
+        id: 'ws-replay-host',
+        path,
+        title: title ?? '测试',
+        attachSession: async (id: string) => {
+          const rec = createdCalls.find((c) => c.sessionId === id)
+          if (rec?.cwd !== path) throw new Error(`cwd mismatch for ${id}: ${String(rec?.cwd)}`)
+          attached.push(id)
+        },
+      }),
+    }
+    const agentsService = {
+      create: async (opts: { sessionId: string; meta?: { cwd?: string; origin?: string }; setup?: (agentCtx: unknown) => void }) => {
+        createdCalls.push({ sessionId: opts.sessionId, cwd: opts.meta?.cwd, origin: opts.meta?.origin })
+        const events: Array<{ type: string; seq: number; data?: Record<string, unknown> }> = []
+        const session = {
+          id: opts.sessionId,
+          snapshotEvents: () => events,
+          append: (type: string, data: unknown) => {
+            const seq = events.length
+            events.push({ type, seq, data: (data ?? undefined) as Record<string, unknown> | undefined })
+            return { seq }
+          },
+        }
+        opts.setup?.({
+          tools: { restrict: () => () => undefined, register: () => () => undefined },
+          prompt: { register: () => () => undefined },
+          on: () => () => undefined,
+        })
+        return {
+          agent: { id: opts.sessionId, session, followup: () => undefined, whenIdle: async () => undefined },
+          dispose: async () => undefined,
+        }
+      },
+    }
+    const toolsService = {
+      schemas: () => [],
+      execute: async () => ({ content: [{ type: 'text', text: 'ok' }], isError: false }),
+    }
+    const sessionsService = { flush: async () => true }
+    const { host, runtime } = createFakeHost({
+      config: { preset: 'balanced', input: { mode: 'enforce' }, tools: { mode: 'enforce' }, results: { mode: 'enforce' } },
+      services: { agents: agentsService, tools: toolsService, workspaceRegistry, sessions: sessionsService },
+    })
+    const mgr = createDemoRunManager({ ctx: host.ctx as never, runtime, packagedRulesDir: dir, logger })
+    const res = await mgr.runAndWait({
+      mode: 'replay',
+      scope: 'suites',
+      perSuite: 1,
+      recordLedger: true,
+      saveToWorkspace: true,
+    })
+    expect(res.ok).toBe(true)
+    const totalCases = res.snapshot!.cases.length
+    expect(totalCases).toBe(4) // 2 input + 1 tool + 1 result
+    expect(res.snapshot?.workspace?.savedCount).toBe(totalCases)
+    expect(res.snapshot?.cases.every((c) => c.conversationSaved === true)).toBe(true)
+    expect(attached).toHaveLength(totalCases)
+    // Every sessionId must be created exactly once with cwd === demo-workspace (never origin=subagent).
+    expect(createdCalls).toHaveLength(totalCases)
+    expect(new Set(createdCalls.map((c) => c.sessionId)).size).toBe(totalCases)
+    expect(createdCalls.every((c) => typeof c.cwd === 'string' && c.origin === undefined)).toBe(true)
+    mgr.dispose()
   })
 })
