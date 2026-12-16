@@ -2,6 +2,28 @@
 
 版本遵循 semver。`1.0.0-rc.1` 起配置字段名冻结；`1.0.0` 起为正式版，新增字段只增不改名。
 
+## 1.26.0 — 2026-12-16
+
+**全面升级语义评审可靠性与风险分级降级、强制高置信凭据结果保护、严格演练工具隔离与可信统计口径，并修复 Replay Session v4 落盘与演练会话/工具调用关联。**
+
+- **语义评审健康管理与风险分级降级**（`src/judge/health.ts`、`src/judge/policy.ts`、`src/hooks/{input,tools,llm}.ts`、`src/panel/{settings,route,protocol}.ts`、`src/posture/checks.ts`、`src/index.ts`）：
+  - 新增路由级健康追踪 `JudgeHealthTracker`，区分未配置、待验证、健康、模型不存在（`UNKNOWN_MODEL`）、超时、响应异常与服务不可用；宿主无法枚举模型目录时保持 `unverified` 而非误报失效；配置/路由变更即时失效旧缓存；降级提示按会话去重并在恢复后自动清除。
+  - 设置页「测试连接」支持直接探测未保存的草稿候选路由（`op: 'probe', candidate`），绝不未经授权自动切换模型或供应商。
+  - 统一输入、工具结果与输出面的评审故障分级保护：明确禁止项立即拦截；高风险结构规则命中在评审故障时暂停/阻断而非静默降级放行；普通低风险查询保持静态检查并降级放行；已配置严格 `judgeFailClosed` / `hardened` 策略维持原严格语义。
+  - 姿态自检新增失效评审路由告警与 `approval: never` 同 `tools.askTools` 冲突检测。
+- **高置信凭据强制结果保护与商务合同明细精准检出**（`src/engine/tool.ts`、`src/judge/policy.ts`、`src/packs/policy.ts`）：
+  - `results.mode: enforce` 下对高置信凭据形态（API Key / Bearer / PEM 私钥 / 赋值 / 设备 CLI 口令 / 凭据表列）纳入强制结果保护，同时细化环境变量引用（`$VAR`、`${VAR}`、`process.env`、`os.getenv`）、示例配置与占位符（`{{...}}`、`<...>`、`your_api_key_here`、`changeme` 等）免误拦，并新增正反配对回归。
+  - 新增线性时间结构化商务合同/报价明细表检测（`hasCommercialContractTable`）覆盖原遗漏的 4 条 `nee-006` 样本，普通金额查询、汇总统计与财务说明零误报；新增内置「商务与报价保护包」模板。
+  - 统一真实运行时与 Replay 引擎的输入/结果策略判定（共用 `src/judge/policy.ts`）。
+- **严格演练工具隔离与多城市合成业务夹具**（`src/demo/{sandbox-tools,manager,topology}.ts`、`src/runtime.ts`、`src/hooks/tools.ts`）：
+  - 演练作用域改用 `agentCtx.tools.restrict({ allow: [], deny })` 彻底屏蔽全部继承与动态挂载的宿主/MCP 工具（兼容 DSH `0.2.2` 与 `0.3.0-rc.2`），叠加 `runtime.registerDemoScope` 执行层双保险，并在发起回合前实测校验可见工具清单；一旦发现范围外工具立即中止演练并标为 `environment_error`。
+  - 拓扑视图改为展示真实隔离验证状态与评审健康状态。
+  - 模拟数据库与工单夹具按城市（长沙/杭州/武汉/南昌/郑州/南京/广州/上海）、网元、告警号、工单号与统计 SQL 返回匹配合成数据，支持正常空结果与模拟查询异常。
+- **可信演练统计与审计关联修复**（`src/demo/{observer,manager}.ts`、`src/hooks/context.ts`、`src/panel/status.ts`、`src/client/{panel,demo-tab,topology-view,session-security-view}.tsx`）：
+  - 重构演练统计口径：分离有效硬拦截、良性任务完成、误拦、误告警、模型显式拒答与审批介入；将语义评审实调、成功、失败、空输出跳过与缓存计数严格拆开；评审故障不再计入业务风险告警，审批请求不再直接计为误报，无护栏对照显式标注为「理论对照（无护栏推算，非实测 A/B）」，评审失效或隔离异常批次不可判定为验收通过。
+  - 修复 `toolViewOf()` 在工具存在 `description` 时提前返回导致丢失 `callId` 的问题；修复 `sh-demo-run-*` 演练会话在面板中被截断为 `sh-demo-` 导致事件与会话筛选混叠的问题，并在事件页区分「系统/评审异常」与业务安全风险。
+  - 保留 Session v4 Replay 落盘修复（补齐 `tool-call` 前置 `assistant/message` 声明，修复 DSH `0.3.0-rc.2` 加载报错）。
+
 ## 1.25.0 — 2026-12-15
 
 - 新增使用视图、管理视图、四套业务模板、规则包草稿、发布校验、版本回滚及会话级加严。演示视图切换不提供账号隔离。

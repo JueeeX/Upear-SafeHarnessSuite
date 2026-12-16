@@ -229,9 +229,9 @@ export function toolViewOf(
     arguments: exec.arguments,
     argsBytes: argsByteLength(exec.arguments),
     tags: resolveTags(exec.name, config.tools.tagOverrides),
+    ...(description === undefined ? {} : { description }),
+    ...(callId === undefined ? {} : { callId }),
   }
-  if (description !== undefined) return { ...view, description }
-  if (callId !== undefined) return { ...view, callId }
   return view
 }
 

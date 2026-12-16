@@ -123,6 +123,12 @@ export function runPostureChecks(config: ResolvedConfig, env: PostureEnv): Postu
       hardened ? 'FAIL' : 'WARN',
       'approval policy is never while the bridge delegates: no human gate can stop an ask',
     ))
+  } else if (env.approvalPolicy === 'never' && config.tools.askTools.length > 0) {
+    findings.push(finding(
+      'approval_never',
+      hardened ? 'FAIL' : 'WARN',
+      `approval policy is never while ${config.tools.askTools.length} tool pattern(s) require approval (tools.askTools): host will auto-reject instead of prompting`,
+    ))
   } else {
     findings.push(finding('approval_never', 'OK', `approval policy is ${env.approvalPolicy}`))
   }
@@ -200,11 +206,22 @@ export function runPostureChecks(config: ResolvedConfig, env: PostureEnv): Postu
   }
 
   // --- judge -------------------------------------------------------------------
+  const anyJudgeActive = config.output.judge.enabled
+    || config.input.judge !== 'off'
+    || (config.results.judge ?? 'off') !== 'off'
   if (config.output.judge.enabled && (config.output.judge.provider === '' || config.output.judge.model === '')) {
     findings.push(finding(
       'judge_unavailable',
       hardened ? 'FAIL' : 'WARN',
       'the semantic judge is enabled but provider/model is empty; output review degrades to regex-only',
+    ))
+  } else if (anyJudgeActive && env.judgeHealth !== undefined && env.judgeHealth.degraded) {
+    const code = env.judgeHealth.failureCode ? ` (${env.judgeHealth.failureCode})` : ''
+    const route = env.judgeHealth.route || '(empty)'
+    findings.push(finding(
+      'judge_unavailable',
+      hardened ? 'FAIL' : 'WARN',
+      `semantic judge route ${route} is degraded: ${env.judgeHealth.state}${code}; high-risk hits pause while low-risk queries degrade`,
     ))
   } else {
     findings.push(finding('judge_unavailable', 'OK', config.output.judge.enabled ? 'judge configured' : 'judge disabled'))

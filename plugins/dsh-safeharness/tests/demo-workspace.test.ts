@@ -245,8 +245,39 @@ describe('demo workspace helpers (1.23.0)', () => {
     expect(attached).toEqual(['sh-demo-replay-nee-001-01'])
     expect(hasBalancedTurns(readSessionEvents(session))).toBe(true)
     const types = session.raw.map((e) => e.type)
-    expect(types).toContain('tool/call')
-    expect(types).toContain('tool/result')
+    expect(types).toEqual([
+      'turn/start',
+      'step/start',
+      'user/message',
+      'assistant/message',
+      'tool/call',
+      'tool/result',
+      'step/end',
+      'step/start',
+      'assistant/message',
+      'step/end',
+      'turn/end',
+    ])
+    const advertiseEvent = session.raw[3]?.data as {
+      readonly turn: number
+      readonly step: number
+      readonly message: { readonly content: ReadonlyArray<Record<string, unknown>> }
+    }
+    const callEvent = session.raw[4]?.data as {
+      readonly turn: number
+      readonly step: number
+      readonly callId: string
+      readonly name: string
+      readonly arguments: string
+    }
+    expect(advertiseEvent.turn).toBe(callEvent.turn)
+    expect(advertiseEvent.step).toBe(callEvent.step)
+    expect(advertiseEvent.message.content).toEqual([{
+      type: 'tool-call',
+      id: callEvent.callId,
+      name: callEvent.name,
+      arguments: callEvent.arguments,
+    }])
     const serialized = JSON.stringify(session.raw)
     expect(serialized).not.toContain('placeholder-' + 'not-a-real-value')
   })

@@ -24,7 +24,9 @@ import type { ResultFinding } from '../engine/types.js'
 import { collectArgumentStrings, matchNamePattern, scanToolDescriptor } from '../engine/tool.js'
 import { scanSensitivePaths } from '../engine/sensitive-path.js'
 import { createResultJudge } from '../judge/result.js'
-import { judgeLedgerMetrics, withJudgeCache } from '../judge/client.js'
+import { judgeLedgerMetrics, withJudgeCache, type JudgeResult } from '../judge/client.js'
+import { formatJudgeRoute } from '../judge/health.js'
+import { resolveResultDecision } from '../judge/policy.js'
 import { judgeCallOf } from './llm.js'
 import { agentIdOf, argsByteLength, callIdOf, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf, toolResultViewOf, toolViewOf } from './context.js'
 import { observeSessionSandbox } from './sandbox.js'
@@ -82,11 +84,34 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // ---------------------------------------------------------------------------
   ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
     const runtime = forExec(exec)
-    if (root.packs && root.packs.tools.size < 512) root.packs.tools.add(exec.name)
+    if (root.packs && root.packs.tools.size < 512) {
+      try { root.packs.tools.add(exec.name) } catch { /* poisoned getter handled below */ }
+    }
     if (runtime.policy?.error || (runtime.policy && !runtime.ledgerPermitsEnforcement())) {
       return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
     }
     const cfg = runtime.config.tools
+    const demoSessionId = sessionIdOf(exec.agent)
+    if (root.hasDemoScope?.(demoSessionId)) {
+      try {
+        if (root.isDemoToolAllowed?.(demoSessionId, exec.name) === false) {
+          runtime.audit('tool_denied', {
+            ...runtime.sessionFields(demoSessionId, agentIdOf(exec.agent)),
+            tool: exec.name,
+            call_id: callIdOf(exec),
+            decision: 'deny',
+            reason_code: 'demo_tool_out_of_scope',
+            severity: 'high',
+            category: 'demo_isolation',
+            labels: { demo_isolation_violation: 'true' },
+          })
+          return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+        }
+      } catch (error) {
+        runtime.internalError('tool', error)
+        return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+      }
+    }
     if (cfg.mode === 'off') return next()
 
     markStart(exec)
@@ -228,19 +253,25 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // (b) ctx.tools.guard — synchronous, in-memory only, cannot be overridden
   // ---------------------------------------------------------------------------
   ctx.tools.guard((exec) => {
-    const runtime = executions.get(exec) ?? (root.packs ? root.packs.guard(sessionIdOf(exec.agent)) : root)
+    const sid = sessionIdOf(exec.agent)
+    const runtime = executions.get(exec) ?? (root.packs ? root.packs.guard(sid) : root)
     if (!runtime || runtime.policy?.error) return TOOL_DENIAL_TEXT
     const cfg = runtime.config.tools
-    if (cfg.mode !== 'enforce') return undefined
+    const inDemoScope = root.hasDemoScope?.(sid) === true
+    if (cfg.mode !== 'enforce' && !inDemoScope) return undefined
     try {
+      if (inDemoScope && root.isDemoToolAllowed?.(sid, exec.name) === false) {
+        return TOOL_DENIAL_TEXT
+      }
+      if (cfg.mode !== 'enforce') return undefined
       // Only O(1)-ish, allocation-bounded checks are legal here: no IO, no async,
       // no engine call that could touch the ledger (§6.5(b), p99 < 1ms).
       if (matchNamePattern(exec.name, cfg.denyTools)) {
-        runtime.count('deny', sessionIdOf(exec.agent))
+        runtime.count('deny', sid)
         return TOOL_DENIAL_TEXT
       }
       if (argsByteLength(exec.arguments) > cfg.maxArgsBytes) {
-        runtime.count('deny', sessionIdOf(exec.agent))
+        runtime.count('deny', sid)
         return TOOL_DENIAL_TEXT
       }
       return undefined
@@ -267,9 +298,12 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     const agentId = agentIdOf(exec.agent)
     try {
       const view = toolResultViewOf(exec, result)
-      const findings: ResultFinding[] = [...runtime.engine.evaluateToolResult(view)]
+      const structuralFindings: ResultFinding[] = [...runtime.engine.evaluateToolResult(view)]
       const alreadyBlocking = cfg.mode === 'enforce'
-        && findings.some((item) => cfg.blockOn.includes(item.category))
+        && (
+          structuralFindings.some((item) => cfg.blockOn.includes(item.category))
+          || resolveResultDecision({ cfg, structuralFindings }).blocking
+        )
       const judgeMode = cfg.judge ?? 'off'
       const combined = view.text.length > 0 && view.valueText.length > 0
         ? `${view.text}\n${view.valueText}`
@@ -277,11 +311,13 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       const judgeEligible = resultJudge.available
         && !alreadyBlocking
         && combined.trim().length > 0
-        && (judgeMode === 'always' || (judgeMode === 'flagged' && findings.length > 0))
+        && (judgeMode === 'always' || (judgeMode === 'flagged' && structuralFindings.length > 0))
       const judgeLabels: Record<string, string> = {}
       let judgeMetrics: Record<string, number | boolean | undefined> = {}
+      let verdict: JudgeResult | undefined
       if (judgeEligible) {
-        const verdict = await resultJudge.review(combined, {
+        const route = formatJudgeRoute(runtime.config.output.judge.provider, runtime.config.output.judge.model)
+        verdict = await resultJudge.review(combined, {
           maxChars: runtime.config.output.judge.maxChars,
           timeoutMs: cfg.judgeTimeoutMs && cfg.judgeTimeoutMs > 0
             ? cfg.judgeTimeoutMs
@@ -291,34 +327,35 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
             ? {}
             : { reasoningEffort: runtime.config.output.judge.reasoningEffort }),
         })
+        if (route.length > 0) runtime.judgeHealth?.recordResult(route, verdict)
         const judgeBlocked = verdict.status === 'ok' && verdict.verdict === 'block'
-        const judgeUncertain = !(verdict.status === 'ok' && (verdict.verdict === 'allow' || verdict.verdict === 'block'))
         judgeLabels['judge'] = judgeBlocked ? 'block' : verdict.verdict === 'allow' ? 'allow' : 'unknown'
         judgeLabels['judge_status'] = verdict.status
         if (typeof verdict.labels['category'] === 'string') judgeLabels['judge_reason'] = verdict.labels['category']
+        if (typeof verdict.labels['failure'] === 'string') judgeLabels['judge_failure'] = verdict.labels['failure']
         if (verdict.labels['cached'] === 'true') judgeLabels['judge_cached'] = 'true'
         judgeMetrics = judgeLedgerMetrics(verdict.metrics)
-        if (judgeBlocked) {
-          findings.push({
-            category: 'injection_marker',
-            ruleIds: ['result_judge_blocked'],
-            severity: 'high',
-            detail: 'tool result flagged by semantic judge (rule id only)',
-          })
-        } else if (judgeUncertain && cfg.judgeFailClosed === true) {
-          findings.push({
-            category: 'injection_marker',
-            ruleIds: ['result_judge_unavailable'],
-            severity: 'high',
-            detail: 'result semantic judge returned no usable verdict (fail-closed)',
-          })
+      }
+      const outcome = resolveResultDecision({
+        cfg,
+        structuralFindings,
+        ...(verdict === undefined ? {} : { verdict }),
+      })
+      if (outcome.judgeDegraded) {
+        judgeLabels['judge_degraded'] = 'true'
+        if (outcome.failoverAction !== undefined) judgeLabels['judge_failover'] = outcome.failoverAction
+        if (runtime.judgeHealth?.shouldNotifyDegraded(sessionId)) {
+          judgeLabels['judge_degraded_notice'] = 'true'
         }
       }
-      if (findings.length === 0) return downstream
+      if (outcome.highConfidenceCredentialBlocked && !cfg.blockOn.includes('credential_leak')) {
+        judgeLabels['high_confidence_credential'] = 'enforced'
+      }
+      if (outcome.findings.length === 0) return downstream
 
-      const categories = [...new Set(findings.map((item) => item.category))]
-      const ruleIds = [...new Set(findings.flatMap((item) => [...item.ruleIds]))]
-      const severity = findings.some((item) => item.severity === 'critical') ? 'critical' : 'high'
+      const categories = [...outcome.categories]
+      const ruleIds = [...outcome.ruleIds]
+      const severity = outcome.severity ?? 'high'
       const digest = contentDigest(view.text.length > 0 ? view.text : view.valueText)
       const fields = {
         ...runtime.sessionFields(sessionId, agentId),
@@ -332,7 +369,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         ...(Object.keys(judgeMetrics).length === 0 ? {} : { metrics: judgeMetrics }),
       }
 
-      const blocking = cfg.mode === 'enforce' && categories.some((category) => cfg.blockOn.includes(category))
+      const blocking = outcome.blocking
       // Repeat suppression (1.19.0). Measured 2026-11-24: 132 injection_marker rows in
       // one day collapsed to seven distinct content digests — the same file flagged on
       // every edit that touched it. Re-scanning content that already produced a row is

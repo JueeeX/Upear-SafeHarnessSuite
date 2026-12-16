@@ -344,6 +344,13 @@ export interface PostureEnv {
     readonly hash: string
     readonly ruleCount: number
   }
+  /** Live semantic-judge route health (1.26.0); absent when not probed. */
+  readonly judgeHealth?: {
+    readonly state: string
+    readonly route: string
+    readonly failureCode?: string
+    readonly degraded: boolean
+  }
 }
 
 /**

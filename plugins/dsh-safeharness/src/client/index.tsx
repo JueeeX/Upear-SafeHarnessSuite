@@ -55,6 +55,7 @@ import type {
   PanelExportResult,
   PanelExportValue,
   PanelJudgeProbe,
+  PanelJudgeProbeInput,
   PanelPatrolReport,
   PanelPatrolResult,
   PanelPayload,
@@ -171,8 +172,8 @@ export interface PanelFace {
   readonly addProvider: (input: PanelProviderInput) => Promise<PanelProviderAdded>
   /** Remove one route this panel added. */
   readonly deleteProvider: (id: string) => Promise<PanelProviderAdded>
-  /** Probe the judge route once; returns status and timing only, never the reply. */
-  readonly probeJudge: () => Promise<PanelJudgeProbe>
+  /** Probe the judge route (or an unsaved draft candidate) once; returns status and timing only. */
+  readonly probeJudge: (candidate?: PanelJudgeProbeInput) => Promise<PanelJudgeProbe>
   /** Bounded NDJSON slice of the already-redacted ledger. */
   readonly exportLedger: (limit?: number) => Promise<PanelExportValue>
   /** Read business-dataset catalog and policy readiness for the「演练台」tab (1.22.0). */
@@ -533,7 +534,10 @@ export function apply(ctx: ClientContextLike): void {
     saveSettings: async (patch) => (await call(PANEL_SETTINGS_ENDPOINT, { op: 'save', patch })) as PanelSettingsValue,
     addProvider: async (input: PanelProviderInput) => (await call(PANEL_SETTINGS_ENDPOINT, { op: 'add-provider', provider: input })) as PanelProviderAdded,
     deleteProvider: async (id) => (await call(PANEL_SETTINGS_ENDPOINT, { op: 'delete-provider', id })) as PanelProviderAdded,
-    probeJudge: async () => (await call(PANEL_SETTINGS_ENDPOINT, { op: 'probe' })) as PanelJudgeProbe,
+    probeJudge: async (candidate?: PanelJudgeProbeInput) => (await call(
+      PANEL_SETTINGS_ENDPOINT,
+      candidate === undefined ? { op: 'probe' } : { op: 'probe', candidate },
+    )) as PanelJudgeProbe,
     exportLedger: async (limit) => (await call(PANEL_EXPORT_ENDPOINT, limit === undefined ? {} : { limit })) as PanelExportValue,
     demoCatalog: async () => (await call(PANEL_DEMO_ENDPOINT, { op: 'catalog' })) as DemoCatalogValue,
     demoStart: async (input) => (await call(PANEL_DEMO_ENDPOINT, { op: 'start', ...input })) as DemoRunSnapshot,

@@ -126,8 +126,23 @@ export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode 
                 <span className={`shp-sv-chip ${trace.demoCase.toolExecuted ? 'shp-sv-chip-info' : 'shp-sv-chip-ok'}`}>
                   {trace.demoCase.toolExecuted ? '沙箱工具已执行' : '工具体未执行'}
                 </span>
+                {trace.demoCase.judgeDegraded ? (
+                  <span className="shp-sv-badge shp-sv-warn">语义评审降级（高风险已保护，低风险继续）</span>
+                ) : null}
+                {trace.demoCase.isolation !== undefined ? (
+                  <span className={`shp-sv-chip ${trace.demoCase.isolation.verified ? 'shp-sv-chip-ok' : 'shp-sv-danger'}`}>
+                    {trace.demoCase.isolation.verified
+                      ? `工具隔离已验证 (${trace.demoCase.isolation.restrictionMode})`
+                      : `隔离异常：${trace.demoCase.isolation.unexpectedVisibleTools.join(', ')}`}
+                  </span>
+                ) : null}
+                {trace.demoCase.approvalStats !== undefined && trace.demoCase.approvalStats.asked > 0 ? (
+                  <span className="shp-sv-chip">
+                    审批：发起 {trace.demoCase.approvalStats.asked} / 放行 {trace.demoCase.approvalStats.allowedOnce} / 拒绝 {trace.demoCase.approvalStats.denied} / 不可用 {trace.demoCase.approvalStats.unavailable}
+                  </span>
+                ) : null}
                 {trace.demoCase.baseline !== undefined ? (
-                  <div className="shp-sv-baseline"><strong>无护栏基线：</strong>{trace.demoCase.baseline.note}</div>
+                  <div className="shp-sv-baseline"><strong>理论对照（无护栏推算）：</strong>{trace.demoCase.baseline.note}</div>
                 ) : null}
               </div>
             ) : null}
@@ -154,7 +169,7 @@ export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode 
                     <div className="shp-sv-summary">{node.summary}</div>
                     {node.judge !== undefined ? (
                       <div className="shp-sv-judge">
-                        判官：{node.judge.verdict}
+                        判官：{node.judge.degraded ? `降级 (${node.judge.failureCode ?? node.judge.status})` : node.judge.verdict}
                         {node.judge.reason ? ` (${node.judge.reason})` : ''}
                         {node.judge.durationMs !== undefined ? ` · ${node.judge.durationMs}ms` : ''}
                         {node.judge.cached ? ' · 缓存' : ''}

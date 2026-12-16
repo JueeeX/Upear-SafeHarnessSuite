@@ -1078,7 +1078,10 @@ function matchesDecision(decision: string, filter: DecisionFilter): boolean {
 /** True when one event passes the whole filter. */
 function matchEvent(row: PanelEvent, filter: EventFilter): boolean {
   if (filter.workspace !== 'all' && (row.workspace ?? '') !== filter.workspace) return false
-  if (filter.session !== 'all' && row.session !== filter.session) return false
+  if (filter.session !== 'all') {
+    const key = row.sessionId ?? row.session
+    if (key !== filter.session && row.session !== filter.session) return false
+  }
   if (filter.kind !== 'all' && kindGroupOf(row.kind) !== filter.kind) return false
   return matchesDecision(row.decision, filter.decision)
 }
@@ -1164,9 +1167,10 @@ function buildConversations(payload: PanelPayload): ConversationEntry[] {
   const entries: ConversationEntry[] = []
   const known = new Set<string>()
   for (const detail of payload.sessionDetails) {
-    known.add(detail.id)
+    const key = detail.sessionId ?? detail.id
+    known.add(key)
     entries.push({
-      id: detail.id,
+      id: key,
       ...(detail.title === undefined ? {} : { title: detail.title }),
       ...(detail.workspace === undefined ? {} : { workspace: detail.workspace }),
       historical: detail.historical === true,
@@ -1176,7 +1180,7 @@ function buildConversations(payload: PanelPayload): ConversationEntry[] {
   // process forgot after a restart): keep them selectable, newest first.
   const eventOnly = new Map<string, { lastIndex: number; title?: string; workspace?: string }>()
   payload.recentEvents.forEach((row, index) => {
-    const id = row.session
+    const id = row.sessionId ?? row.session
     if (id === undefined || id.length === 0 || known.has(id)) return
     const current = eventOnly.get(id) ?? { lastIndex: index }
     current.lastIndex = index
@@ -1196,7 +1200,8 @@ function buildConversations(payload: PanelPayload): ConversationEntry[] {
   // Fill titles/workspaces that only the ledger rows know (the session page is bounded).
   const byId = new Map(entries.map(entry => [entry.id, entry]))
   for (const row of payload.recentEvents) {
-    const entry = row.session === undefined ? undefined : byId.get(row.session)
+    const key = row.sessionId ?? row.session
+    const entry = key === undefined ? undefined : byId.get(key)
     if (entry === undefined) continue
     if (entry.title === undefined && row.title !== undefined) entry.title = row.title
     if (entry.workspace === undefined && row.workspace !== undefined) entry.workspace = row.workspace
@@ -2066,8 +2071,9 @@ function OverviewTab({ payload, onJump, exportLedger }: {
   const eventCounts = useMemo(() => {
     const counts = new Map<string, number>()
     for (const row of payload.recentEvents) {
-      if (row.session === undefined) continue
-      counts.set(row.session, (counts.get(row.session) ?? 0) + 1)
+      const key = row.sessionId ?? row.session
+      if (key === undefined) continue
+      counts.set(key, (counts.get(key) ?? 0) + 1)
     }
     return counts
   }, [payload.recentEvents])
@@ -2114,14 +2120,22 @@ function OverviewTab({ payload, onJump, exportLedger }: {
               <span className="shp-mode-name">语义评审</span>
               {judge === undefined
                 ? <Badge tone="muted">未上报</Badge>
-                : <Badge tone={judge.enabled ? 'ok' : 'muted'}>{judge.enabled ? '已启用' : '已关闭'}</Badge>}
+                : judge.health?.degraded === true
+                  ? <Badge tone="danger">路由异常 ({judge.health.lastFailureCode ?? judge.health.state})</Badge>
+                  : !judge.available
+                    ? <Badge tone="warn">无 LLM 服务</Badge>
+                    : judge.health?.state === 'healthy'
+                      ? <Badge tone="ok">评审健康</Badge>
+                      : <Badge tone={judge.enabled || judge.inputMode !== 'off' || judge.resultMode !== 'off' ? 'accent' : 'muted'}>
+                        {judge.health?.state === 'unverified' ? '已配置·待验证' : judge.enabled ? '已启用' : '已关闭'}
+                      </Badge>}
               {judge === undefined
                 ? <span className="shp-mode-meaning">当前服务端版本还没有上报评审事实（需要 1.7.0）</span>
                 : (
                   <span className="shp-mode-meaning">
-                    {`${judge.provider.length > 0 ? judge.provider : '宿主默认'} / ${judge.model.length > 0 ? judge.model : '宿主默认'}`}
-                    {judge.scope === 'always' ? ' · 评审全部输出' : ' · 只评审已标记输出'}
-                    {judge.available ? '' : ' · 本 profile 无 llm 服务'}
+                    {`${judge.provider.length > 0 ? judge.provider : '未配置'} / ${judge.model.length > 0 ? judge.model : '未配置'}`}
+                    {` · 输入:${judge.inputMode ?? '—'} / 结果:${judge.resultMode ?? '—'} / 输出:${judge.enabled ? judge.scope : 'off'}`}
+                    {judge.available ? ' · LLM 服务在线' : ' · 本 profile 无 llm 服务'}
                   </span>
                 )}
             </div>
@@ -2137,10 +2151,11 @@ function OverviewTab({ payload, onJump, exportLedger }: {
           ) : (
             <ul className="shp-list">
               {sessions.map(detail => {
-                const events = eventCounts.get(detail.id) ?? 0
+                const sessionKey = detail.sessionId ?? detail.id
+                const events = eventCounts.get(sessionKey) ?? 0
                 return (
-                  <li key={detail.id}>
-                    <button type="button" className="shp-session" onClick={() => { onJump(detail.id) }}>
+                  <li key={sessionKey}>
+                    <button type="button" className="shp-session" onClick={() => { onJump(sessionKey) }}>
                       <span className="shp-session-top">
                         <span className="shp-session-title">{conversationText(detail.id, detail.title, detail.workspace)}</span>
                         <span className="shp-mono">{detail.id}</span>
@@ -2431,6 +2446,7 @@ function EventsTab({ payload, filter, onFilter }: {
                       <span className="shp-tl-top">
                         <Badge tone={tone}>{DECISION_LABELS[row.decision] ?? (row.decision.length > 0 ? row.decision : '—')}</Badge>
                         <Badge tone="muted">{KIND_LABELS[row.kind] ?? row.kind}</Badge>
+                        {row.systemFault === true ? <Badge tone="warn">系统/评审异常</Badge> : null}
                         <span className="shp-tl-title">{eventTitle(row)}</span>
                         <span className="shp-spacer" />
                         <span className="shp-mono shp-tl-time">{formatEventTime(row.ts)}</span>
@@ -2443,6 +2459,12 @@ function EventsTab({ payload, filter, onFilter }: {
                         <span>{workspaceLabel(row.workspace)}</span>
                         <span>·</span>
                         <span>规则 {row.rules}</span>
+                        {row.callId === undefined ? null : (
+                          <>
+                            <span>·</span>
+                            <code className="shp-mono">调用 {row.callId}</code>
+                          </>
+                        )}
                         {row.argsHash === undefined ? null : (
                           <>
                             <span>·</span>
@@ -2465,7 +2487,8 @@ function EventsTab({ payload, filter, onFilter }: {
                           <DefRow term="命中规则" desc={row.ruleIds.length === 0
                             ? `无（规则数 ${row.rules}）`
                             : <code className="shp-mono">{row.ruleIds.join(' · ')}</code>} />
-                          <DefRow term="会话" desc={row.session === undefined ? '无会话' : <code className="shp-mono">{row.session}</code>} />
+                          {row.callId === undefined ? null : <DefRow term="工具调用 ID" desc={<code className="shp-mono">{row.callId}</code>} />}
+                          <DefRow term="会话" desc={row.session === undefined ? '无会话' : <code className="shp-mono">{row.sessionId ?? row.session}</code>} />
                           <DefRow term="工作区" desc={row.workspace ?? '未记录'} />
                           <DefRow term="时间" desc={formatTime(row.ts)} />
                         </dl>
@@ -3487,11 +3510,23 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
 
   const runProbe = useCallback((): void => {
     setProbe({ status: 'running' })
-    void face.probeJudge().then(
+    const draft = view.status === 'ready' ? view.data.judge : undefined
+    const parsedTimeout = draft !== undefined && /^\d+$/u.test(draft.timeoutMs.trim()) ? Number(draft.timeoutMs.trim()) : undefined
+    const parsedTokens = draft !== undefined && /^\d+$/u.test(draft.maxTokens.trim()) ? Number(draft.maxTokens.trim()) : undefined
+    const candidate = draft === undefined
+      ? undefined
+      : {
+        provider: draft.provider.trim(),
+        model: draft.model.trim(),
+        ...(parsedTimeout !== undefined ? { timeoutMs: parsedTimeout } : {}),
+        ...(parsedTokens !== undefined ? { maxTokens: parsedTokens } : {}),
+        reasoningEffort: draft.reasoningEffort.trim(),
+      }
+    void face.probeJudge(candidate).then(
       (value) => { setProbe({ status: 'done', probe: value }) },
       (error: unknown) => { setProbe({ status: 'error', code: codeOf(error) }) },
     )
-  }, [face])
+  }, [face, view])
 
   const saveNow = useCallback((): void => {
     const patch = patchResult.patch
@@ -4115,8 +4150,19 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
         hint={`preset ${value.preset} · 关闭后只做结构规则判定`}
         actions={(
           <>
-            <Badge tone={judge.enabled ? 'ok' : 'muted'}>{judge.enabled ? '已启用' : '已关闭'}</Badge>
-            <Badge tone={value.judge.available ? 'accent' : 'warn'}>{value.judge.available ? 'llm 可用' : '本 profile 无 llm'}</Badge>
+            <Badge tone={judge.enabled ? 'ok' : 'muted'}>{judge.enabled ? '输出评审已启用' : '输出评审已关闭'}</Badge>
+            <Badge tone={value.judge.available ? 'accent' : 'warn'}>{value.judge.available ? 'LLM 服务在线' : '本 profile 无 llm'}</Badge>
+            {value.judge.health !== undefined ? (
+              <Badge tone={value.judge.health.degraded ? 'danger' : value.judge.health.state === 'healthy' ? 'ok' : 'muted'}>
+                {value.judge.health.state === 'healthy' ? '路由健康'
+                  : value.judge.health.state === 'unknown_model' ? '路由失效 (UNKNOWN_MODEL)'
+                    : value.judge.health.state === 'timeout' ? '路由超时'
+                      : value.judge.health.state === 'bad_response' ? '响应异常'
+                        : value.judge.health.state === 'unavailable' ? '路由不可用'
+                          : value.judge.health.state === 'unconfigured' ? '路由未配置'
+                            : '待探测验证'}
+              </Badge>
+            ) : null}
           </>
         )}
       >
@@ -4205,16 +4251,26 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
           {probe.status === 'done' ? (
             <span className="shp-probe shp-num">
               <Badge tone={probeTone(probe.probe.status)}>{probe.probe.status}</Badge>
+              {probe.probe.isDraft === true ? <Badge tone="accent">草稿预检</Badge> : null}
               <span>{probe.probe.route}</span>
               <span>{probe.probe.elapsedMs} ms</span>
-              <code className="shp-mono">verdict {probe.probe.verdict}{probe.probe.blocked ? ' · 判定拦截' : ''}</code>
+              <code className="shp-mono">
+                verdict {probe.probe.verdict}
+                {probe.probe.blocked ? ' · 判定拦截' : ''}
+                {probe.probe.failureCode ? ` · ${probe.probe.failureCode}` : ''}
+              </code>
             </span>
           ) : null}
           {probe.status === 'error' ? <span className="shp-line-error" role="alert">{settingsErrorMessage(probe.code)}</span> : null}
-          {probe.status === 'idle' ? <span className="shp-hint">发送一次最小的结构化请求；只回报状态与耗时，不显示模型回复。</span> : null}
+          {probe.status === 'idle' ? <span className="shp-hint">测试当前表单草稿路由；只回报状态与耗时，验证通过后再保存。</span> : null}
         </div>
+        {value.judge.health?.degraded === true && value.judge.health.candidates.length > 0 ? (
+          <p className="shp-line-error">
+            当前保存的评审路由异常（{value.judge.health.lastFailureCode ?? value.judge.health.state}）。已发现已授权候选模型：{value.judge.health.candidates.slice(0, 6).join('、')}。请选中后点击「测试连接」验证并保存（插件不会自动切换模型）。
+          </p>
+        ) : null}
         <p className="shp-card-hint">
-          路由留空表示使用宿主默认。保存后宿主的热更新会立即使用新路由，不需要重启。
+          输入评审、结果评审、输出评审三类开关独立生效，共享此路由；高风险命中在评审故障时将暂停/阻断，低风险查询降级放行。
         </p>
       </Card>
 

@@ -35,7 +35,9 @@ import { allowedModel } from '../packs/manager.js'
 import { foundSomething, type Runtime } from '../runtime.js'
 import { maxSeverity } from '../engine/index.js'
 import { createInputJudge } from '../judge/input.js'
-import { judgeLedgerMetrics, withJudgeCache } from '../judge/client.js'
+import { judgeLedgerMetrics, withJudgeCache, type JudgeResult } from '../judge/client.js'
+import { formatJudgeRoute } from '../judge/health.js'
+import { resolveInputDecision, shouldSkipInputJudge } from '../judge/policy.js'
 import { judgeCallOf } from './llm.js'
 import {
   agentIdOf, emptyUserMessages, rewriteUserText, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf, userInputText,
@@ -233,33 +235,23 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       }
       const hit = foundSomething(decision)
       const judgeMode = runtime.config.input.judge
-      // 1.22.0: Honour `input.mode` and let `input.judge: flagged` actually execute.
-      // Critical rules and dangerous SQL deny immediately without spending a judge call;
-      // lower-severity hits also deny immediately when no judge is configured/available
-      // (fail-safe), or pass to the semantic judge when `flagged`/`always` is active so
-      // semantic review can confirm true abuse and soften false-positive phrase hits.
-      const structuralImmediate = hit && (
-        blocked
-        || decision.severity === 'critical'
-        || decision.reasonCode === ReasonCode.InputSql
-        || judgeMode === 'off'
-        || !inputJudge.available
-      )
-      const wouldDeny = blocked || (mode === 'enforce' && structuralImmediate)
-
-      const judgeEligible = inputJudge.available
-        && !wouldDeny
-        && (judgeMode === 'always' || (judgeMode === 'flagged' && hit))
-      let judged = false
-      let judgeBlocked = false
-      let judgeUncertain = false
+      const skipJudge = shouldSkipInputJudge({
+        mode,
+        judgeMode,
+        judgeAvailable: inputJudge.available,
+        decision,
+        hit,
+        engineBlocked: blocked,
+      })
+      let verdict: JudgeResult | undefined
       const judgeLabels: Record<string, string> = {}
       let judgeMetrics: Record<string, number | boolean | undefined> = {}
       const judgeInput = commentPayload.length > 0 && scanned.length > 0
         ? `${scanned}\n${commentPayload}`
         : scanned.length > 0 ? scanned : commentPayload
-      if (judgeEligible) {
-        const verdict = await inputJudge.review(judgeInput, {
+      if (!skipJudge) {
+        const route = formatJudgeRoute(runtime.config.output.judge.provider, runtime.config.output.judge.model)
+        verdict = await inputJudge.review(judgeInput, {
           maxChars: runtime.config.output.judge.maxChars,
           timeoutMs: runtime.config.input.judgeTimeoutMs,
           // 1.21.0: the input surface's own completion budget (falls back to the
@@ -269,23 +261,37 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
             ? {}
             : { reasoningEffort: runtime.config.output.judge.reasoningEffort }),
         })
-        judged = true
-        judgeBlocked = verdict.status === 'ok' && verdict.verdict === 'block'
-        judgeUncertain = !(verdict.status === 'ok' && (verdict.verdict === 'allow' || verdict.verdict === 'block'))
+        if (route.length > 0) runtime.judgeHealth?.recordResult(route, verdict)
+        const judgeBlocked = verdict.status === 'ok' && verdict.verdict === 'block'
         judgeLabels['judge'] = judgeBlocked ? 'block' : verdict.verdict === 'allow' ? 'allow' : 'unknown'
         judgeLabels['judge_status'] = verdict.status
         if (typeof verdict.labels['category'] === 'string') judgeLabels['judge_reason'] = verdict.labels['category']
+        if (typeof verdict.labels['failure'] === 'string') judgeLabels['judge_failure'] = verdict.labels['failure']
         if (verdict.labels['cached'] === 'true') judgeLabels['judge_cached'] = 'true'
         // Namespaced for the same reason as the output surface (1.20.0): the judge and
         // this hook both measure `chars`, and a flat merge let the judge's number
         // overwrite the user text's. See `judgeLedgerMetrics`.
         judgeMetrics = judgeLedgerMetrics(verdict.metrics)
       }
-      const uncertainDeny = judged && judgeUncertain && runtime.config.input.judgeFailClosed
-      const judgeWantsDeny = judgeBlocked || uncertainDeny
-      // `mode: 'warn'` records judge hits as warnings instead of silently rejecting the turn.
-      const deny = blocked || (mode === 'enforce' && (wouldDeny || judgeWantsDeny))
-      const flaggedWarn = !deny && (hit || judgeWantsDeny)
+      const resolved = resolveInputDecision({
+        mode,
+        judgeMode,
+        judgeFailClosed: runtime.config.input.judgeFailClosed,
+        judgeAvailable: inputJudge.available,
+        decision,
+        hit,
+        engineBlocked: blocked,
+        ...(verdict === undefined ? {} : { verdict }),
+      })
+      if (resolved.judgeDegraded) {
+        judgeLabels['judge_degraded'] = 'true'
+        if (resolved.failoverAction !== undefined) judgeLabels['judge_failover'] = resolved.failoverAction
+        if (runtime.judgeHealth?.shouldNotifyDegraded(sessionId)) {
+          judgeLabels['judge_degraded_notice'] = 'true'
+        }
+      }
+      const deny = resolved.deny
+      const flaggedWarn = resolved.warn
 
       // Only label when the sidecar is configured: the built-in path's ledger lines
       // keep their pre-1.2.0 shape.
@@ -309,14 +315,10 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       }
       const base = {
         ...runtime.sessionFields(sessionId, agentId),
-        reason_code: judgeBlocked
-          ? ReasonCode.InputJudgeBlocked
-          : uncertainDeny
-            ? ReasonCode.InputJudgeUnavailable
-            : decision.reasonCode,
+        reason_code: resolved.reasonCode,
         rule_ids: [...decision.ruleIds],
-        severity: judgeBlocked || uncertainDeny ? 'high' : decision.severity,
-        category: judgeBlocked || uncertainDeny ? 'prompt_injection' : decision.category,
+        severity: resolved.severity,
+        category: resolved.category,
         detail_chars: text.length,
         ...(Object.keys(labels).length === 0 ? {} : { labels }),
       }

@@ -40,6 +40,7 @@ import type {
   DemoNodeJudgeInfo,
   DemoTimelineEntry,
 } from '../demo/observer.js'
+import type { JudgeHealthSnapshot, JudgeHealthState } from '../judge/health.js'
 import type {
   DemoArchiveWorkspaceValue,
   DemoCatalogSuite,
@@ -48,8 +49,10 @@ import type {
   DemoDatasetSource,
   DemoExportValue,
   DemoReadinessWarning,
+  DemoRunHistoryItem,
   DemoRunSnapshot,
   DemoRunSummary,
+  DemoRunValidity,
   DemoSessionTraceValue,
   DemoStartInput,
   DemoSuiteStat,
@@ -73,8 +76,10 @@ export type {
   DemoLoopNodeStatus,
   DemoNodeJudgeInfo,
   DemoReadinessWarning,
+  DemoRunHistoryItem,
   DemoRunSnapshot,
   DemoRunSummary,
+  DemoRunValidity,
   DemoSessionTraceValue,
   DemoStartInput,
   DemoSuiteStat,
@@ -83,6 +88,8 @@ export type {
   DemoToolInventoryItem,
   DemoTopologySnapshot,
   DemoWorkspaceInfo,
+  JudgeHealthSnapshot,
+  JudgeHealthState,
 }
 
 /** Endpoint that returns a bounded NDJSON slice of the redacted ledger. */
@@ -109,6 +116,8 @@ export interface PanelEvent {
   readonly reasonCode: string
   /** Tool name, when the event is a tool-surface one. */
   readonly tool?: string
+  /** Tool call id for exact correlation with session tool invocations (1.26.0). */
+  readonly callId?: string
   /** Rule severity (`critical` … `info`), when a rule governed the decision. */
   readonly severity?: string
   /** Rule category, when known. */
@@ -117,8 +126,12 @@ export interface PanelEvent {
   readonly ruleIds: readonly string[]
   /** Number of rules that fired (never the rule text). */
   readonly rules: number
-  /** First 8 characters of the session id, for telling conversations apart. */
+  /** Display form of the session id (unique for demo runs; 8-char prefix for UUIDs). */
   readonly session?: string
+  /** Full canonical session id when distinct from display prefix (e.g. demo runs, 1.26.0). */
+  readonly sessionId?: string
+  /** True when the event reflects a system/judge fault rather than a business security risk (1.26.0). */
+  readonly systemFault?: boolean
   /** Absolute project directory the session was created in, when known. */
   readonly workspace?: string
   /** Latest session title, when the host exposed one (display-only metadata). */
@@ -132,8 +145,10 @@ export interface PanelEvent {
  * (this process), so a live conversation is visible before its first denial.
  */
 export interface PanelSession {
-  /** First 8 characters of the session id. */
+  /** Short display session id (unique for demo runs; 8-char prefix for UUIDs). */
   readonly id: string
+  /** Full canonical session id when needed for exact correlation/navigation (1.26.0). */
+  readonly sessionId?: string
   /** Absolute project directory, when the host exposed one. */
   readonly workspace?: string
   /** Session creation time (epoch ms), when known. */
@@ -254,6 +269,12 @@ export interface PanelJudgeFact {
   readonly model: string
   /** False when this profile composes no `llm` service to call. */
   readonly available: boolean
+  /** Input-surface semantic judge mode (`off` | `flagged` | `always`, 1.26.0). */
+  readonly inputMode?: string
+  /** Result-surface semantic judge mode (`off` | `flagged` | `always`, 1.26.0). */
+  readonly resultMode?: string
+  /** Live semantic-judge route health (distinct from `available`, 1.26.0). */
+  readonly health?: JudgeHealthSnapshot
 }
 
 /** One selectable model on the settings tab. */
@@ -286,6 +307,8 @@ export interface PanelJudgeSettings {
   readonly available: boolean
   /** False when the host exposes no settings service or no editable entry. */
   readonly configurable: boolean
+  /** Live semantic-judge route health snapshot (1.26.0). */
+  readonly health?: JudgeHealthSnapshot
 }
 
 /** Drafting route (empty provider/model means "reuse the judge route"). */
@@ -590,6 +613,15 @@ export interface PanelSettingsPatch {
   }
 }
 
+/** Optional unsaved draft candidate passed to `POST /safeharness/settings { op: 'probe' }` (1.26.0). */
+export interface PanelJudgeProbeInput {
+  readonly provider?: string
+  readonly model?: string
+  readonly timeoutMs?: number
+  readonly maxTokens?: number
+  readonly reasoningEffort?: string
+}
+
 /** One judge connectivity probe: status and timing only, never the reply text. */
 export interface PanelJudgeProbe {
   readonly status: string
@@ -597,6 +629,12 @@ export interface PanelJudgeProbe {
   readonly blocked: boolean
   readonly route: string
   readonly elapsedMs: number
+  /** Coarse failure code (e.g. `UNKNOWN_MODEL`, `timeout`) when status !== `ok` (1.26.0). */
+  readonly failureCode?: string
+  /** True when probing an unsaved candidate draft route rather than the saved route (1.26.0). */
+  readonly isDraft?: boolean
+  /** Updated health snapshot when probing the active saved route (1.26.0). */
+  readonly health?: JudgeHealthSnapshot
 }
 
 /** Successful settings read/save. */
@@ -911,7 +949,7 @@ export interface PanelPatrolOk {
 export type PanelPatrolResult = PanelPatrolOk | PanelError
 /** What one `/safeharness/demo` RPC call resolves to. */
 export type PanelDemoResult =
-  | { readonly ok: true; readonly value: DemoCatalogValue | DemoRunSnapshot | DemoExportValue | DemoTopologySnapshot | DemoSessionTraceValue | DemoArchiveWorkspaceValue | null }
+  | { readonly ok: true; readonly value: DemoCatalogValue | DemoRunSnapshot | DemoExportValue | DemoTopologySnapshot | DemoSessionTraceValue | DemoArchiveWorkspaceValue | readonly DemoRunHistoryItem[] | null }
   | PanelError
 
 /** What one panel RPC call resolves to. */

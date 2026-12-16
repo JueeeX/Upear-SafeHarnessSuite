@@ -47,6 +47,7 @@ import type {
   PanelDraftValue,
   PanelExportResult,
   PanelExportValue,
+  PanelJudgeProbeInput,
   PanelPatrolReport,
   PanelPatrolResult,
   PanelProbeResult,
@@ -446,7 +447,13 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
     const op = body.op
     try {
       if (op === 'read') return { ok: true, value: await host.read() }
-      if (op === 'probe') return { ok: true, value: await host.probe() }
+      if (op === 'probe') {
+        const rawCandidate = body.candidate
+        const candidate = rawCandidate !== null && typeof rawCandidate === 'object' && !Array.isArray(rawCandidate)
+          ? (rawCandidate as PanelJudgeProbeInput)
+          : undefined
+        return { ok: true, value: await host.probe(candidate) }
+      }
       if (op === 'add-provider') {
         const input = body.provider
         if (input === null || typeof input !== 'object' || Array.isArray(input)) {
@@ -617,6 +624,7 @@ async function demoEnvelope(manager: DemoRunManager | undefined, body: Record<st
   if (op === 'status') return { ok: true, value: manager.status() }
   if (op === 'cancel') return { ok: true, value: manager.cancel() }
   if (op === 'topology') return { ok: true, value: manager.topology() }
+  if (op === 'history') return { ok: true, value: manager.history?.() ?? [] }
   if (op === 'archive-workspace') {
     if (body.workspaceTitle !== undefined && !isValidWorkspaceTitle(body.workspaceTitle)) {
       return { ok: false, error: { code: 'invalid_body', message: 'workspaceTitle must be a 1-64 char string without control characters' } }

@@ -15,7 +15,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Runtime } from '../runtime.js'
 import type { Judge } from '../judge/client.js'
-import { createJudgeFor } from '../hooks/llm.js'
+import { formatJudgeRoute } from '../judge/health.js'
+import { createJudgeFor, createJudgeForRoute } from '../hooks/llm.js'
 import { JUDGE_PROBE_TEXT } from '../surface/commands.js'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { isVolatileConfigPath, MAX_JUDGE_MAX_TOKENS, mergeConfigLayers } from '../config.js'
@@ -33,6 +34,7 @@ import type {
   PanelDraftSettings,
   PanelJudgeFact,
   PanelJudgeProbe,
+  PanelJudgeProbeInput,
   PanelJudgeSettings,
   PanelModelOption,
   PanelProviderAdded,
@@ -589,8 +591,8 @@ export interface PanelSettingsHost {
   addProvider(input: PanelProviderInput): Promise<PanelProviderAdded>
   /** Remove one route this panel added. */
   deleteProvider(id: string): Promise<PanelProviderAdded>
-  /** One real judge call over the configured route; status only. */
-  probe(): Promise<PanelJudgeProbe>
+  /** One real judge call over the configured (or unsaved draft candidate) route; status only. */
+  probe(candidate?: PanelJudgeProbeInput): Promise<PanelJudgeProbe>
 }
 
 /**
@@ -744,12 +746,22 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
   const judgeFact = (): PanelJudgeFact => {
     const cfg = runtime.config.output.judge
     const { llm } = services()
+    const providers = catalog?.providers
+    const health = runtime.judgeHealth?.inspectCatalog({
+      provider: cfg.provider,
+      model: cfg.model,
+      llmAvailable: llm !== undefined,
+      ...(providers === undefined ? {} : { providers }),
+    })
     return {
       enabled: cfg.enabled,
       scope: cfg.scope,
       provider: cfg.provider,
       model: cfg.model,
       available: llm !== undefined,
+      inputMode: runtime.config.input.judge,
+      resultMode: runtime.config.results.judge ?? 'off',
+      ...(health === undefined ? {} : { health }),
     }
   }
 
@@ -803,6 +815,14 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
       && typeof settings.update === 'function'
       && typeof settings.mutate === 'function'
       && piNs !== undefined
+    const providers = await loadCatalog(llm)
+    const canEnumerateCatalog = llm !== undefined && typeof llm.listProviders === 'function'
+    const judgeHealth = runtime.judgeHealth?.inspectCatalog({
+      provider: cfg.output.judge.provider,
+      model: cfg.output.judge.model,
+      llmAvailable: llm !== undefined,
+      ...(canEnumerateCatalog ? { providers } : {}),
+    })
     const judge: PanelJudgeSettings = {
       enabled: cfg.output.judge.enabled,
       scope: cfg.output.judge.scope,
@@ -817,6 +837,7 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
       reasoningEffort: cfg.output.judge.reasoningEffort,
       available: llm !== undefined,
       configurable,
+      ...(judgeHealth === undefined ? {} : { health: judgeHealth }),
     }
     const draft: PanelDraftSettings = {
       enabled: cfg.draft.enabled,
@@ -911,7 +932,7 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
       facts,
       judge,
       draft,
-      providers: await loadCatalog(llm),
+      providers,
       customProviders: custom,
       providerConfigurable,
       // The revision the browser saw, echoed back on the next save so a concurrent
@@ -1539,34 +1560,68 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
   }
 
 
-  const probe = async (): Promise<PanelJudgeProbe> => {
+  const probe = async (candidate?: PanelJudgeProbeInput): Promise<PanelJudgeProbe> => {
     const started = Date.now()
     const cfg = runtime.config.output.judge
-    const route = `${cfg.provider}/${cfg.model}`
+    const savedRoute = formatJudgeRoute(cfg.provider, cfg.model)
+    const provider = typeof candidate?.provider === 'string' ? candidate.provider.trim() : cfg.provider
+    const model = typeof candidate?.model === 'string' ? candidate.model.trim() : cfg.model
+    const route = `${provider}/${model}`
+    const isDraft = candidate !== undefined && (
+      provider !== cfg.provider
+      || model !== cfg.model
+      || (typeof candidate.timeoutMs === 'number' && candidate.timeoutMs !== cfg.timeoutMs)
+      || (typeof candidate.maxTokens === 'number' && candidate.maxTokens !== cfg.maxTokens)
+      || (typeof candidate.reasoningEffort === 'string' && candidate.reasoningEffort.trim() !== cfg.reasoningEffort)
+    )
+    const timeoutMs = typeof candidate?.timeoutMs === 'number' && Number.isFinite(candidate.timeoutMs) && candidate.timeoutMs >= MIN_TIMEOUT_MS
+      ? Math.min(MAX_TIMEOUT_MS, Math.floor(candidate.timeoutMs))
+      : Math.max(MIN_TIMEOUT_MS, cfg.timeoutMs)
+    const maxTokens = typeof candidate?.maxTokens === 'number' && Number.isFinite(candidate.maxTokens) && candidate.maxTokens >= 0
+      ? Math.min(MAX_JUDGE_MAX_TOKENS, Math.floor(candidate.maxTokens))
+      : cfg.maxTokens
+    const reasoningEffort = typeof candidate?.reasoningEffort === 'string'
+      ? candidate.reasoningEffort.trim()
+      : cfg.reasoningEffort
+
     let judge: Judge
     try {
-      judge = createJudgeFor(ctx, runtime)
+      judge = isDraft ? createJudgeForRoute(ctx, { provider, model }) : createJudgeFor(ctx, runtime)
     } catch {
       throw new PanelSettingsError('probe_unavailable', 'no judge handle in this profile')
     }
     if (!judge.available) {
-      return { status: 'unavailable', verdict: 'unknown', blocked: false, route, elapsedMs: 0 }
+      return {
+        status: 'unavailable',
+        verdict: 'unknown',
+        blocked: false,
+        route,
+        elapsedMs: 0,
+        ...(isDraft ? { isDraft: true, failureCode: 'llm_service_unavailable' } : {}),
+      }
     }
     const result = await judge.review(JUDGE_PROBE_TEXT, {
       maxChars: 4_096,
-      timeoutMs: Math.max(MIN_TIMEOUT_MS, cfg.timeoutMs),
-      // 1.21.0: a probe that used a different budget or effort than a real review would
-      // not be evidence about this deployment — an unsupported effort is exactly the
-      // failure the probe exists to surface.
-      maxTokens: cfg.maxTokens,
-      ...(cfg.reasoningEffort.length === 0 ? {} : { reasoningEffort: cfg.reasoningEffort }),
+      timeoutMs,
+      maxTokens,
+      ...(reasoningEffort.length === 0 ? {} : { reasoningEffort }),
     })
+    const failureCode = result.status === 'ok'
+      ? undefined
+      : (result.labels['failure'] ?? result.labels['reason'] ?? result.status)
+    const canonical = formatJudgeRoute(provider, model)
+    const health = !isDraft && canonical.length > 0 && canonical === savedRoute
+      ? runtime.judgeHealth?.recordResult(canonical, result)
+      : undefined
     return {
       status: result.status,
       verdict: result.verdict,
       blocked: result.blocked,
       route,
       elapsedMs: Date.now() - started,
+      ...(typeof failureCode === 'string' && failureCode.length > 0 ? { failureCode } : {}),
+      ...(isDraft ? { isDraft: true } : {}),
+      ...(health === undefined ? {} : { health }),
     }
   }
 

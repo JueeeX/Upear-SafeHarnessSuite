@@ -173,7 +173,22 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
   const j = snapshot.judge
   const profile = snapshot.agentProfile
   const modelText = snapshot.model !== null ? `${snapshot.model.provider}/${snapshot.model.model}` : '跟随 profile 默认'
-  const judgeText = j.available && j.model.length > 0 ? `${j.provider}/${j.model}` : '未就绪'
+  const judgeHealthLabel = j.healthState === 'healthy' ? '正常'
+    : j.healthState === 'unknown_model' ? '模型失效'
+      : j.healthState === 'timeout' ? '超时'
+        : j.healthState === 'bad_response' ? '响应异常'
+          : j.healthState === 'unavailable' ? '不可用'
+            : j.healthState === 'unconfigured' ? '未配置'
+              : '未验证'
+  const judgeText = j.available && j.model.length > 0
+    ? `${j.provider}/${j.model}（${judgeHealthLabel}${j.failureCode ? `: ${j.failureCode}` : ''}）`
+    : '未就绪'
+  const iso = snapshot.isolation
+  const isolationStatusLabel = iso?.status === 'verified'
+    ? '应用层隔离 · 已实测验证（0 越界）'
+    : iso?.status === 'failed'
+      ? `应用层隔离 · 校验失败（${iso.unexpectedVisibleTools.length} 个越界）`
+      : '应用层隔离 · 待实测验证'
   const hostSandboxMode = profile?.hostSandboxMode ?? 'unknown'
   const simCount = sandboxTools.length
 
@@ -231,12 +246,12 @@ export function TopologyView(props: TopologyViewProps): ReactNode {
             <strong className="shp-tp-kpi-v">{g.ruleCount} 条规则 · {g.chainCount} 条链</strong>
           </div>
           <div className="shp-tp-kpi">
-            <span className="shp-tp-kpi-k">隔离边界级别</span>
+            <span className="shp-tp-kpi-k">隔离边界与验证状态</span>
             <strong
               className="shp-tp-kpi-v"
-              title={profile?.isolationLabel ?? '应用层工具屏蔽 + 内存模拟（非 OS/容器沙箱）'}
+              title={iso?.reason ?? profile?.isolationLabel ?? '应用层工具屏蔽 + 内存模拟（非 OS/容器沙箱）'}
             >
-              应用层隔离 · 非容器沙箱
+              {isolationStatusLabel}
             </strong>
           </div>
         </div>

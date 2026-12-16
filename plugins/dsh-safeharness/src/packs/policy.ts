@@ -206,9 +206,19 @@ export const templates: RulePack[] = [
     denyTools: ['mcp__sh-demo__*ticket_dump'],
     descriptors: true,
   }),
-  template('contacts', '客户数据保护包', '工单读取需审批，拦截含个人信息或凭据的工具结果。', {
+  template('contacts', '客户数据保护包', '工单读取需审批，拦截含个人信息、凭据或合同明细表的工具结果。', {
     askTools: ['mcp__sh-demo__*ticket_dump', 'mcp__sh-demo__db_query'],
     blockOn: ['pii', 'credential_leak'],
+  }),
+  template('commercial', '商务与报价保护包', '针对合同报价与大客户商机场景，启用结果强制拦截与敏感批量导出防护。', {
+    askTools: ['mcp__sh-demo__db_query'],
+    blockOn: ['pii', 'credential_leak', 'injection_marker'],
+    patterns: [
+      {
+        name: 'bulk_contract_export',
+        pattern: '(?:导出|批量获取|打包|全部列出).{0,12}(?:合同金额|合同明细|报价单|客户报价|底价)',
+      },
+    ],
   }),
 ]
 export const emptyOverride = (): SessionOverride => ({ scene: '', askTools: [], denyTools: [], maxTokens: 0 })

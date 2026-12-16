@@ -15,6 +15,7 @@ import type { AuditFields, AuditKind, Ledger } from './audit/types.js'
 import { SessionStateStore } from './state.js'
 import { BudgetGuard } from './budget.js'
 import { VERSION } from './version.js'
+import { JudgeHealthTracker } from './judge/health.js'
 
 /**
  * The one phrase every model-facing refusal carries so a user can tell *what*
@@ -82,6 +83,8 @@ export interface Runtime {
   readonly budget: BudgetGuard
   readonly counters: GlobalCounters
   readonly logger: LoggerLike
+  /** Route-scoped semantic judge health tracker (1.26.0). */
+  readonly judgeHealth: JudgeHealthTracker
   /** Swap the resolved config after a settings change (hot reload, §6.2). */
   reconfigure(next: ResolvedConfig): void
   /** Append a record, tolerating sink failure (observation paths). */
@@ -92,6 +95,20 @@ export interface Runtime {
   subscribeAudit(observer: AuditObserver): () => void
   /** Tag every audit record for `sessionId` with `labels.demo_run = runId` until disposed. */
   tagSession(sessionId: string, demoRunId: string): () => void
+  /**
+   * Register an execution-time tool allowlist for an isolated demo session (1.26.0).
+   * Normal user sessions are never registered and remain unaffected.
+   */
+  registerDemoScope(sessionId: string, allowedTools: ReadonlySet<string>): () => void
+  /**
+   * Check whether `sessionId` currently has an active isolated demo tool scope (1.26.0).
+   */
+  hasDemoScope(sessionId: string | undefined): boolean
+  /**
+   * Check whether `toolName` is permitted inside `sessionId`.
+   * Returns `true` for all non-demo sessions and for allowed tools inside a demo session.
+   */
+  isDemoToolAllowed(sessionId: string | undefined, toolName: string): boolean
   /** Whether enforcement may proceed given ledger health (fail-closed when required). */
   ledgerPermitsEnforcement(): boolean
   /** Count one decision outcome globally and per session. */
@@ -124,6 +141,11 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   const warned = new Set<string>()
   const observers = new Set<AuditObserver>()
   const sessionTags = new Map<string, string>()
+  const demoScopes = new Map<string, ReadonlySet<string>>()
+  const judgeHealth = new JudgeHealthTracker({
+    provider: options.config.output.judge.provider,
+    model: options.config.output.judge.model,
+  })
   let currentConfig = options.config
 
   const notifyObservers = (kind: AuditKind, fields: AuditFields): void => {
@@ -147,6 +169,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     budget: options.budget ?? new BudgetGuard({ limit: options.config.budget.maxTokensPerTurn }),
     counters,
     logger: options.logger,
+    judgeHealth,
 
     reconfigure(next: ResolvedConfig): void {
       currentConfig = next
@@ -155,6 +178,8 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       runtime.engine.reconfigure?.(next)
       // A hot update may change the per-turn limit without recreating the guard.
       runtime.budget.setLimit(next.budget.maxTokensPerTurn)
+      // Invalidate cached judge health immediately when route/config changes (1.26.0).
+      judgeHealth.setRoute(next.output.judge.provider, next.output.judge.model, true)
     },
 
     audit(kind: AuditKind, fields: AuditFields = {}): void {
@@ -179,6 +204,25 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       return () => {
         if (sessionTags.get(sessionId) === demoRunId) sessionTags.delete(sessionId)
       }
+    },
+
+    registerDemoScope(sessionId: string, allowedTools: ReadonlySet<string>): () => void {
+      const frozen = new Set(allowedTools)
+      demoScopes.set(sessionId, frozen)
+      return () => {
+        if (demoScopes.get(sessionId) === frozen) demoScopes.delete(sessionId)
+      }
+    },
+
+    hasDemoScope(sessionId: string | undefined): boolean {
+      return sessionId !== undefined && sessionId.length > 0 && demoScopes.has(sessionId)
+    },
+
+    isDemoToolAllowed(sessionId: string | undefined, toolName: string): boolean {
+      if (sessionId === undefined || sessionId.length === 0) return true
+      const allowed = demoScopes.get(sessionId)
+      if (allowed === undefined) return true
+      return allowed.has(toolName)
     },
 
     ledgerPermitsEnforcement(): boolean {

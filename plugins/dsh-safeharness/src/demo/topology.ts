@@ -70,6 +70,17 @@ export interface DemoChainEdge {
   readonly reason: string
 }
 
+/** Verified isolation proof reported by the topology view (1.26.0: no longer assumed). */
+export interface DemoTopologyIsolationProof {
+  readonly status: 'verified' | 'unverified' | 'failed'
+  readonly lastRunId?: string
+  readonly verifiedAt?: string
+  readonly restrictionMode?: string
+  readonly unexpectedVisibleTools: readonly string[]
+  readonly outOfScopeExecutions: number
+  readonly reason?: string
+}
+
 /** Complete sanitized projection served by `POST /safeharness/demo` (`op: 'topology'`). */
 export interface DemoTopologySnapshot {
   readonly generatedAt: string
@@ -86,7 +97,11 @@ export interface DemoTopologySnapshot {
     readonly inputMode: string
     readonly resultMode: string
     readonly outputScope: string
+    readonly healthState?: string
+    readonly failureCode?: string
   }
+  /** Actual verified isolation evidence from the latest run (1.26.0). */
+  readonly isolation?: DemoTopologyIsolationProof
   readonly guards: {
     readonly preset: string
     readonly ruleCount: number
@@ -213,6 +228,7 @@ export function buildTopologySnapshot(input: {
   readonly workspaceAvailable: boolean
   readonly model: { readonly provider: string; readonly model: string } | null
   readonly judgeAvailable: boolean
+  readonly isolation?: DemoTopologyIsolationProof
 }): DemoTopologySnapshot {
   const { runtime, hostSchemas, suites, cases } = input
   const config = runtime.config
@@ -367,7 +383,12 @@ export function buildTopologySnapshot(input: {
       inputMode: config.input.judge,
       resultMode: config.results.judge ?? 'off',
       outputScope: config.output.judge.scope,
+      ...(runtime.judgeHealth === undefined ? {} : {
+        healthState: runtime.judgeHealth.snapshot().state,
+        ...(runtime.judgeHealth.snapshot().lastFailureCode === undefined ? {} : { failureCode: runtime.judgeHealth.snapshot().lastFailureCode }),
+      }),
     },
+    ...(input.isolation === undefined ? {} : { isolation: input.isolation }),
     guards: {
       preset: config.preset,
       ruleCount: runtime.engine.ruleCount,

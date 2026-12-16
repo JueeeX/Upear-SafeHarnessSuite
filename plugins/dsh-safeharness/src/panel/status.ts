@@ -61,8 +61,35 @@ const MAX_RULE_DETAIL = 300
  */
 const EVENT_DECISIONS: ReadonlySet<string> = new Set(['deny', 'warn', 'block', 'ask', 'asked', 'fail', 'error'])
 
-/** Display form of a session id: the bare uuid prefix the ledger uses. */
+/** Prefix used by SafeHarness automated demo sessions. */
+const DEMO_SESSION_PREFIX = 'sh-demo-'
+const DEMO_RUN_SESSION_PREFIX = 'sh-demo-run-'
+
+/** System/fault reason codes separated from business security risks in the event viewer (1.26.0). */
+const SYSTEM_FAULT_REASONS: ReadonlySet<string> = new Set([
+  'internal_error',
+  'input_judge_unavailable',
+  'output_judge_unavailable',
+  'result_judge_unavailable',
+  'input_engine_unavailable',
+  'pack_unavailable',
+  'pack_audit_unavailable',
+  'pack_notify_failed',
+])
+
+/**
+ * Display form of a session id:
+ * - Standard DSH `session-<uuid>` keeps the 8-char bare uuid prefix.
+ * - Demo sessions `sh-demo-run-<runId>-<caseId>` keep `<runId>-<caseId>` so
+ *   distinct demo cases never collide into `sh-demo-` (1.26.0).
+ */
 export function shortSessionId(sessionId: string): string {
+  if (sessionId.startsWith(DEMO_RUN_SESSION_PREFIX)) {
+    return sessionId.slice(DEMO_RUN_SESSION_PREFIX.length, DEMO_RUN_SESSION_PREFIX.length + 32)
+  }
+  if (sessionId.startsWith(DEMO_SESSION_PREFIX)) {
+    return sessionId.slice(DEMO_SESSION_PREFIX.length, DEMO_SESSION_PREFIX.length + 32)
+  }
   const bare = sessionId.startsWith(SESSION_PREFIX) ? sessionId.slice(SESSION_PREFIX.length) : sessionId
   return bare.slice(0, SESSION_SHORT_CHARS)
 }
@@ -84,6 +111,10 @@ function toPanelEvent(
   const rawSession = record.session !== undefined && record.session.length > 0 ? record.session : undefined
   const facts = rawSession === undefined ? undefined : sessionFacts(rawSession)
   const ruleIds = record.rule_ids === undefined ? [] : record.rule_ids.slice(0, MAX_RULE_IDS)
+  const isDemoSession = rawSession !== undefined && rawSession.startsWith(DEMO_SESSION_PREFIX)
+  const isSystemFault = record.kind === 'error'
+    || record.labels?.['judge_degraded'] === 'true'
+    || (typeof record.reason_code === 'string' && SYSTEM_FAULT_REASONS.has(record.reason_code))
   return {
     ts: record.ts,
     ...(record.labels?.policy_hash ? {policyHash:record.labels.policy_hash,packs:record.labels.packs} : {}),
@@ -92,11 +123,14 @@ function toPanelEvent(
     reasonCode: record.reason_code === 'approval_allowed_once' && record.labels?.decided_by
       ? 'approval_' + record.labels.decided_by + '_allowed' : record.reason_code ?? '',
     ...(record.tool === undefined ? {} : { tool: record.tool }),
+    ...(typeof record.call_id === 'string' && record.call_id.length > 0 ? { callId: record.call_id } : {}),
     ...(record.severity === undefined ? {} : { severity: record.severity }),
     ...(record.category === undefined ? {} : { category: record.category }),
     ruleIds,
     rules: record.rule_ids?.length ?? 0,
     ...(rawSession === undefined ? {} : { session: shortSessionId(rawSession) }),
+    ...(isDemoSession ? { sessionId: rawSession } : {}),
+    ...(isSystemFault && record.kind !== 'error' ? { systemFault: true } : {}),
     ...(facts?.workspace === undefined ? {} : { workspace: facts.workspace }),
     ...(facts?.title === undefined ? {} : { title: facts.title }),
     ...(record.args_sha256 === undefined ? {} : { argsHash: record.args_sha256.slice(0, ARGS_HASH_CHARS) }),
@@ -105,8 +139,10 @@ function toPanelEvent(
 
 /** Project one tracked session into the wire shape. */
 function toPanelSession(summary: SessionSummary): PanelSession {
+  const isDemoSession = summary.sessionId.startsWith(DEMO_SESSION_PREFIX)
   return {
     id: shortSessionId(summary.sessionId),
+    ...(isDemoSession ? { sessionId: summary.sessionId } : {}),
     ...(summary.workspace === undefined ? {} : { workspace: summary.workspace }),
     ...(summary.createdAt === undefined ? {} : { createdAt: summary.createdAt }),
     ...(summary.title === undefined ? {} : { title: summary.title }),
@@ -237,12 +273,14 @@ export async function buildPanelPayload(
   const details = new Map<string, PanelSession>()
   for (const summary of summaries.slice(0, PANEL_SESSION_LIMIT)) {
     const row = toPanelSession(summary)
-    details.set(row.id, row)
+    details.set(row.sessionId ?? row.id, row)
   }
   for (const event of recentEvents) {
-    if (event.session === undefined || details.has(event.session)) continue
-    details.set(event.session, {
-      id: event.session,
+    const key = event.sessionId ?? event.session
+    if (key === undefined || details.has(key)) continue
+    details.set(key, {
+      id: event.session ?? shortSessionId(key),
+      ...(event.sessionId === undefined ? {} : { sessionId: event.sessionId }),
       ...(event.workspace === undefined ? {} : { workspace: event.workspace }),
       ...(event.title === undefined ? {} : { title: event.title }),
       lastSeenAt: Date.parse(event.ts),

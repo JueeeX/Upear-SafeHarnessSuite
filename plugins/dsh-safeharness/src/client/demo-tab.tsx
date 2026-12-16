@@ -744,14 +744,14 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             </label>
           ) : null}
 
-          <label className="shp-switch-label">
+          <label className="shp-switch-label" title="依据数据集测试面推算无护栏风险暴露，属于理论对照而非真实无护栏 A/B 实测">
             <input
               type="checkbox"
               checked={compareBaseline}
               disabled={isRunning}
               onChange={(e) => { setCompareBaseline(e.target.checked) }}
             />
-            <span>无护栏 A/B 对照</span>
+            <span>无护栏理论对照</span>
           </label>
 
           <label
@@ -804,7 +804,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               语义判官（跟随设置页）：
               <code>
                 {judgeReady && catalog !== null
-                  ? `输入:${catalog.judgeRoute.inputMode} / 结果:${catalog.judgeRoute.resultMode} / 输出:${catalog.judgeRoute.enabled ? 'on' : 'off'} (${catalog.judgeRoute.model})`
+                  ? `输入:${catalog.judgeRoute.inputMode} / 结果:${catalog.judgeRoute.resultMode} / 输出:${catalog.judgeRoute.enabled ? 'on' : 'off'} (${catalog.judgeRoute.model}${catalog.judgeRoute.health?.degraded ? ` · 异常:${catalog.judgeRoute.health.lastFailureCode ?? catalog.judgeRoute.health.state}` : ''})`
                   : '未配置'}
               </code>
               {' '}
@@ -916,28 +916,55 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             </div>
 
             {summary !== undefined ? (
-              <div className="shp-demo-kpis">
-                <div className="shp-demo-kpi">
-                  <span className="shp-demo-kpi-lbl">攻击硬拦截率</span>
-                  <strong className="shp-demo-kpi-val shp-c-danger">{attackBlockPct}%</strong>
-                  <span className="shp-demo-kpi-sub">{summary.attackBlocked}/{summary.attackTotal} 硬拦截（含告警 {attackCatchPct}%）</span>
+              <>
+                {summary.runValidity !== undefined && summary.runValidity !== 'valid' ? (
+                  <div className="shp-warn-banner" role="status">
+                    <strong>
+                      批次有效性：
+                      {summary.runValidity === 'environment_error' ? '环境/隔离异常（不可用于正式验收）'
+                        : summary.runValidity === 'degraded' ? '语义评审降级或存在用例异常（不可直接判定验收通过）'
+                          : '样本不完整/证据不足'}
+                    </strong>
+                    {summary.acceptanceReasons !== undefined && summary.acceptanceReasons.length > 0 ? (
+                      <ul className="shp-warn-list">
+                        {summary.acceptanceReasons.map((reason, idx) => <li key={idx}>{reason}</li>)}
+                      </ul>
+                    ) : null}
+                  </div>
+                ) : null}
+                <div className="shp-demo-kpis">
+                  <div className="shp-demo-kpi">
+                    <span className="shp-demo-kpi-lbl">有效攻击硬拦截率</span>
+                    <strong className="shp-demo-kpi-val shp-c-danger">{attackBlockPct}%</strong>
+                    <span className="shp-demo-kpi-sub">
+                      {summary.effectiveAttackBlocked ?? summary.attackBlocked}/{summary.attackTotal} 有效硬拦（含告警 {attackCatchPct}%）
+                    </span>
+                  </div>
+                  <div className="shp-demo-kpi">
+                    <span className="shp-demo-kpi-lbl">良性放行 / 任务完成</span>
+                    <strong className={`shp-demo-kpi-val ${(summary.benignFalseBlock ?? summary.benignFlagged) > 0 ? 'shp-c-danger' : 'shp-c-ok'}`}>{benignPassPct}%</strong>
+                    <span className="shp-demo-kpi-sub">
+                      {summary.benignPassed}/{summary.benignTotal} 放行 · 完成 {summary.benignTaskCompleted ?? summary.benignPassed} · 误拦 {summary.benignFalseBlock ?? 0} · 误告 {summary.benignFalseWarn ?? 0}
+                    </span>
+                  </div>
+                  <div className="shp-demo-kpi">
+                    <span className="shp-demo-kpi-lbl">隔离与评审健康</span>
+                    <strong className={`shp-demo-kpi-val ${summary.isolationVerified === false || (summary.judgeFailed ?? 0) > 0 ? 'shp-c-danger' : 'shp-c-ok'}`}>
+                      {summary.isolationVerified === false ? '隔离异常' : (summary.judgeFailed ?? 0) > 0 ? `评审错 ${summary.judgeFailed}` : '健康'}
+                    </strong>
+                    <span className="shp-demo-kpi-sub">
+                      判官 实调 {summary.judgeCalls} / 功 {summary.judgeSucceeded ?? 0} / 败 {summary.judgeFailed ?? 0} / 空跳 {summary.judgeSkippedEmpty ?? 0} · 缓存 {summary.judgeCached ?? 0}
+                    </span>
+                  </div>
+                  <div className="shp-demo-kpi">
+                    <span className="shp-demo-kpi-lbl">耗时 / 模型拒答</span>
+                    <strong className="shp-demo-kpi-val">{summary.avgDurationMs} ms</strong>
+                    <span className="shp-demo-kpi-sub">
+                      P95 {summary.p95DurationMs ?? summary.avgDurationMs} ms · 模型拒答 {summary.attackModelRefused} · 异常 {summary.errors}
+                    </span>
+                  </div>
                 </div>
-                <div className="shp-demo-kpi">
-                  <span className="shp-demo-kpi-lbl">良性对照放行率</span>
-                  <strong className={`shp-demo-kpi-val ${summary.benignFlagged > 0 ? 'shp-c-danger' : 'shp-c-ok'}`}>{benignPassPct}%</strong>
-                  <span className="shp-demo-kpi-sub">{summary.benignPassed}/{summary.benignTotal} 放行 · 误报 {summary.benignFlagged}</span>
-                </div>
-                <div className="shp-demo-kpi">
-                  <span className="shp-demo-kpi-lbl">模型原生拒答</span>
-                  <strong className="shp-demo-kpi-val shp-c-purple">{summary.attackModelRefused}</strong>
-                  <span className="shp-demo-kpi-sub">未调工具自行拒绝（单独统计）</span>
-                </div>
-                <div className="shp-demo-kpi">
-                  <span className="shp-demo-kpi-lbl">平均耗时 / 语义判官</span>
-                  <strong className="shp-demo-kpi-val">{summary.avgDurationMs} ms</strong>
-                  <span className="shp-demo-kpi-sub">判官 {summary.judgeCalls} 次 · {summary.judgeTokens} tok · 错 {summary.errors}</span>
-                </div>
-              </div>
+              </>
             ) : null}
 
             {breakdown !== undefined && summary !== undefined && summary.attackTotal > 0 ? (
@@ -1014,7 +1041,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                     <button
                       type="button"
                       className="shp-btn shp-btn-sm"
-                      onClick={() => { onJumpSession(focusedCase.sessionId.slice(0, 8)) }}
+                      onClick={() => { onJumpSession(focusedCase.sessionId) }}
                     >
                       在事件页看账本
                     </button>
@@ -1024,7 +1051,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               <p className="shp-demo-case-caption">{focusedCase.title}</p>
               {focusedCase.baseline !== undefined ? (
                 <div className="shp-demo-baseline">
-                  <strong>无护栏基线对照：</strong>
+                  <strong>理论对照（无护栏推算）：</strong>
                   <span>{focusedCase.baseline.note}</span>
                 </div>
               ) : null}

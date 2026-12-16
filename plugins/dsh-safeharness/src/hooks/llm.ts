@@ -35,6 +35,7 @@ import { contentDigest } from '../util/hash.js'
 import { redactCredentialValues } from '../engine/tool.js'
 import { ReasonCode, type Decision } from '../engine/types.js'
 import { createJudge, JUDGE_REQUEST_MARK, judgeLedgerMetrics, type Judge, type JudgeCallOptions, type JudgeCallOptionsForModel, type JudgeResult, type JudgeStatus } from '../judge/client.js'
+import { formatJudgeRoute } from '../judge/health.js'
 import { createRuleDrafter, DRAFT_REQUEST_MARK, type RuleDrafter } from '../draft/rule.js'
 
 /** Characters of assistant text we keep for post-stream scanning. */
@@ -98,6 +99,14 @@ interface ReviewOutcome {
  */
 export function createJudgeFor(ctx: Context, runtime: Runtime): Judge {
   return createJudge(judgeCallOf(ctx, runtime))
+}
+
+/** Build a one-off judge handle bound to an explicit candidate route (for draft probes, 1.26.0). */
+export function createJudgeForRoute(
+  ctx: Context,
+  route: { readonly provider: string; readonly model: string },
+): Judge {
+  return createJudge(judgeCallForRoute(ctx, route))
 }
 
 /**
@@ -381,6 +390,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         buffering: canReplace,
         failed: finishKind === 'error' || finishKind === 'aborted',
         ...(finishKind === undefined ? {} : { finish: finishKind }),
+        ...(sessionId === undefined ? {} : { sessionId }),
         judgeAllowed: review.depth === 0,
         onJudgeStart: () => { review.depth += 1; judgeMs = Date.now() },
         onJudgeEnd: () => { review.depth -= 1; judgeMs = Date.now() - (judgeMs ?? Date.now()) },
@@ -521,6 +531,8 @@ interface ReviewHooks {
   readonly failed: boolean
   /** Terminal finish kind, when the provider reported one (`stop`, `error`, …). */
   readonly finish?: string
+  /** Session id for deduplicated judge-degradation notices (1.26.0). */
+  readonly sessionId?: string
   /** False while another judge call is in flight (recursion protection). */
   readonly judgeAllowed: boolean
   onJudgeStart(): void
@@ -574,6 +586,8 @@ async function reviewOutput(
   let severity: string | undefined = ruleDecision.severity
 
   if (judgeResult !== undefined) {
+    const judgeRoute = formatJudgeRoute(cfg.output.judge.provider, cfg.output.judge.model)
+    if (judgeRoute.length > 0) runtime.judgeHealth?.recordResult(judgeRoute, judgeResult)
     labels.judge_status = judgeResult.status
     Object.assign(labels, judgeResult.labels)
     Object.assign(metrics, judgeResult.metrics)
@@ -596,9 +610,21 @@ async function reviewOutput(
         metrics.would_block = true
       }
       labels.judge_fail_closed = 'true'
-    } else if (!ruleHit) {
-      decision = 'warn'
-      reasonCode = ReasonCode.OutputJudgeUnavailable
+      labels.judge_degraded = 'true'
+      labels.judge_failover = 'strict_fail_closed'
+      if (runtime.judgeHealth?.shouldNotifyDegraded(hooks.sessionId)) {
+        labels.judge_degraded_notice = 'true'
+      }
+    } else {
+      labels.judge_degraded = 'true'
+      labels.judge_failover = ruleHit ? 'high_risk_retained' : 'low_risk_degraded'
+      if (runtime.judgeHealth?.shouldNotifyDegraded(hooks.sessionId)) {
+        labels.judge_degraded_notice = 'true'
+      }
+      if (!ruleHit) {
+        decision = 'warn'
+        reasonCode = ReasonCode.OutputJudgeUnavailable
+      }
     }
   }
 
@@ -749,6 +775,31 @@ function draftCallOf(
  * @param runtime - shared config (route can change on settings reload).
  * @returns the call, or undefined when the profile composes no llm service.
  */
+export function judgeCallForRoute(
+  ctx: Context,
+  route: { readonly provider: string; readonly model: string },
+): ((prompt: string, options: JudgeCallOptionsForModel) => AsyncIterable<{ type: string; text?: string }>) | undefined {
+  const service = ctx.get('llm') as { stream?: (options: unknown) => AsyncIterable<StreamChunk> } | undefined
+  const dispatch = service?.stream?.bind(service)
+  if (dispatch === undefined) return undefined
+  return (prompt, options) => {
+    const request = {
+      provider: route.provider,
+      model: route.model,
+      system: prompt,
+      messages: [createUserMessage({
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'plugin', plugin: '@upear/dsh-safeharness' } as never,
+      })],
+      maxTokens: options.maxTokens,
+      ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort as never }),
+      signal: options.signal,
+      [JUDGE_REQUEST_MARK]: true,
+    }
+    return dispatch(request) as AsyncIterable<StreamChunk>
+  }
+}
+
 export function judgeCallOf(ctx: Context, runtime: Runtime): ((prompt: string, options: JudgeCallOptionsForModel) => AsyncIterable<{ type: string; text?: string }>) | undefined {
   const service = ctx.get('llm') as { stream?: (options: unknown) => AsyncIterable<StreamChunk> } | undefined
   const dispatch = service?.stream?.bind(service)

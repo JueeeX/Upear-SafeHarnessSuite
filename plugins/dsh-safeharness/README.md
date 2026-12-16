@@ -6,4 +6,4 @@
 
 [使用手册](https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md) · [变更记录](https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md) · [示例配置](https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/tree/main/examples) · DSH 0.2.2-rc.5 / rc.3 · Node ≥ 24 · Apache-2.0
 
-版本 `1.25.0` · 安装  `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.25.0.tgz"`
+版本 `1.26.0` · 安装  `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.26.0.tgz"`

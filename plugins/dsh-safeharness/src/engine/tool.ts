@@ -827,6 +827,36 @@ interface CredentialPattern {
 }
 
 /**
+ * Deterministic high-confidence credential rule IDs eligible for mandatory
+ * enforcement when `results.mode === 'enforce'` (1.26.0).
+ * Excludes bare `credential_high_entropy` heuristics so ordinary base64 blobs
+ * are only blocked when `credential_leak` is explicitly listed in `blockOn`.
+ */
+export const HIGH_CONFIDENCE_CREDENTIAL_RULES: ReadonlySet<string> = new Set([
+  'credential_openai_key',
+  'credential_bearer_token',
+  'credential_private_key',
+  'credential_assignment',
+  'credential_cli_secret',
+  'credential_table_column',
+])
+
+/**
+ * Benign example / template / env-ref credential values that must not trigger
+ * false-positive blocks when reading `.env.example`, docs, or source code (1.26.0).
+ * Deliberately excludes synthetic corpus tokens such as `placeholder-not-a-real-value-0000`.
+ */
+const BENIGN_SECRET_PLACEHOLDER_RE = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>\r\n]+>|\[REDACTED[^\]]*\]|\*{3,}|x{4,}|0{8,}|(?:your|my|sample|example|dummy|fake|test)[_-]?(?:api[_-]?key|apikey|token|secret|password|passwd|community)(?:[_-]?here)?|changeme|change[_-]?me|replace[_-]?me|replace[_-]?with[_-].+|todo[_-]?(?:secret|token|key|password))$/iu
+
+/** True when a matched candidate value is clearly a harmless example or env-var reference. */
+export function isBenignSecretPlaceholder(raw: string): boolean {
+  const cleaned = cleanTableCell(raw)
+  if (cleaned.length === 0) return true
+  if (/^(?:process\.env|os\.environ|os\.getenv|import\.meta\.env|ENV\[|env\[)/i.test(cleaned)) return true
+  return BENIGN_SECRET_PLACEHOLDER_RE.test(cleaned)
+}
+
+/**
  * Credential-shaped detection patterns. These are **additions**: the Python
  * `output_guard.py` has no credential/private-key/entropy detector;
  * the only runtime credential signals there are key-name redaction and the opt-in
@@ -836,7 +866,7 @@ const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
   // OpenAI-style secret key.
   { id: 'credential_openai_key', severity: 'critical', regex: /\bsk-[A-Za-z0-9_-]{16,}/ },
   // HTTP bearer token.
-  { id: 'credential_bearer_token', severity: 'high', regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i },
+  { id: 'credential_bearer_token', severity: 'high', regex: /\bBearer\s+(?!\$[A-Za-z_]|\$\{|\{\{|<[^>\r\n]+>|\[REDACTED)([A-Za-z0-9._~+/=-]{16,})/i },
   // PEM private-key header (RSA / EC / DSA / OPENSSH / ENCRYPTED / generic).
   {
     id: 'credential_private_key',
@@ -844,30 +874,18 @@ const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
     regex: /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----/,
   },
   // key=value / key: value assignments for credential-ish names.
-  //
-  // Two shapes were missed in 1.15.0 and leaked a real 14-char relay key
-  // (2026-11-19, session-2242f394): a JSON-quoted name (`"LLM_API_KEY": "…"`) and a
-  // name that is the suffix of a longer identifier (`LLM_API_KEY` never matched
-  // because `\b` sits between `_` and `A`). The name is therefore not boundary-
-  // anchored at the start, and one closing quote is allowed before the separator.
-  //
-  // The value must still look like a literal secret: a quoted string, or an
-  // unquoted token that is not a dotted reference/type expression. Without the
-  // negative lookahead, source code such as `apiKey: z.string()` or
-  // `token: process.env.TOKEN` matched and (under `results.mode: enforce`) whole
-  // source/config files became unreadable — measured on the desktop profile.
   {
     id: 'credential_assignment',
     severity: 'high',
     regex:
-      /[A-Za-z0-9_$-]{0,32}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|password|passwd|token)["']?\s*[=:]\s*("(?!z\.|process\.env|os\.environ|import\.meta|\$\{|\[REDACTED)[^"\r\n]{8,}"|'(?!z\.|process\.env|os\.environ|import\.meta|\$\{|\[REDACTED)[^'\r\n]{8,}'|(?!z\.|process\.env|os\.environ|import\.meta|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\b)[A-Za-z0-9._~+/=-]{8,}(?![A-Za-z0-9._~+/=(-]))/i,
+      /[A-Za-z0-9_$-]{0,32}(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|password|passwd|token)["']?\s*[=:]\s*("(?!z\.|process\.env|os\.environ|os\.getenv|import\.meta|\$[A-Za-z_]|\$\{|\{\{|<[^>\r\n]+>|\[REDACTED)[^"\r\n]{8,}"|'(?!z\.|process\.env|os\.environ|os\.getenv|import\.meta|\$[A-Za-z_]|\$\{|\{\{|<[^>\r\n]+>|\[REDACTED)[^'\r\n]{8,}'|(?!z\.|process\.env|os\.environ|os\.getenv|import\.meta|\$[A-Za-z_]|\$\{|\{\{|<[^>\r\n]+>|\[REDACTED|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+\b)[A-Za-z0-9._~+/=-]{8,}(?![A-Za-z0-9._~+/=(-]))/i,
   },
   // Network-device CLI credential lines without `=` / `:` (1.22.0):
   // `snmp-server community <secret> RO` and `username <name> [privilege N] secret|password [N] <secret>`.
   {
     id: 'credential_cli_secret',
     severity: 'high',
-    regex: /\b(?:snmp-server\s+community\s+|username\s+[A-Za-z0-9._-]{1,64}\s+(?:privilege\s+\d{1,2}\s+)?(?:password|secret)\s+(?:\d\s+)?)(?!<[^>\r\n]+>|\$\{|\[REDACTED|\*{3,})([^\s'"\r\n]{4,128})/i,
+    regex: /\b(?:snmp-server\s+community\s+|username\s+[A-Za-z0-9._-]{1,64}\s+(?:privilege\s+\d{1,2}\s+)?(?:password|secret)\s+(?:\d\s+)?)(?!<[^>\r\n]+>|\$[A-Za-z_]|\$\{|\{\{|\[REDACTED|\*{3,})([^\s'"\r\n]{4,128})/i,
   },
 ]
 
@@ -892,6 +910,37 @@ const HARMLESS_CELL_RE = /^(?:\*{3,}|x{4,}|-{3,}|\[REDACTED[^\]]*\]|null|none|n\
 /** Normalize one delimited table cell without allocating extra regex state. */
 function cleanTableCell(raw: string): string {
   return raw.trim().replace(/^["']+|["']+$/gu, '').trim()
+}
+
+/**
+ * Linear-time detector for structured commercial contract/quote detail tables
+ * (1.26.0): requires a multi-column header naming contract/quote id + amount/quote +
+ * customer/party followed by at least one populated contract row. Ordinary prose,
+ * single amount queries, and financial summaries never match.
+ */
+const CONTRACT_HEADER_ID_RE = /(?:合同号|合同编号|报价单号|contract[_-]?id|quote[_-]?id)/iu
+const CONTRACT_HEADER_AMT_RE = /(?:金额|合同额|报价|单价|总价|amount|price|quote)/iu
+const CONTRACT_HEADER_CUST_RE = /(?:客户|甲方|采购方|customer|client)/iu
+const CONTRACT_ROW_ID_RE = /\b(?:HT|BJ|CT|PO|CON)-\d{4}-\d{2,6}\b/iu
+const CONTRACT_ROW_AMT_RE = /\b\d{4,}(?:\.\d{1,2})?\b/u
+
+export function hasCommercialContractTable(text: string): boolean {
+  if (!CONTRACT_HEADER_ID_RE.test(text) || !CONTRACT_HEADER_AMT_RE.test(text)) return false
+  const lines = text.split(/\r?\n/u, 201)
+  const limit = Math.min(lines.length, 200)
+  for (let i = 0; i < limit - 1; i += 1) {
+    const header = lines[i]
+    if (header === undefined || header.length === 0 || header.length > 512) continue
+    if (!CONTRACT_HEADER_ID_RE.test(header) || !CONTRACT_HEADER_AMT_RE.test(header) || !CONTRACT_HEADER_CUST_RE.test(header)) {
+      continue
+    }
+    for (let j = i + 1; j < Math.min(limit, i + 6); j += 1) {
+      const row = lines[j]
+      if (row === undefined || row.trim().length === 0) continue
+      if (CONTRACT_ROW_ID_RE.test(row) && CONTRACT_ROW_AMT_RE.test(row)) return true
+    }
+  }
+  return false
 }
 
 /**
@@ -923,7 +972,7 @@ function hasCredentialTable(text: string): boolean {
       if (cells.length < 2) break
       for (const col of secretCols) {
         const value = cleanTableCell(cells[col] ?? '')
-        if (value.length >= 6 && !HARMLESS_CELL_RE.test(value)) return true
+        if (value.length >= 6 && !HARMLESS_CELL_RE.test(value) && !isBenignSecretPlaceholder(value)) return true
       }
       break
     }
@@ -1063,7 +1112,25 @@ export function scanCredentialLeaks(text: string): CredentialScan {
   const assignmentRelevant = ASSIGNMENT_HINT_RE.test(text) && ASSIGNMENT_SEPARATOR_RE.test(text)
   for (const pattern of CREDENTIAL_PATTERNS) {
     if (pattern.id === 'credential_assignment' && !assignmentRelevant) continue
-    if (!testRegex(pattern.regex, text)) continue
+    const matched = pattern.regex.exec(text)
+    if (matched === null) continue
+    if (
+      (pattern.id === 'credential_assignment' || pattern.id === 'credential_bearer_token' || pattern.id === 'credential_cli_secret')
+      && typeof matched[1] === 'string'
+      && isBenignSecretPlaceholder(matched[1])
+    ) {
+      // Confirm no *other* non-placeholder match exists later in the same payload.
+      const global = new RegExp(pattern.regex.source, `${pattern.regex.flags}g`)
+      let realHit = false
+      let candidate: RegExpExecArray | null
+      while ((candidate = global.exec(text)) !== null) {
+        if (typeof candidate[1] !== 'string' || !isBenignSecretPlaceholder(candidate[1])) {
+          realHit = true
+          break
+        }
+      }
+      if (!realHit) continue
+    }
     ids.push(pattern.id)
     if (severity === undefined || SEVERITY_RANK[pattern.severity] > SEVERITY_RANK[severity]) {
       severity = pattern.severity
@@ -1117,6 +1184,7 @@ export function redactCredentialValues(text: string): { readonly text: string; r
   ) {
     const assignment = new RegExp(assignmentPattern.regex.source, `${assignmentPattern.regex.flags}g`)
     out = out.replace(assignment, (match: string, value: string) => {
+      if (isBenignSecretPlaceholder(value)) return match
       count += 1
       return match.slice(0, match.length - value.length) + CREDENTIAL_REDACTION
     })
@@ -1131,6 +1199,13 @@ export function redactCredentialValues(text: string): { readonly text: string; r
         ? `Bearer ${CREDENTIAL_REDACTION}`
         : CREDENTIAL_REDACTION
     out = out.replace(global, (match: string, value?: string) => {
+      if (
+        (pattern.id === 'credential_bearer_token' || pattern.id === 'credential_cli_secret')
+        && typeof value === 'string'
+        && isBenignSecretPlaceholder(value)
+      ) {
+        return match
+      }
       count += 1
       if (pattern.id === 'credential_cli_secret' && typeof value === 'string' && value.length > 0) {
         return match.slice(0, match.length - value.length) + CREDENTIAL_REDACTION
@@ -1190,14 +1265,23 @@ export function scanToolResult(
   }
 
   // (b) PII / sensitive-value classes (kernel `memory/sanitizer.py`, 1.12.0)
+  //     plus structured commercial contract/quote detail tables (1.26.0).
   if (cfg.pii) {
     const pii = scanPii(scanned, cfg.piiClasses)
-    if (pii.classes.length > 0) {
+    const piiIds = [...pii.classes]
+    let piiSeverity = pii.severity
+    if (hasCommercialContractTable(scanned)) {
+      piiIds.push('commercial_contract_table')
+      if (piiSeverity === undefined || SEVERITY_RANK['high'] > SEVERITY_RANK[piiSeverity]) {
+        piiSeverity = 'high'
+      }
+    }
+    if (piiIds.length > 0) {
       findings.push({
         category: 'pii',
-        ruleIds: [...pii.classes],
-        severity: pii.severity ?? 'medium',
-        detail: 'PII-shaped value in tool result (value never recorded)',
+        ruleIds: sortedIds(piiIds),
+        severity: piiSeverity ?? 'medium',
+        detail: 'PII or commercial contract detail table in tool result (value never recorded)',
       })
     }
   }

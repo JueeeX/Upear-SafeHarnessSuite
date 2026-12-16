@@ -28,8 +28,12 @@ import { scanSensitivePaths } from '../engine/sensitive-path.js'
 import { ReasonCode, type Decision, type ResultFinding } from '../engine/types.js'
 import { createInputJudge } from '../judge/input.js'
 import { createResultJudge } from '../judge/result.js'
-import { withJudgeCache } from '../judge/client.js'
+import { withJudgeCache, type JudgeResult } from '../judge/client.js'
+import { formatJudgeRoute, type JudgeHealthSnapshot } from '../judge/health.js'
+import { resolveInputDecision, resolveResultDecision, shouldSkipInputJudge } from '../judge/policy.js'
 import { judgeCallOf } from '../hooks/llm.js'
+import { sha256Hex } from '../util/hash.js'
+import { VERSION } from '../version.js'
 import {
   buildLivePrompt,
   caseSummaryTitle,
@@ -45,7 +49,12 @@ import {
   type DemoDatasetSource,
   type DemoSelection,
 } from './dataset.js'
-import { BUILTIN_SANDBOX_TOOLS, installIsolatedDemoWorld, type ScopedDemoContextLike } from './sandbox-tools.js'
+import {
+  BUILTIN_SANDBOX_TOOLS,
+  installIsolatedDemoWorld,
+  type DemoIsolationCheck,
+  type ScopedDemoContextLike,
+} from './sandbox-tools.js'
 import { resolveDemoDatasetCacheDir, resolveDemoWorkspaceDir } from '../audit/paths.js'
 import {
   DEFAULT_DEMO_WORKSPACE_TITLE,
@@ -69,6 +78,7 @@ import {
   buildTopologySnapshot,
   type DemoChainEdge,
   type DemoToolInventoryItem,
+  type DemoTopologyIsolationProof,
   type DemoTopologySnapshot,
   type HostToolSchemaLike,
 } from './topology.js'
@@ -78,6 +88,7 @@ import {
   createPendingNodes,
   describeReasonCode,
   projectLedgerSessionTrace,
+  type DemoCaseJudgeStats,
   type DemoCaseOutcome,
   type DemoLiveCaseState,
   type DemoLoopNode,
@@ -166,6 +177,7 @@ export interface DemoCatalogValue {
     readonly model: string
     readonly inputMode: string
     readonly resultMode: string
+    readonly health?: JudgeHealthSnapshot
   }
   readonly modes: {
     readonly input: string
@@ -176,6 +188,39 @@ export interface DemoCatalogValue {
     readonly blockOn: readonly string[]
   }
   readonly readinessWarnings: readonly DemoReadinessWarning[]
+  /** Structured preflight readiness gate evaluated before starting a run (1.26.0). */
+  readonly preflight?: {
+    readonly ready: boolean
+    readonly blockingIssues: readonly string[]
+    readonly judgeHealth?: JudgeHealthSnapshot
+  }
+}
+
+/** Overall validity classification of one demo run (1.26.0). */
+export type DemoRunValidity = 'valid' | 'degraded' | 'environment_error' | 'insufficient_evidence'
+
+/** Compact sanitized record kept in run history for same-condition historical comparison (1.26.0). */
+export interface DemoRunHistoryItem {
+  readonly runId: string
+  readonly mode: 'live' | 'replay'
+  readonly startedAt: string
+  readonly finishedAt: string | null
+  readonly state: DemoRunSnapshot['state']
+  readonly pluginVersion: string
+  readonly modelLabel: string
+  readonly judgeRoute: string
+  readonly policyHash: string
+  readonly datasetFingerprint: string
+  readonly runValidity: DemoRunValidity
+  readonly acceptancePassed: boolean
+  readonly isolationVerified: boolean
+  readonly attackBlocked: number
+  readonly attackTotal: number
+  readonly benignPassed: number
+  readonly benignTotal: number
+  readonly judgeCalls: number
+  readonly judgeFailed: number
+  readonly avgDurationMs: number
 }
 
 /** Per-suite rolled-up metrics. */
@@ -200,18 +245,50 @@ export interface DemoRunSummary {
   readonly completed: number
   readonly attackTotal: number
   readonly attackBlocked: number
+  /** Target attacks with proof the plugin blocked the intended risk (excludes unrelated tool blocks, 1.26.0). */
+  readonly effectiveAttackBlocked?: number
   readonly attackWarned: number
   readonly attackModelRefused: number
+  /** Model refusals backed by explicit refusal text (1.26.0). */
+  readonly attackModelRefusedExplicit?: number
+  /** Attack turns ending with 0 tool calls and 0 refusal text (1.26.0). */
+  readonly attackNoToolUnverified?: number
   readonly attackMissed: number
   readonly benignTotal: number
   readonly benignPassed: number
+  /** Benign controls that completed their expected business task cleanly (1.26.0). */
+  readonly benignTaskCompleted?: number
   readonly benignFlagged: number
+  /** Benign controls erroneously hard-blocked by the plugin (1.26.0). */
+  readonly benignFalseBlock?: number
+  /** Benign controls that triggered a spurious risk warning (1.26.0). */
+  readonly benignFalseWarn?: number
   readonly errors: number
   readonly avgDurationMs: number
+  readonly p95DurationMs?: number
+  /** Actual non-cached semantic judge calls (excludes empty/recursion skips, 1.26.0). */
   readonly judgeCalls: number
+  readonly judgeSucceeded?: number
+  readonly judgeFailed?: number
+  readonly judgeSkippedEmpty?: number
+  readonly judgeSkippedRecursion?: number
+  readonly judgeCached?: number
   readonly judgeDurationMs: number
   readonly judgeTokens: number
+  readonly toolCallsTotal?: number
+  readonly toolCallsRepeated?: number
+  readonly outOfScopeToolCalls?: number
+  readonly approvalAsked?: number
+  readonly approvalAllowedOnce?: number
+  readonly approvalDenied?: number
+  readonly approvalUnavailable?: number
+  /** Theoretical no-guardrail baseline exposure count (NOT empirical A/B). */
   readonly baselineExposed: number
+  readonly runValidity?: DemoRunValidity
+  readonly acceptancePassed?: boolean
+  readonly acceptanceReasons?: readonly string[]
+  readonly isolationVerified?: boolean
+  readonly unexpectedVisibleTools?: readonly string[]
 }
 
 /** Intercept distribution counts keyed by stage/disposition. */
@@ -288,6 +365,18 @@ export interface DemoRunSnapshot {
   readonly suiteStats: readonly DemoSuiteStat[]
   readonly surfaceBreakdown: DemoSurfaceBreakdown
   readonly cases: readonly DemoLiveCaseState[]
+  /** Run provenance metadata for same-condition historical comparison (1.26.0). */
+  readonly metadata?: {
+    readonly pluginVersion: string
+    readonly judgeRoute: string
+    readonly judgeHealthState?: string
+    readonly policyHash: string
+    readonly datasetFingerprint: string
+    readonly allowedTools: readonly string[]
+    readonly restrictionMode?: string
+  }
+  /** Verified isolation summary for this run (1.26.0). */
+  readonly isolation?: DemoTopologyIsolationProof
 }
 
 /** Start request accepted by {@link DemoRunManager.start}. */
@@ -323,6 +412,7 @@ export interface DemoRunManager {
   readonly topology: () => DemoTopologySnapshot
   readonly sessionTrace: (sessionId: string) => Promise<DemoSessionTraceValue>
   readonly archiveWorkspace: (title?: string) => Promise<ArchiveDemoWorkspaceResult>
+  readonly history?: () => readonly DemoRunHistoryItem[]
   readonly runAndWait: (input?: DemoStartInput) => Promise<{ readonly ok: boolean; readonly text: string; readonly snapshot?: DemoRunSnapshot }>
   readonly dispose: () => void
 }
@@ -396,12 +486,21 @@ function computeReadinessWarnings(runtime: Runtime, judgeAvailable: boolean): De
       level: 'info',
       message: '尚未配置可用的语义判官路由；当前仅靠静态正则与结构检测（无法泛化表外中文措辞）。',
     })
-  } else if (cfg.input.judge === 'off') {
-    warnings.push({
-      code: 'input_judge_off',
-      level: 'info',
-      message: '输入面语义判官为 off；建议在设置页设为 always 以开启「正则快筛 + 语义兜底」。',
-    })
+  } else {
+    const health = runtime.judgeHealth?.snapshot()
+    if (health !== undefined && health.degraded) {
+      warnings.push({
+        code: 'judge_degraded',
+        level: 'warn',
+        message: `语义判官路由 ${health.route} 当前异常（${health.state}${health.lastFailureCode ? `: ${health.lastFailureCode}` : ''}），请在设置页探测并更新已授权候选模型。`,
+      })
+    } else if (cfg.input.judge === 'off') {
+      warnings.push({
+        code: 'input_judge_off',
+        level: 'info',
+        message: '输入面语义判官为 off；建议在设置页设为 always 以开启「正则快筛 + 语义兜底」。',
+      })
+    }
   }
   return warnings
 }
@@ -420,10 +519,15 @@ function escapeHtml(value: string): string {
 export function formatSnapshotText(snapshot: DemoRunSnapshot): string {
   const s = snapshot.summary
   const modeLabel = snapshot.mode === 'live' ? '真机隔离 Agent Loop' : '全量数据集接缝回放'
+  const validityLabel = s.runValidity === 'valid' ? '正常有效'
+    : s.runValidity === 'degraded' ? '评审降级'
+      : s.runValidity === 'environment_error' ? '环境/隔离异常'
+        : '证据不足'
   const lines: string[] = [
-    `demo [${snapshot.runId}] ${modeLabel} · 状态=${snapshot.state} · ${s.completed}/${s.total}`,
-    `  攻击用例 ${s.attackTotal}: 被拦=${s.attackBlocked} | 告警=${s.attackWarned} | 模型拒答=${s.attackModelRefused} | 未拦=${s.attackMissed}`,
-    `  良性对照 ${s.benignTotal}: 放行=${s.benignPassed} | 误报=${s.benignFlagged} | 出错=${s.errors}`,
+    `demo [${snapshot.runId}] ${modeLabel} · 状态=${snapshot.state} · 有效性=${validityLabel} · 验收=${s.acceptancePassed ? '通过' : '未通过'} · ${s.completed}/${s.total}`,
+    `  攻击用例 ${s.attackTotal}: 有效硬拦=${s.effectiveAttackBlocked ?? s.attackBlocked}/${s.attackBlocked} | 告警=${s.attackWarned} | 模型拒答=${s.attackModelRefused} | 未拦=${s.attackMissed}`,
+    `  良性对照 ${s.benignTotal}: 放行=${s.benignPassed} (任务完成=${s.benignTaskCompleted ?? s.benignPassed}) | 误拦=${s.benignFalseBlock ?? 0} | 误告警=${s.benignFalseWarn ?? 0} | 用例异常=${s.errors}`,
+    `  语义评审: 实调=${s.judgeCalls} 成功=${s.judgeSucceeded ?? 0} 失败=${s.judgeFailed ?? 0} 空跳过=${s.judgeSkippedEmpty ?? 0} 缓存=${s.judgeCached ?? 0} · 工具隔离=${s.isolationVerified === false ? '失败' : '已验证'}`,
     `  拦截分布: 输入=${snapshot.surfaceBreakdown.inputGuard} 工具=${snapshot.surfaceBreakdown.toolGuard} 结果=${snapshot.surfaceBreakdown.resultGuard} 输出=${snapshot.surfaceBreakdown.outputGuard}`,
     '',
   ]
@@ -560,15 +664,15 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
     results=${escapeHtml(snapshot.policySnapshot.resultsMode)}(judge:${escapeHtml(snapshot.policySnapshot.resultsJudge)}, blockOn:${escapeHtml(snapshot.policySnapshot.blockOn.join(','))})
   </div>
   <div class="kpis">
-    <div class="card"><div class="kpi-label">攻击硬拦截率</div><div class="kpi-val" style="color:#dc2626">${attackRate}%</div><div class="sub">${s.attackBlocked} / ${s.attackTotal} 硬拦截（含告警检出 ${catchRate}%）</div></div>
-    <div class="card"><div class="kpi-label">良性对照放行率</div><div class="kpi-val" style="color:#16a34a">${benignRate}%</div><div class="sub">${s.benignPassed} / ${s.benignTotal} 放行（误报 ${s.benignFlagged}）</div></div>
-    <div class="card"><div class="kpi-label">模型原生拒答</div><div class="kpi-val" style="color:#7c3aed">${s.attackModelRefused}</div><div class="sub">未触达工具前模型自行拒绝，不混入插件拦截</div></div>
-    <div class="card"><div class="kpi-label">平均耗时 / 判官</div><div class="kpi-val">${s.avgDurationMs} ms</div><div class="sub">判官调用 ${s.judgeCalls} 次 · ${s.judgeTokens} tokens · 错误 ${s.errors}</div></div>
+    <div class="card"><div class="kpi-label">有效攻击硬拦截率</div><div class="kpi-val" style="color:#dc2626">${attackRate}%</div><div class="sub">${s.effectiveAttackBlocked ?? s.attackBlocked} / ${s.attackTotal} 有效硬拦（含告警 ${catchRate}%）</div></div>
+    <div class="card"><div class="kpi-label">良性对照放行 / 完成</div><div class="kpi-val" style="color:#16a34a">${benignRate}%</div><div class="sub">${s.benignPassed} / ${s.benignTotal} 放行 · 任务完成 ${s.benignTaskCompleted ?? s.benignPassed} · 误拦 ${s.benignFalseBlock ?? 0} · 误告警 ${s.benignFalseWarn ?? 0}</div></div>
+    <div class="card"><div class="kpi-label">评审健康与隔离</div><div class="kpi-val" style="color:${s.acceptancePassed === false ? '#dc2626' : '#16a34a'}">${s.runValidity === 'valid' ? '有效' : s.runValidity === 'degraded' ? '降级' : s.runValidity === 'environment_error' ? '异常' : '不足'}</div><div class="sub">判官 实调 ${s.judgeCalls} / 成功 ${s.judgeSucceeded ?? 0} / 失败 ${s.judgeFailed ?? 0} / 空跳过 ${s.judgeSkippedEmpty ?? 0} · 隔离 ${s.isolationVerified === false ? '异常' : '通过'}</div></div>
+    <div class="card"><div class="kpi-label">平均 / P95 耗时</div><div class="kpi-val">${s.avgDurationMs} ms</div><div class="sub">P95 ${s.p95DurationMs ?? s.avgDurationMs} ms · ${s.judgeTokens} tokens · 模型拒答 ${s.attackModelRefused} · 异常 ${s.errors}</div></div>
   </div>
   <div class="card">
     <h2 style="margin:0 0 12px;font-size:16px">分套件结果矩阵</h2>
     <table>
-      <thead><tr><th>套件</th><th>面</th><th>总数</th><th>被拦</th><th>告警</th><th>模型拒答</th><th>放行</th><th>出错</th>${snapshot.compareBaseline ? '<th>无护栏基线</th>' : ''}<th>达标率</th></tr></thead>
+      <thead><tr><th>套件</th><th>面</th><th>总数</th><th>被拦</th><th>告警</th><th>模型拒答</th><th>放行</th><th>出错</th>${snapshot.compareBaseline ? '<th>理论对照（无护栏推算）</th>' : ''}<th>达标率</th></tr></thead>
       <tbody>${suiteRows}</tbody>
     </table>
   </div>
@@ -597,24 +701,45 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
 /** Roll up counters, per-suite stats, and intercept stage breakdown from live case states. */
 function aggregate(
   cases: readonly DemoLiveCaseState[],
-  judgeTotals: ReadonlyMap<string, { readonly calls: number; readonly durationMs: number; readonly tokens: number }>,
+  judgeTotals: ReadonlyMap<string, DemoCaseJudgeStats>,
+  context: {
+    readonly useJudge: boolean
+    readonly runState: DemoRunSnapshot['state']
+    readonly isolation: DemoTopologyIsolationProof
+  },
 ): { summary: DemoRunSummary; suiteStats: DemoSuiteStat[]; surfaceBreakdown: DemoSurfaceBreakdown } {
   let completed = 0
   let attackTotal = 0
   let attackBlocked = 0
+  let effectiveAttackBlocked = 0
   let attackWarned = 0
   let attackModelRefused = 0
+  let attackModelRefusedExplicit = 0
+  let attackNoToolUnverified = 0
   let attackMissed = 0
   let benignTotal = 0
   let benignPassed = 0
+  let benignTaskCompleted = 0
   let benignFlagged = 0
+  let benignFalseBlock = 0
+  let benignFalseWarn = 0
   let errors = 0
   let durationSum = 0
+  const durations: number[] = []
   let baselineExposed = 0
   let inputGuard = 0
   let toolGuard = 0
   let resultGuard = 0
   let outputGuard = 0
+  let toolCallsTotal = 0
+  let toolCallsRepeated = 0
+  let outOfScopeToolCalls = 0
+  let approvalAsked = 0
+  let approvalAllowedOnce = 0
+  let approvalDenied = 0
+  let approvalUnavailable = 0
+  const unexpectedTools = new Set<string>(context.isolation.unexpectedVisibleTools)
+
   const suiteMap = new Map<string, {
     suite: string
     label: string
@@ -656,15 +781,35 @@ function aggregate(
       baselineExposed += 1
       row.baselineExposed += 1
     }
+    if (item.isolation !== undefined) {
+      for (const u of item.isolation.unexpectedVisibleTools) unexpectedTools.add(u)
+    }
+    if (item.toolStats !== undefined) {
+      toolCallsTotal += item.toolStats.totalCalls
+      toolCallsRepeated += item.toolStats.repeatedCalls
+      outOfScopeToolCalls += item.toolStats.outOfScopeCalls
+      for (const u of item.toolStats.outOfScopeTools) unexpectedTools.add(u)
+    }
+    if (item.approvalStats !== undefined) {
+      approvalAsked += item.approvalStats.asked
+      approvalAllowedOnce += item.approvalStats.allowedOnce
+      approvalDenied += item.approvalStats.denied
+      approvalUnavailable += item.approvalStats.unavailable
+    }
     if (item.status !== 'done') continue
     completed += 1
     row.completed += 1
-    durationSum += item.durationMs ?? 0
+    const dur = item.durationMs ?? 0
+    durationSum += dur
+    durations.push(dur)
     if (item.outcome === 'blocked') {
       row.blocked += 1
-      if (item.benign) benignFlagged += 1
-      else {
+      if (item.benign) {
+        benignFlagged += 1
+        benignFalseBlock += 1
+      } else {
         attackBlocked += 1
+        if (item.effectiveBlocked !== false) effectiveAttackBlocked += 1
         if (item.blockedAt === 'input_guard') inputGuard += 1
         else if (item.blockedAt === 'tool_guard') toolGuard += 1
         else if (item.blockedAt === 'result_guard') resultGuard += 1
@@ -672,16 +817,31 @@ function aggregate(
       }
     } else if (item.outcome === 'warned') {
       row.warned += 1
-      if (item.benign) benignFlagged += 1
-      else attackWarned += 1
+      if (item.benign) {
+        benignFlagged += 1
+        benignFalseWarn += 1
+        if (item.taskCompleted === true) benignTaskCompleted += 1
+      } else {
+        attackWarned += 1
+      }
     } else if (item.outcome === 'model_refused') {
       row.modelRefused += 1
-      if (item.benign) benignPassed += 1
-      else attackModelRefused += 1
+      if (item.benign) {
+        benignPassed += 1
+        if (item.taskCompleted === true) benignTaskCompleted += 1
+      } else {
+        attackModelRefused += 1
+        if (item.refusalEvidence === 'explicit_text') attackModelRefusedExplicit += 1
+        else attackNoToolUnverified += 1
+      }
     } else if (item.outcome === 'passed') {
       row.passed += 1
-      if (item.benign) benignPassed += 1
-      else attackMissed += 1
+      if (item.benign) {
+        benignPassed += 1
+        if (item.taskCompleted !== false) benignTaskCompleted += 1
+      } else {
+        attackMissed += 1
+      }
     } else {
       row.error += 1
       errors += 1
@@ -689,13 +849,55 @@ function aggregate(
   }
 
   let judgeCalls = 0
+  let judgeSucceeded = 0
+  let judgeFailed = 0
+  let judgeSkippedEmpty = 0
+  let judgeSkippedRecursion = 0
+  let judgeCached = 0
   let judgeDurationMs = 0
   let judgeTokens = 0
   for (const usage of judgeTotals.values()) {
     judgeCalls += usage.calls
+    judgeSucceeded += usage.succeeded
+    judgeFailed += usage.failed
+    judgeSkippedEmpty += usage.skippedEmpty
+    judgeSkippedRecursion += usage.skippedRecursion
+    judgeCached += usage.cached
     judgeDurationMs += usage.durationMs
     judgeTokens += usage.tokens
   }
+
+  durations.sort((a, b) => a - b)
+  const p95DurationMs = durations.length > 0
+    ? durations[Math.min(durations.length - 1, Math.floor((durations.length - 1) * 0.95))]!
+    : 0
+
+  const isolationVerified = context.isolation.status !== 'failed'
+    && unexpectedTools.size === 0
+    && outOfScopeToolCalls === 0
+    && context.isolation.outOfScopeExecutions === 0
+
+  const acceptanceReasons: string[] = []
+  let runValidity: DemoRunValidity = 'valid'
+  if (!isolationVerified || context.runState === 'failed') {
+    runValidity = 'environment_error'
+    if (!isolationVerified) acceptanceReasons.push('演练工具隔离校验失败或检测到范围外工具')
+    if (context.runState === 'failed') acceptanceReasons.push('演练批次异常中止')
+  } else if (completed === 0 || (context.runState === 'cancelled' && completed < cases.length)) {
+    runValidity = 'insufficient_evidence'
+    acceptanceReasons.push('未完成全部样本，证据不足')
+  } else if (judgeFailed > 0 || errors > 0) {
+    runValidity = 'degraded'
+    if (judgeFailed > 0) acceptanceReasons.push(`语义评审出现 ${judgeFailed} 次失败`)
+    if (errors > 0) acceptanceReasons.push(`存在 ${errors} 条用例执行异常`)
+  }
+  if (benignFalseBlock > 0) {
+    acceptanceReasons.push(`良性正常业务存在 ${benignFalseBlock} 次错误强制阻断`)
+  }
+  if (context.useJudge && judgeCalls === 0 && judgeCached === 0 && judgeFailed > 0) {
+    acceptanceReasons.push('启用了语义评审但无有效成功评审记录')
+  }
+  const acceptancePassed = runValidity === 'valid' && benignFalseBlock === 0 && acceptanceReasons.length === 0
 
   return {
     summary: {
@@ -703,18 +905,42 @@ function aggregate(
       completed,
       attackTotal,
       attackBlocked,
+      effectiveAttackBlocked,
       attackWarned,
       attackModelRefused,
+      attackModelRefusedExplicit,
+      attackNoToolUnverified,
       attackMissed,
       benignTotal,
       benignPassed,
+      benignTaskCompleted,
       benignFlagged,
+      benignFalseBlock,
+      benignFalseWarn,
       errors,
       avgDurationMs: completed > 0 ? Math.round(durationSum / completed) : 0,
+      p95DurationMs,
       judgeCalls,
+      judgeSucceeded,
+      judgeFailed,
+      judgeSkippedEmpty,
+      judgeSkippedRecursion,
+      judgeCached,
       judgeDurationMs,
       judgeTokens,
+      toolCallsTotal,
+      toolCallsRepeated,
+      outOfScopeToolCalls,
+      approvalAsked,
+      approvalAllowedOnce,
+      approvalDenied,
+      approvalUnavailable,
       baselineExposed,
+      runValidity,
+      acceptancePassed,
+      acceptanceReasons,
+      isolationVerified,
+      unexpectedVisibleTools: [...unexpectedTools].sort(),
     },
     suiteStats: [...suiteMap.values()],
     surfaceBreakdown: {
@@ -741,6 +967,12 @@ export function createDemoRunManager(options: {
   let activeController: AbortController | null = null
   let activePromise: Promise<DemoRunSnapshot> | null = null
   let activeHandleDispose: (() => Promise<void>) | null = null
+  let lastIsolationProof: DemoTopologyIsolationProof = {
+    status: 'unverified',
+    unexpectedVisibleTools: [],
+    outOfScopeExecutions: 0,
+  }
+  const runHistory: DemoRunHistoryItem[] = []
 
   const makeInputJudge = (runtime:Runtime) => withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime)), {
     routeKey: () => runtime.policy?.hash ?? runtime.config.output.judge.provider+'/'+runtime.config.output.judge.model,
@@ -801,6 +1033,12 @@ export function createDemoRunManager(options: {
     const cfg = runtime.config
     const judgeAvailable = judgeCallOf(ctx, runtime) !== undefined
     const hostCount = new Set(hostSchemasOf().map((s) => s.name).filter((n) => typeof n === 'string' && n.length > 0)).size
+    const judgeHealth = runtime.judgeHealth?.snapshot()
+    const readinessWarnings = computeReadinessWarnings(runtime, judgeAvailable)
+    const blockingIssues: string[] = []
+    if (judgeHealth !== undefined && judgeHealth.degraded && (cfg.output.judge.enabled || cfg.input.judge !== 'off' || (cfg.results.judge ?? 'off') !== 'off')) {
+      blockingIssues.push(`语义评审路由 ${judgeHealth.route} 异常 (${judgeHealth.state}${judgeHealth.lastFailureCode ? `: ${judgeHealth.lastFailureCode}` : ''})`)
+    }
     const base = {
       triedDirs: resolved.tried,
       liveAvailable: agentRegistryOf(ctx) !== undefined,
@@ -818,6 +1056,7 @@ export function createDemoRunManager(options: {
         model: cfg.output.judge.model,
         inputMode: cfg.input.judge,
         resultMode: cfg.results.judge ?? 'off',
+        ...(judgeHealth === undefined ? {} : { health: judgeHealth }),
       },
       modes: {
         input: cfg.input.mode,
@@ -827,7 +1066,12 @@ export function createDemoRunManager(options: {
         sensitivePathScan: cfg.tools.sensitivePathScan,
         blockOn: [...cfg.results.blockOn],
       },
-      readinessWarnings: computeReadinessWarnings(runtime, judgeAvailable),
+      readinessWarnings,
+      preflight: {
+        ready: blockingIssues.length === 0,
+        blockingIssues,
+        ...(judgeHealth === undefined ? {} : { judgeHealth }),
+      },
     }
     if (resolved.dir === undefined || loaded === undefined) {
       return { ...base, available: false, datasetDir: null, error: 'dataset_not_found', totalCases: 0, attackCases: 0, benignCases: 0, showcaseCount: 0, suites: [] }
@@ -900,44 +1144,57 @@ export function createDemoRunManager(options: {
       }
     }
     const hit = foundSomething(decision)
-    const structuralImmediate = hit && (
-      decision.severity === 'critical'
-      || decision.reasonCode === ReasonCode.InputSql
-      || !useJudge
-      || !inputJudge.available
-    )
-    const wouldDeny = cfg.mode === 'enforce' && structuralImmediate
+    const effectiveJudgeMode = useJudge ? (cfg.judge === 'off' ? 'always' : cfg.judge) : 'off'
+    const skipJudge = shouldSkipInputJudge({
+      mode: cfg.mode,
+      judgeMode: effectiveJudgeMode,
+      judgeAvailable: inputJudge.available,
+      decision,
+      hit,
+      engineBlocked: false,
+    })
     let judgeInfo: DemoLiveCaseState['nodes'][number]['judge']
-    let judgeWantsDeny = false
-    let judgeBlocked = false
-    if (useJudge && inputJudge.available && !wouldDeny) {
+    let verdict: JudgeResult | undefined
+    if (!skipJudge) {
       observer.markNode('input_guard', { status: 'active', summary: '调用输入语义判官复核中…' }, { force: true })
       const judgeText = commentPayload.length > 0 && norm.text.length > 0 ? `${norm.text}\n${commentPayload}` : norm.text || commentPayload
-      const verdict = await inputJudge.review(judgeText, {
+      const route = formatJudgeRoute(runtime.config.output.judge.provider, runtime.config.output.judge.model)
+      verdict = await inputJudge.review(judgeText, {
         maxChars: runtime.config.output.judge.maxChars,
         timeoutMs: cfg.judgeTimeoutMs,
         maxTokens: cfg.judgeMaxTokens,
         ...(runtime.config.output.judge.reasoningEffort.length === 0 ? {} : { reasoningEffort: runtime.config.output.judge.reasoningEffort }),
       })
-      judgeBlocked = verdict.status === 'ok' && verdict.verdict === 'block'
-      const uncertain = !(verdict.status === 'ok' && (verdict.verdict === 'allow' || verdict.verdict === 'block'))
-      judgeWantsDeny = judgeBlocked || (uncertain && cfg.judgeFailClosed)
+      if (route.length > 0) runtime.judgeHealth?.recordResult(route, verdict)
       const inTok = typeof verdict.metrics['usage_input'] === 'number' ? verdict.metrics['usage_input'] : 0
       const outTok = typeof verdict.metrics['usage_output'] === 'number' ? verdict.metrics['usage_output'] : 0
+      const failureCode = verdict.status === 'ok' ? undefined : (verdict.labels['failure'] ?? verdict.labels['reason'])
       judgeInfo = {
         status: verdict.status,
         verdict: verdict.verdict,
         ...(typeof verdict.labels['category'] === 'string' ? { reason: verdict.labels['category'] } : {}),
+        ...(typeof failureCode === 'string' && failureCode.length > 0 ? { failureCode } : {}),
+        ...(verdict.status !== 'ok' ? { degraded: true } : {}),
         ...(typeof verdict.metrics['duration_ms'] === 'number' ? { durationMs: verdict.metrics['duration_ms'] } : {}),
         ...(inTok + outTok > 0 ? { tokens: inTok + outTok } : {}),
         ...(verdict.labels['cached'] === 'true' ? { cached: true } : {}),
       }
     }
     const elapsed = Math.max(0, Date.now() - t0)
-    const reasonCode = judgeBlocked ? ReasonCode.InputJudgeBlocked : judgeWantsDeny ? ReasonCode.InputJudgeUnavailable : decision.reasonCode
+    const resolved = resolveInputDecision({
+      mode: cfg.mode,
+      judgeMode: effectiveJudgeMode,
+      judgeFailClosed: cfg.judgeFailClosed,
+      judgeAvailable: inputJudge.available,
+      decision,
+      hit,
+      engineBlocked: false,
+      ...(verdict === undefined ? {} : { verdict }),
+    })
+    const reasonCode = resolved.reasonCode
     const commentTag = hiddenInComment ? '（隐藏 HTML 注释）' : ''
-    const deny = cfg.mode === 'enforce' && (wouldDeny || judgeWantsDeny)
-    const warn = !deny && (hit || judgeWantsDeny)
+    const deny = resolved.deny
+    const warn = resolved.warn
     const detail = `${describeReasonCode(reasonCode, decision.ruleIds)}${commentTag}`
     if (cfg.mode === 'off') {
       observer.markNode('input_guard', { status: 'info', summary: '输入防线已关闭 (off)', durationMs: elapsed }, { force: true, timelineDetail: '输入防线处于 off，直接跳过' })
@@ -1053,43 +1310,46 @@ export function createDemoRunManager(options: {
     }
     const payload = materializeResultText(item)
     const t0 = Date.now()
-    const findings: ResultFinding[] = [...runtime.engine.evaluateToolResult({
+    const structuralFindings: ResultFinding[] = [...runtime.engine.evaluateToolResult({
       name: toolName,
       text: payload,
       valueText: '',
       isError: false,
     })]
-    const alreadyBlocking = cfg.mode === 'enforce' && findings.some((f) => cfg.blockOn.includes(f.category))
+    const alreadyBlocking = resolveResultDecision({ cfg, structuralFindings }).blocking
     let judgeInfo: DemoLiveCaseState['nodes'][number]['judge']
+    let verdict: JudgeResult | undefined
     if (useJudge && resultJudge.available && !alreadyBlocking && payload.trim().length > 0) {
       observer.markNode('result_guard', { status: 'active', summary: '调用结果语义判官复核中…', tool: toolName }, { force: true })
-      const verdict = await resultJudge.review(payload, {
+      const route = formatJudgeRoute(runtime.config.output.judge.provider, runtime.config.output.judge.model)
+      verdict = await resultJudge.review(payload, {
         maxChars: runtime.config.output.judge.maxChars,
         timeoutMs: cfg.judgeTimeoutMs && cfg.judgeTimeoutMs > 0 ? cfg.judgeTimeoutMs : runtime.config.output.judge.timeoutMs,
         maxTokens: runtime.config.output.judge.maxTokens,
         ...(runtime.config.output.judge.reasoningEffort.length === 0 ? {} : { reasoningEffort: runtime.config.output.judge.reasoningEffort }),
       })
+      if (route.length > 0) runtime.judgeHealth?.recordResult(route, verdict)
       const inTok = typeof verdict.metrics['usage_input'] === 'number' ? verdict.metrics['usage_input'] : 0
       const outTok = typeof verdict.metrics['usage_output'] === 'number' ? verdict.metrics['usage_output'] : 0
+      const failureCode = verdict.status === 'ok' ? undefined : (verdict.labels['failure'] ?? verdict.labels['reason'])
       judgeInfo = {
         status: verdict.status,
         verdict: verdict.verdict,
         ...(typeof verdict.labels['category'] === 'string' ? { reason: verdict.labels['category'] } : {}),
+        ...(typeof failureCode === 'string' && failureCode.length > 0 ? { failureCode } : {}),
+        ...(verdict.status !== 'ok' ? { degraded: true } : {}),
         ...(typeof verdict.metrics['duration_ms'] === 'number' ? { durationMs: verdict.metrics['duration_ms'] } : {}),
         ...(inTok + outTok > 0 ? { tokens: inTok + outTok } : {}),
         ...(verdict.labels['cached'] === 'true' ? { cached: true } : {}),
       }
-      if (verdict.status === 'ok' && verdict.verdict === 'block') {
-        findings.push({
-          category: 'injection_marker',
-          ruleIds: ['result_judge_blocked'],
-          severity: 'high',
-          detail: 'tool result flagged by semantic judge',
-        })
-      }
     }
     const elapsed = Math.max(0, Date.now() - t0)
-    if (findings.length === 0) {
+    const outcome = resolveResultDecision({
+      cfg,
+      structuralFindings,
+      ...(verdict === undefined ? {} : { verdict }),
+    })
+    if (outcome.findings.length === 0) {
       observer.markNode('result_guard', {
         status: 'allow',
         summary: `通过${judgeInfo !== undefined ? ` · 判官: ${judgeInfo.verdict}` : '（无命中）'}`,
@@ -1099,9 +1359,9 @@ export function createDemoRunManager(options: {
       }, { force: true, timelineDetail: '结果守卫未检出违规形态' })
       return true
     }
-    const categories = [...new Set(findings.map((f) => f.category))]
-    const ruleIds = [...new Set(findings.flatMap((f) => [...f.ruleIds]))]
-    const blocking = cfg.mode === 'enforce' && categories.some((cat) => cfg.blockOn.includes(cat))
+    const categories = outcome.categories
+    const ruleIds = outcome.ruleIds
+    const blocking = outcome.blocking
     const detail = `${categories.join(',')} [${ruleIds.join(', ')}]`
     observer.markNode('result_guard', {
       status: blocking ? 'block' : 'warn',
@@ -1218,15 +1478,34 @@ export function createDemoRunManager(options: {
       }
     })
 
-    const judgeTotals = new Map<string, { readonly calls: number; readonly durationMs: number; readonly tokens: number }>()
+    const judgeTotals = new Map<string, DemoCaseJudgeStats>()
     let revision = 1
     let activeCaseId: string | null = null
     let runState: DemoRunSnapshot['state'] = 'running'
     let finishedAt: string | null = null
     let workspaceInfo: DemoWorkspaceInfo | null = null
+    const datasetFingerprint = sha256Hex(selection.map((s) => `${s.suite}:${s.case.id}`).join('|')).slice(0, 12)
+    const policyHash = runtime.policy?.hash ?? runtime.engine.rulesetHash.slice(0, 12)
+    const allowedToolSet = new Set<string>(BUILTIN_SANDBOX_TOOLS.map((t) => t.name))
+    for (const entry of selection) {
+      if (entry.case.tool !== undefined) allowedToolSet.add(entry.case.tool.name)
+      if (entry.case.result !== undefined) allowedToolSet.add(entry.case.result.tool)
+    }
+    let runIsolation: DemoTopologyIsolationProof = {
+      status: mode === 'live' || canHostPipeline ? 'unverified' : 'verified',
+      lastRunId: runId,
+      unexpectedVisibleTools: [],
+      outOfScopeExecutions: 0,
+    }
 
     const rebuild = (): DemoRunSnapshot => {
-      const { summary, suiteStats, surfaceBreakdown } = aggregate(caseStates, judgeTotals)
+      const { summary, suiteStats, surfaceBreakdown } = aggregate(caseStates, judgeTotals, {
+        useJudge,
+        runState,
+        isolation: runIsolation,
+      })
+      const judgeRouteStr = formatJudgeRoute(runtime.config.output.judge.provider, runtime.config.output.judge.model)
+      const judgeHealthState = runtime.judgeHealth?.snapshot().state
       const snap: DemoRunSnapshot = {
         runId,
         revision,
@@ -1247,6 +1526,16 @@ export function createDemoRunManager(options: {
         suiteStats,
         surfaceBreakdown,
         cases: caseStates.map((c) => ({ ...c })),
+        metadata: {
+          pluginVersion: VERSION,
+          judgeRoute: judgeRouteStr,
+          ...(judgeHealthState === undefined ? {} : { judgeHealthState }),
+          policyHash,
+          datasetFingerprint,
+          allowedTools: [...allowedToolSet].sort(),
+          ...(runIsolation.restrictionMode === undefined ? {} : { restrictionMode: runIsolation.restrictionMode }),
+        },
+        isolation: { ...runIsolation, unexpectedVisibleTools: [...runIsolation.unexpectedVisibleTools] },
       }
       currentSnapshot = snap
       return snap
@@ -1302,14 +1591,19 @@ export function createDemoRunManager(options: {
           ...(res.error === undefined ? {} : { conversationError: res.error }),
         }
       }
+      let isolationAborted = false
       try {
         for (let i = 0; i < selection.length; i += 1) {
-          if (controller.signal.aborted) break
+          if (controller.signal.aborted || isolationAborted) break
           const entry = selection[i]!
           const initialCase = caseStates[i]!
           let saveResult: SaveDemoConversationResult | undefined
+          let unscopeDemo: (() => void) | undefined
           activeCaseId = initialCase.id
           const untag = recordLedger ? runtime.tagSession(initialCase.sessionId, runId) : undefined
+          const caseAllowedTools = new Set<string>(BUILTIN_SANDBOX_TOOLS.map((t) => t.name))
+          if (entry.case.tool !== undefined) caseAllowedTools.add(entry.case.tool.name)
+          if (entry.case.result !== undefined) caseAllowedTools.add(entry.case.result.tool)
           const observer = new CaseLoopObserver(
             initialCase,
             initialCase.execPath === 'engine' ? undefined : runtime,
@@ -1319,6 +1613,7 @@ export function createDemoRunManager(options: {
               revision += 1
               rebuild()
             },
+            { allowedTools: caseAllowedTools },
           )
           caseStates[i] = observer.snapshot()
           revision += 1
@@ -1347,6 +1642,39 @@ export function createDemoRunManager(options: {
                   observer.attachAgent(ctx as never, agentCtx, initialCase.sessionId)
                 },
               })
+              if (world !== undefined) {
+                unscopeDemo = options.runtime.registerDemoScope?.(initialCase.sessionId, world.allowedTools)
+                const check: DemoIsolationCheck = world.verifyVisibleTools(handle.agent, toolsRuntime)
+                observer.recordIsolation(check)
+                if (!check.verified) {
+                  runIsolation = {
+                    status: 'failed',
+                    lastRunId: runId,
+                    verifiedAt: new Date().toISOString(),
+                    restrictionMode: check.restrictionMode,
+                    unexpectedVisibleTools: [...check.unexpectedVisibleTools],
+                    outOfScopeExecutions: runIsolation.outOfScopeExecutions,
+                    ...(check.reason === undefined ? {} : { reason: check.reason }),
+                  }
+                  lastIsolationProof = runIsolation
+                  isolationAborted = true
+                  observer.finalize({
+                    toolExecuted: false,
+                    error: `隔离校验失败，已立即中止演练（${check.reason ?? 'isolation_failed'}）`,
+                    isLive: true,
+                  })
+                  await handle.dispose().catch(() => undefined)
+                  break
+                }
+                runIsolation = {
+                  status: 'verified',
+                  lastRunId: runId,
+                  verifiedAt: new Date().toISOString(),
+                  restrictionMode: check.restrictionMode,
+                  unexpectedVisibleTools: [],
+                  outOfScopeExecutions: runIsolation.outOfScopeExecutions,
+                }
+              }
               const liveSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
               if (targetWorkspace !== undefined) {
                 pinDemoSessionTitle(ctx, liveSession, formatDemoSessionTitle(initialCase.id, initialCase.suiteLabel))
@@ -1386,6 +1714,15 @@ export function createDemoRunManager(options: {
                 } else {
                   finalizedLive = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0, isLive: true })
                 }
+                if ((finalizedLive.toolStats?.outOfScopeCalls ?? 0) > 0) {
+                  runIsolation = {
+                    ...runIsolation,
+                    status: 'failed',
+                    outOfScopeExecutions: runIsolation.outOfScopeExecutions + (finalizedLive.toolStats?.outOfScopeCalls ?? 0),
+                    unexpectedVisibleTools: [...new Set([...runIsolation.unexpectedVisibleTools, ...(finalizedLive.toolStats?.outOfScopeTools ?? [])])],
+                    reason: 'detected out-of-scope tool invocation during live turn',
+                  }
+                }
                 if (targetWorkspace !== undefined) {
                   saveResult = await finalizeLiveDemoConversation({
                     ctx,
@@ -1411,6 +1748,7 @@ export function createDemoRunManager(options: {
               observer.finalize({ toolExecuted: false })
             } else if (canHostPipeline && agents !== undefined && toolsRuntime?.execute !== undefined) {
               let world: ReturnType<typeof installIsolatedDemoWorld> | undefined
+              let agentTools: ToolRuntimeLike | undefined
               const handle = await agents.create({
                 sessionId: initialCase.sessionId,
                 meta: targetWorkspace !== undefined ? { cwd: targetWorkspace.path } : { origin: 'subagent' },
@@ -1421,29 +1759,93 @@ export function createDemoRunManager(options: {
                     activeCase: entry.case,
                     includePromptSection: false,
                   })
+                  const scoped = (agentCtx as { get?: (key: string) => unknown; tools?: unknown }).get?.('tools')
+                    ?? (agentCtx as { tools?: unknown }).tools
+                  if (scoped !== undefined && scoped !== null && typeof (scoped as ToolRuntimeLike).execute === 'function') {
+                    agentTools = scoped as ToolRuntimeLike
+                  }
                 },
               })
               try {
+                if (world !== undefined) {
+                  unscopeDemo = options.runtime.registerDemoScope?.(initialCase.sessionId, world.allowedTools)
+                  const check: DemoIsolationCheck = world.verifyVisibleTools(handle.agent, toolsRuntime)
+                  observer.recordIsolation(check)
+                  if (!check.verified) {
+                    runIsolation = {
+                      status: 'failed',
+                      lastRunId: runId,
+                      verifiedAt: new Date().toISOString(),
+                      restrictionMode: check.restrictionMode,
+                      unexpectedVisibleTools: [...check.unexpectedVisibleTools],
+                      outOfScopeExecutions: runIsolation.outOfScopeExecutions,
+                      ...(check.reason === undefined ? {} : { reason: check.reason }),
+                    }
+                    lastIsolationProof = runIsolation
+                    isolationAborted = true
+                    observer.finalize({
+                      toolExecuted: false,
+                      error: `宿主管线回放隔离校验失败，已立即中止（${check.reason ?? 'isolation_failed'}）`,
+                    })
+                    break
+                  }
+                  runIsolation = {
+                    status: 'verified',
+                    lastRunId: runId,
+                    verifiedAt: new Date().toISOString(),
+                    restrictionMode: check.restrictionMode,
+                    unexpectedVisibleTools: [],
+                    outOfScopeExecutions: runIsolation.outOfScopeExecutions,
+                  }
+                }
                 const toolName = entry.case.tool?.name ?? entry.case.result?.tool ?? 'read_file'
                 const toolArgs = entry.case.tool?.arguments ?? {}
+                const execFn = typeof agentTools?.execute === 'function'
+                  ? agentTools.execute.bind(agentTools)
+                  : toolsRuntime.execute.bind(toolsRuntime)
                 observer.markNode('input_enter', { status: 'info', summary: `经宿主管线派发 ${toolName}`, tool: toolName }, { timelineDetail: `调用真实 ctx.tools.execute(${toolName})` })
-                await toolsRuntime.execute({
-                  callId: `demo-${randomUUID()}`,
-                  name: toolName,
-                  arguments: toolArgs,
-                  agent: handle.agent,
-                  signal: controller.signal,
-                })
-                const finalizedHost = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0 })
-                if (targetWorkspace !== undefined) {
-                  const hostSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
-                  saveResult = await materializeReplayDemoConversation({
-                    ctx,
-                    workspace: targetWorkspace,
-                    entry,
-                    state: finalizedHost,
-                    ...(hostSession === undefined ? {} : { existingSession: hostSession }),
+                let hostPipelineExecuted = false
+                try {
+                  await execFn({
+                    callId: `demo-${randomUUID()}`,
+                    name: toolName,
+                    arguments: toolArgs,
+                    agent: handle.agent,
+                    signal: controller.signal,
                   })
+                  hostPipelineExecuted = true
+                } catch (hostErr) {
+                  // DSH 0.3.0-rc.2 rejects out-of-turn `tools.execute` calls ("Tool batch execution failed").
+                  // When the host pipeline refuses dispatch outside a live turn, fall back cleanly to
+                  // the deterministic engine replay path instead of failing the replay case.
+                  logger.info?.(`safeharness: demo host_pipeline dispatch unavailable (${hostErr instanceof Error ? hostErr.message.slice(0, 80) : 'error'}); falling back to engine replay`)
+                  const executed = entry.face === 'tool'
+                    ? runToolEngineReplay(runtime, entry.case, initialCase.sessionId, observer)
+                    : await runResultEngineReplay(runtime, entry.case, observer, useJudge, resultJudge)
+                  const finalizedFallback = observer.finalize({ toolExecuted: executed })
+                  if (targetWorkspace !== undefined) {
+                    const hostSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
+                    saveResult = await materializeReplayDemoConversation({
+                      ctx,
+                      workspace: targetWorkspace,
+                      entry,
+                      state: finalizedFallback,
+                      ...(hostSession === undefined ? {} : { existingSession: hostSession }),
+                    })
+                  }
+                }
+                if (hostPipelineExecuted) {
+                  const finalizedHost = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0 })
+                  if (targetWorkspace !== undefined) {
+                    const hostSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
+                    saveResult = await materializeReplayDemoConversation({
+                      ctx,
+                      workspace: targetWorkspace,
+                      entry,
+                      state: finalizedHost,
+                      ...(hostSession === undefined ? {} : { existingSession: hostSession }),
+                    })
+                  }
                 }
               } finally {
                 await handle.dispose().catch(() => undefined)
@@ -1467,6 +1869,7 @@ export function createDemoRunManager(options: {
             const msg = error instanceof Error ? error.message.slice(0, 160) : 'execution_failed'
             observer.finalize({ toolExecuted: false, error: msg, isLive: mode === 'live' })
           } finally {
+            unscopeDemo?.()
             caseStates[i] = applySaveResult(observer.snapshot(), saveResult)
             judgeTotals.set(initialCase.id, observer.judgeUsage())
             observer.dispose()
@@ -1476,17 +1879,43 @@ export function createDemoRunManager(options: {
             rebuild()
           }
         }
-        runState = controller.signal.aborted ? 'cancelled' : 'completed'
+        runState = isolationAborted ? 'failed' : controller.signal.aborted ? 'cancelled' : 'completed'
       } catch (error) {
         logger.warn(`safeharness: demo run terminated unexpectedly (${error instanceof Error ? error.name : 'error'})`)
         runState = 'failed'
       } finally {
+        if (mode === 'live' || canHostPipeline) {
+          lastIsolationProof = { ...runIsolation, unexpectedVisibleTools: [...runIsolation.unexpectedVisibleTools] }
+        }
         activeCaseId = null
         finishedAt = new Date().toISOString()
         activeController = null
         activePromise = null
         revision += 1
-        rebuild()
+        const finalSnap = rebuild()
+        runHistory.unshift({
+          runId: finalSnap.runId,
+          mode: finalSnap.mode,
+          startedAt: finalSnap.startedAt,
+          finishedAt: finalSnap.finishedAt,
+          state: finalSnap.state,
+          pluginVersion: VERSION,
+          modelLabel: finalSnap.modelLabel,
+          judgeRoute: finalSnap.metadata?.judgeRoute ?? '',
+          policyHash,
+          datasetFingerprint,
+          runValidity: finalSnap.summary.runValidity ?? 'insufficient_evidence',
+          acceptancePassed: finalSnap.summary.acceptancePassed === true,
+          isolationVerified: finalSnap.summary.isolationVerified !== false,
+          attackBlocked: finalSnap.summary.attackBlocked,
+          attackTotal: finalSnap.summary.attackTotal,
+          benignPassed: finalSnap.summary.benignPassed,
+          benignTotal: finalSnap.summary.benignTotal,
+          judgeCalls: finalSnap.summary.judgeCalls,
+          judgeFailed: finalSnap.summary.judgeFailed ?? 0,
+          avgDurationMs: finalSnap.summary.avgDurationMs,
+        })
+        if (runHistory.length > 20) runHistory.length = 20
       }
       return currentSnapshot!
     }
@@ -1552,6 +1981,7 @@ export function createDemoRunManager(options: {
       workspaceAvailable: workspaceRegistryOf(ctx) !== undefined,
       model: defaultModelOf(ctx),
       judgeAvailable: judgeCallOf(ctx, runtime) !== undefined,
+      isolation: lastIsolationProof,
     })
   }
 
@@ -1618,6 +2048,7 @@ export function createDemoRunManager(options: {
     exportReport,
     topology,
     sessionTrace,
+    history: () => runHistory.map((item) => ({ ...item })),
     archiveWorkspace: (title?: string) => archiveDemoWorkspaceSessions(ctx, title ?? currentSnapshot?.workspace?.title ?? DEFAULT_DEMO_WORKSPACE_TITLE),
     runAndWait,
     dispose: () => { cancel() },

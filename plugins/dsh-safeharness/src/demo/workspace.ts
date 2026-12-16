@@ -551,6 +551,22 @@ function buildReportAssistantMessage(text: string): unknown {
   } as never)
 }
 
+function buildToolCallAssistantMessage(tool: {
+  readonly callId: string
+  readonly name: string
+  readonly argumentsJson: string
+}): unknown {
+  return createAssistantMessage({
+    content: [{
+      type: 'tool-call',
+      id: tool.callId,
+      name: tool.name,
+      arguments: tool.argumentsJson,
+    }],
+    source: { provider: 'safeharness', model: 'guard-report' },
+  } as never)
+}
+
 function buildHumanUserMessage(text: string): unknown {
   return createUserMessage({
     content: [{ type: 'text', text }],
@@ -579,8 +595,20 @@ function appendBalancedReportTurn(
   if (options.userPrompt !== undefined) {
     session.append('user/message', buildHumanUserMessage(options.userPrompt), { surfaceOp: 'append' })
   }
+  let reportStep = 1
   if (options.syntheticTool !== undefined) {
     const tool = options.syntheticTool
+    // DSH v4 session format requires every tool/call + tool/result to be advertised
+    // by a preceding assistant/message containing a matching tool-call content block
+    // in the same open (turn, step).
+    session.append('assistant/message', {
+      turn,
+      step: 1,
+      message: buildToolCallAssistantMessage(tool),
+      stream: [],
+    }, {
+      surfaceOp: 'append',
+    })
     const callEvent = session.append('tool/call', {
       turn,
       step: 1,
@@ -601,16 +629,19 @@ function appendBalancedReportTurn(
       surfaceOp: 'append',
       sourceEventSeqs: [callEvent.seq],
     })
+    session.append('step/end', { turn, step: 1 })
+    reportStep = 2
+    session.append('step/start', { turn, step: reportStep })
   }
   session.append('assistant/message', {
     turn,
-    step: 1,
+    step: reportStep,
     message: buildReportAssistantMessage(options.reportMarkdown),
     stream: [],
   }, {
     surfaceOp: 'append',
   })
-  session.append('step/end', { turn, step: 1 })
+  session.append('step/end', { turn, step: reportStep })
   session.append('turn/end', { turn, reason: { kind: options.turnEndKind } })
 }
 

@@ -32,6 +32,7 @@ import { sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf } f
 import { observeSandbox, observeSessionSandbox, recordSandboxSwitch } from './hooks/sandbox.js'
 import { installToolHooks } from './hooks/tools.js'
 import { installLlmHook, createJudgeFor, createDrafterFor, outputJudgeLimits } from './hooks/llm.js'
+import { probeHostModelCatalog } from './judge/health.js'
 import { installApprovalHook } from './hooks/approval.js'
 import { runPosture, enforceLoadTimePosture, type PostureProbe } from './posture/report.js'
 import { runPatrol, type PatrolProbe, type PatrolReport } from './patrol/index.js'
@@ -504,6 +505,18 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
   // first makes "refuse to load" mean nothing of ours is active.
   const surface = probeHostSurface()
   logger.info(`safeharness: host surface ${describeSurface(surface)}`)
+  const refreshJudgeCatalogHealth = async (): Promise<void> => {
+    const llm = llmServiceOf(ctx)
+    const providers = llm === undefined ? undefined : await probeHostModelCatalog(llm)
+    runtime.judgeHealth.inspectCatalog({
+      provider: runtime.config.output.judge.provider,
+      model: runtime.config.output.judge.model,
+      llmAvailable: llm !== undefined,
+      ...(providers === undefined ? {} : { providers }),
+    })
+  }
+  await refreshJudgeCatalogHealth().catch(() => undefined)
+
   const probe: PostureProbe = {
     sandbox: () => observeSandbox(ctx, runtime),
     hmrEnabled: () => detectHmr(ctx),
@@ -515,6 +528,15 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     engine: () => (sidecarEngine === undefined
       ? { kind: 'builtin' as const, status: 'ready' as const }
       : { kind: 'sidecar' as const, status: sidecarEngine.sidecarStatus, rulesStale: sidecarEngine.rulesStale }),
+    judgeHealth: () => {
+      const snap = runtime.judgeHealth.snapshot()
+      return {
+        state: snap.state,
+        route: snap.route,
+        ...(snap.lastFailureCode === undefined ? {} : { failureCode: snap.lastFailureCode }),
+        degraded: snap.degraded,
+      }
+    },
   }
 
   await ledger.append('plugin_loaded', {
@@ -627,7 +649,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     runPatrol(runtime, patrolProbe, options)
 
   // 9) Surfaces.
-  const judgeFact = (): { enabled: boolean; scope: string; available: boolean; provider: string; model: string } => ({
+  const judgeFact = () => ({
     // Read through the runtime, not the load-time config: a settings hot-reload can
     // flip these without re-registering the hook.
     enabled: runtime.config.output.judge.enabled,
@@ -636,6 +658,9 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     // Route ids are configuration, not secrets; the API key never appears here.
     provider: runtime.config.output.judge.provider,
     model: runtime.config.output.judge.model,
+    inputMode: runtime.config.input.judge,
+    resultMode: runtime.config.results.judge ?? 'off',
+    health: runtime.judgeHealth.snapshot(),
   })
   const budgetFact = (): { enabled: boolean; limit: number; sessions: number } => ({
     enabled: runtime.budget.enabled,
@@ -766,6 +791,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
       const next = resolveConfig(config)
       if (sameConfig(runtime.config, next)) return
       applyHotConfig(runtime, next, rulesOptions, logger)
+      void refreshJudgeCatalogHealth().catch(() => undefined)
       ruleWatchMove?.(next.rules.dir)
     } catch (error) {
       // Same contract as the legacy path: keep the last good config, say so loudly.
