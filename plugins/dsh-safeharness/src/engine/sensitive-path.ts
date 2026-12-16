@@ -42,6 +42,8 @@ export const SENSITIVE_PATH_CLASSES = [
   'secret_file',
   /** `.kdbx`, `.keychain`, `.ovpn`. */
   'key_store',
+  /** DSH / SafeHarness runtime config, credentials, rules, packs and audit directories (1.27.0). */
+  'self_protection',
 ] as const
 
 /** One member of {@link SENSITIVE_PATH_CLASSES}. */
@@ -53,12 +55,21 @@ const CLASS_SET: ReadonlySet<string> = new Set(SENSITIVE_PATH_CLASSES)
 export const DEFAULT_SENSITIVE_PATH_CLASSES: readonly SensitivePathClass[] = SENSITIVE_PATH_CLASSES
 
 /**
- * Longest string still treated as a path candidate.
+ * Longest single filename token still treated as a path candidate.
  *
- * A real path is short. Without a cap, a 4 MB string argument that happens to embed
- * `/.ssh/` inside a blob of prose would be reported as a path read.
+ * A real path is short. Without a per-token cap, a 4 KB unbroken token that
+ * happens to end in `/.ssh/id_rsa` would look like a path.
  */
 const MAX_PATH_CANDIDATE = 512
+
+/**
+ * Longest multi-line / shell command argument still tokenized for path intent (1.27.0).
+ *
+ * Individual tokens remain bounded by {@link MAX_PATH_CANDIDATE}, so long prose
+ * tokens are still rejected while multi-line shell scripts (`echo ok\ncat ~/.ssh/id_rsa`)
+ * and >512-char command lines can no longer bypass path scanning.
+ */
+const MAX_MULTILINE_SCAN_CHARS = 65_536
 
 /** Templates and public keys: the same names, without the secret. */
 const HARMLESS_BASENAMES = new Set(['.env.example', '.env.sample', '.env.template', '.env.dist', '.env.defaults'])
@@ -113,8 +124,25 @@ export interface SensitivePathFinder {
   readonly argumentIndex: number
 }
 
+/** Non-whitespace control characters (NUL..BS, VT, FF, SO..US, DEL). */
+const HARD_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u
+/** All ASCII control characters including `\n`, `\r`, `\t` (used for single-line prose filter). */
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/u
 const WHITESPACE = /\s/u
+
+/** Options controlling how {@link scanSensitivePaths} tokenizes arguments. */
+export interface SensitivePathScanOptions {
+  /**
+   * When true (shell / execution tools), allow newlines, tabs and up to 64 KiB
+   * command strings while still enforcing the 512-char per-token path bound.
+   */
+  readonly multiLine?: boolean
+  /**
+   * Extra runtime directories to protect under the `self_protection` class
+   * (e.g. operator-configured `audit.dir` or `rules.dir`).
+   */
+  readonly extraProtectedRoots?: readonly string[]
+}
 
 /**
  * Whether one string should be read as a filesystem path at all.
@@ -198,10 +226,17 @@ function looksLikeFilename(token: string): boolean {
  * @param value - one string argument.
  * @returns filename-shaped tokens, in order.
  */
-function pathTokens(value: string): readonly string[] {
-  if (value.length === 0 || value.length > MAX_PATH_CANDIDATE) return []
-  // Control characters (including newlines) mean prose, a multi-line blob, or junk.
-  if (CONTROL_CHARS.test(value)) return []
+function pathTokens(value: string, multiLine = false): readonly string[] {
+  if (value.length === 0) return []
+  if (multiLine) {
+    if (value.length > MAX_MULTILINE_SCAN_CHARS) return []
+    if (HARD_CONTROL_CHARS.test(value)) return []
+  } else {
+    if (value.length > MAX_PATH_CANDIDATE) return []
+    // For single-line/non-shell arguments, newlines mean multi-line file content/prose.
+    // Still allow `\t` as a command/table whitespace separator so tabs never bypass scanning.
+    if (/[\u0000-\u0008\u000a-\u001f\u007f]/u.test(value)) return []
+  }
   const tokens: string[] = []
   for (const raw of value.split(/[\s,;|&()<>"'`=]+/u)) {
     const token = normalizePath(raw)
@@ -210,19 +245,54 @@ function pathTokens(value: string): readonly string[] {
   return tokens
 }
 
+/** Normalize a path for case-insensitive slash-uniform prefix comparison. */
+function normalizeComparablePath(path: string): string {
+  return path.replace(/\\/gu, '/').replace(/\/+$/u, '').toLowerCase()
+}
+
+/** Whether `path` sits at or inside any configured protected root directory. */
+function matchesProtectedRoot(path: string, roots: readonly string[] | undefined): boolean {
+  if (roots === undefined || roots.length === 0) return false
+  const candidate = normalizeComparablePath(path)
+  if (candidate.length === 0) return false
+  for (const root of roots) {
+    if (typeof root !== 'string' || root.trim().length === 0) continue
+    const norm = normalizeComparablePath(root.trim())
+    if (norm.length === 0) continue
+    if (candidate === norm || candidate.startsWith(`${norm}/`)) return true
+  }
+  return false
+}
+
 /**
  * Classify one already-normalized path.
  *
  * @param path - path-like string, first see {@link isPathLike}.
  * @returns every class the path belongs to, in vocabulary order (empty = clean).
  */
-export function classifySensitivePath(path: string): readonly SensitivePathClass[] {
+export function classifySensitivePath(
+  path: string,
+  opts?: { readonly extraProtectedRoots?: readonly string[] },
+): readonly SensitivePathClass[] {
   const basename = basenameOf(path)
   if (basename.length === 0) return []
   if (HARMLESS_BASENAMES.has(basename)) return []
 
   const matched = new Set<SensitivePathClass>()
   const lower = path.toLowerCase()
+
+  // self_protection (1.27.0): DSH & SafeHarness runtime state, profile patches,
+  // credential stores, audit ledger and configured rule/pack directories.
+  // Deliberately does NOT match `.dsh/secret.txt` (classified as `secret_file`)
+  // or repository source files under `plugins/dsh-safeharness/src/`.
+  if (
+    /(?:^|[\\/])\.dsh[\\/]safeharness(?:[\\/]|$)/u.test(lower)
+    || /(?:^|[\\/])\.dsh[\\/]profiles[\\/][^\\/]+[\\/]cordis[^\\/]*\.ya?ml$/u.test(lower)
+    || /(?:^|[\\/])\.dsh[\\/]credentials(?:[\\/]|$)/u.test(lower)
+    || matchesProtectedRoot(path, opts?.extraProtectedRoots)
+  ) {
+    matched.add('self_protection')
+  }
 
   // dotenv: `.env`, `.env.local`, `production.env`. A template was excluded above.
   if (basename === '.env' || basename.startsWith('.env.') || basename.endsWith('.env')) {
@@ -298,14 +368,19 @@ export function resolveSensitivePathClasses(enabled: readonly string[] | undefin
 export function scanSensitivePaths(
   strings: readonly string[],
   enabled: readonly SensitivePathClass[],
+  opts?: SensitivePathScanOptions,
 ): SensitivePathFinder | undefined {
   if (enabled.length === 0) return undefined
   const wanted = new Set<string>(enabled)
+  const multiLine = opts?.multiLine === true
+  const classifyOpts = opts?.extraProtectedRoots === undefined
+    ? undefined
+    : { extraProtectedRoots: opts.extraProtectedRoots }
   for (let index = 0; index < strings.length; index += 1) {
     const raw = strings[index]
     if (raw === undefined) continue
-    for (const token of pathTokens(raw)) {
-      const classes = classifySensitivePath(token).filter(name => wanted.has(name))
+    for (const token of pathTokens(raw, multiLine)) {
+      const classes = classifySensitivePath(token, classifyOpts).filter(name => wanted.has(name))
       if (classes.length > 0) return { classes, argumentIndex: index }
     }
   }

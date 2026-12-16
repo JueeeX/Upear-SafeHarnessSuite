@@ -202,18 +202,24 @@ function matchesQuery(record: LedgerRecord, query: AuditQuery): boolean {
   return true
 }
 
-/** Shared zero buffer for brief synchronous backoff when another process holds the ledger lock. */
-const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
 const LOCK_RETRY_LIMIT = 30
-const LOCK_RETRY_MS = 5
 const LOCK_STALE_MS = 10_000
 
+/** Non-blocking delay for lock contention backoff (never freezes the Node event loop; 1.27.0). */
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
+
 /**
- * Best-effort exclusive cross-process lockfile around one synchronous ledger append.
+ * Best-effort exclusive cross-process lockfile around one ledger drain batch.
  * Prevents two profiles sharing a single `audit.dir` from reading the same tail and
- * forking the hash chain. Stale lockfiles left by crashed processes are evicted.
+ * forking the hash chain. Uses non-blocking backoff when contended and evicts stale
+ * lockfiles left by crashed processes (1.27.0).
  */
-function withAppendLock<T>(activePath: string, fn: () => T): T {
+async function withAppendLockAsync<T>(activePath: string, fn: () => T): Promise<T> {
   const lockPath = `${activePath}.lock`
   let acquired = false
   for (let attempt = 0; attempt < LOCK_RETRY_LIMIT; attempt += 1) {
@@ -234,7 +240,8 @@ function withAppendLock<T>(activePath: string, fn: () => T): T {
       } catch {
         continue
       }
-      Atomics.wait(LOCK_SLEEP, 0, 0, LOCK_RETRY_MS)
+      const delay = attempt < 5 ? 2 : attempt < 15 ? 5 : 10
+      await sleepMs(delay)
     }
   }
   try {
@@ -552,8 +559,8 @@ class FileLedger implements Ledger {
     })
   }
 
-  /** Flush all queued writes synchronously while holding the cross-process lock once. */
-  private drainPending(): void {
+  /** Flush all queued writes while holding the cross-process lock once (async non-blocking wait; 1.27.0). */
+  private async drainPending(): Promise<void> {
     this.flushScheduled = false
     const batch = this.pending.splice(0, this.pending.length)
     if (batch.length === 0) return
@@ -567,7 +574,7 @@ class FileLedger implements Ledger {
         return
       }
     }
-    withAppendLock(this.activePath, () => {
+    await withAppendLockAsync(this.activePath, () => {
       this.syncTailFromDiskLocked()
       for (const item of batch) {
         try {

@@ -27,6 +27,8 @@ export const MAX_FLAGGED_DESCRIPTORS = 64
 
 /** Cap on distinct flagged result contents tracked per session. */
 export const MAX_FLAGGED_RESULTS = 256
+/** Cap on recent tool callIds remembered for tool-pipeline bypass detection (1.27.0). */
+export const MAX_CHECKED_TOOL_CALLS = 1024
 
 /** Format version of the plugin-owned session metadata index. */
 export const SESSION_INDEX_VERSION = 1
@@ -133,6 +135,10 @@ export interface SessionState {
    * probed again (the resolver folds the whole event log per call).
    */
   sandboxProbed?: boolean
+  /** Per-session approval policy observed from `ctx.approval` or `approval/policy` events (1.27.0). */
+  approvalPolicy?: 'ask' | 'never'
+  /** True once this session's approval policy was probed (1.27.0). */
+  approvalProbed?: boolean
   /**
    * True for a row restored from the persisted index that this process has not
    * touched yet. Its counters/trail start at zero because they are per process,
@@ -192,6 +198,12 @@ export class SessionStateStore {
   private sandboxEvictedPeak: SandboxModeName | undefined
   /** How many evicted sessions had been probed but never answered with a mode. */
   private sandboxEvictedUnknown = 0
+  /** True if any evicted session ran under `approvalPolicy === 'never'` (1.27.0). */
+  private approvalEvictedNever = false
+  /** True if any evicted session ran under `approvalPolicy === 'ask'` (1.27.0). */
+  private approvalEvictedAsk = false
+  /** Bounded set of callIds observed through `tools/pre-execute` / `tools/result` (1.27.0). */
+  private readonly checkedToolCalls = new Set<string>()
 
   private readonly path: string | undefined
   private readonly logger: SessionIndexLogger | undefined
@@ -424,6 +436,63 @@ export class SessionStateStore {
     }
   }
 
+  /** Record one session's resolved approval policy (`ask` | `never` | `undefined`; 1.27.0). */
+  recordApprovalPolicy(sessionId: string | undefined, policy: 'ask' | 'never' | undefined): void {
+    const state = this.of(sessionId)
+    state.approvalPolicy = policy
+    state.approvalProbed = true
+  }
+
+  /** Whether one session's approval policy was already probed (1.27.0). */
+  hasApprovalProbe(sessionId: string | undefined): boolean {
+    if (sessionId === undefined || sessionId.length === 0) return false
+    return this.sessions.get(sessionId)?.approvalProbed === true
+  }
+
+  /**
+   * Weakest-link approval policy across tracked and evicted sessions (1.27.0):
+   * `'never'` outranks `'ask'` because any session running without human approval
+   * defeats deployment-wide approval guarantees.
+   */
+  approvalSummary(): { readonly policy: 'ask' | 'never' | undefined; readonly observed: number } {
+    let sawNever = this.approvalEvictedNever
+    let sawAsk = this.approvalEvictedAsk
+    let observed = 0
+    for (const state of this.sessions.values()) {
+      if (state.approvalPolicy === undefined) continue
+      observed += 1
+      if (state.approvalPolicy === 'never') sawNever = true
+      else if (state.approvalPolicy === 'ask') sawAsk = true
+    }
+    return {
+      policy: sawNever ? 'never' : sawAsk ? 'ask' : undefined,
+      observed,
+    }
+  }
+
+  /** Mark a tool callId as having passed through SafeHarness's tool pipeline (1.27.0). */
+  noteCheckedToolCall(callId: string | undefined): void {
+    if (callId === undefined || callId.length === 0) return
+    if (this.checkedToolCalls.has(callId)) return
+    this.checkedToolCalls.add(callId)
+    while (this.checkedToolCalls.size > MAX_CHECKED_TOOL_CALLS) {
+      const oldest = this.checkedToolCalls.values().next()
+      if (oldest.done === true) break
+      this.checkedToolCalls.delete(oldest.value)
+    }
+  }
+
+  /**
+   * Check and consume whether `callId` was observed by SafeHarness's tool hooks
+   * before its `tool/result` session event appeared (1.27.0 bypass Canary).
+   */
+  consumeCheckedToolCall(callId: string | undefined): boolean {
+    if (callId === undefined || callId.length === 0) return true
+    if (!this.checkedToolCalls.has(callId)) return false
+    this.checkedToolCalls.delete(callId)
+    return true
+  }
+
   /**
    * Remember the durable facts the panel uses to tell sessions apart.
    *
@@ -644,6 +713,8 @@ export class SessionStateStore {
         if (row.sandboxMode === undefined) this.sandboxEvictedUnknown += 1
         else this.sandboxEvictedPeak = widerSandboxMode(this.sandboxEvictedPeak, row.sandboxMode)
       }
+      if (row !== undefined && row.approvalPolicy === 'never') this.approvalEvictedNever = true
+      else if (row !== undefined && row.approvalPolicy === 'ask') this.approvalEvictedAsk = true
       this.sessions.delete(oldest.value)
     }
   }

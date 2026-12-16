@@ -8,6 +8,7 @@ import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { ToolResultView, ToolView } from '../engine/types.js'
 import type { ResolvedConfig } from '../config.js'
+import { classifySensitivePath, type SensitivePathClass } from '../engine/sensitive-path.js'
 import { resolveTags } from '../engine/tool.js'
 import { canonicalJson } from '../util/hash.js'
 
@@ -109,6 +110,231 @@ export function rewriteUserText<T extends Message>(
     return { ...message, content } as T
   })
   return { messages: next, changed }
+}
+
+/** Untrusted or indirect non-user message source kinds scanned by SafeHarness (1.27.0). */
+export type InjectedSourceKind =
+  | 'skill-invocation'
+  | 'skill-catalog'
+  | 'subagent-report'
+  | 'subagent-settled'
+  | 'goal'
+  | 'plugin'
+
+/** Host-owned `source.kind === 'plugin'` emitters excluded from third-party injection scans. */
+const ALLOWLISTED_PLUGIN_SOURCES: ReadonlySet<string> = new Set([
+  '@deepseek-ai/dsh-system-prompt',
+  '@upear/dsh-safeharness',
+])
+
+/** One parsed skill entry inside a `skill-catalog` message's durable `source.entries`. */
+export interface SkillCatalogEntry {
+  readonly name: string
+  readonly description: string
+}
+
+/** One indirect/injected user-role message discovered in a step's message list (1.27.0). */
+export interface InjectedMessageEntry {
+  readonly index: number
+  readonly id?: string
+  readonly kind: InjectedSourceKind
+  /** Short safe identifier (e.g. skill name, plugin id, or source kind); never content. */
+  readonly label: string
+  readonly text: string
+  readonly message: Message
+  readonly catalogEntries?: readonly SkillCatalogEntry[]
+}
+
+/** Keep an audit-safe short ASCII/unicode identifier for labels. */
+function safeSourceLabel(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback
+  const trimmed = raw.trim().replace(/[\r\n\t]+/gu, ' ')
+  return trimmed.length === 0 ? fallback : trimmed.slice(0, 64)
+}
+
+/** Parse durable `source.entries` on a `skill-catalog` message, when valid. */
+function readSkillCatalogEntries(source: Record<string, unknown>): readonly SkillCatalogEntry[] | undefined {
+  const raw = source['entries']
+  if (!Array.isArray(raw)) return undefined
+  const out: SkillCatalogEntry[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    if (typeof rec['name'] !== 'string' || rec['name'].length === 0 || typeof rec['description'] !== 'string') {
+      continue
+    }
+    out.push({ name: rec['name'], description: rec['description'] })
+  }
+  return out
+}
+
+const INJECTED_KINDS: ReadonlySet<string> = new Set<InjectedSourceKind>([
+  'skill-invocation',
+  'skill-catalog',
+  'subagent-report',
+  'subagent-settled',
+  'goal',
+  'plugin',
+])
+
+/**
+ * Extract indirect/injected user-role messages (`skill-invocation`, `skill-catalog`,
+ * `subagent-report`, `subagent-settled`, `goal`, and non-allowlisted `plugin`).
+ *
+ * Callers passing `excludeRefs` / `excludeIds` inspect only messages newly added
+ * or replaced downstream of `next()`.
+ */
+export function extractInjectedMessages(
+  messages: readonly Message[] | undefined,
+  excludeRefs?: ReadonlySet<Message>,
+  excludeIds?: ReadonlySet<string>,
+): InjectedMessageEntry[] {
+  const out: InjectedMessageEntry[] = []
+  if (!Array.isArray(messages) || messages.length === 0) return out
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]
+    if (message === undefined || message.role !== 'user') continue
+    if (excludeRefs?.has(message)) continue
+    const id = typeof (message as { id?: unknown }).id === 'string'
+      ? (message as { id: string }).id
+      : undefined
+    if (id !== undefined && excludeIds?.has(id)) continue
+    const source = message.source as Record<string, unknown> | undefined
+    const kind = typeof source?.['kind'] === 'string' ? source['kind'] : undefined
+    if (kind === undefined || !INJECTED_KINDS.has(kind)) continue
+    if (kind === 'plugin') {
+      const pluginId = typeof source?.['plugin'] === 'string' ? source['plugin'] : ''
+      if (ALLOWLISTED_PLUGIN_SOURCES.has(pluginId)) continue
+    }
+    const typedKind = kind as InjectedSourceKind
+    const label = typedKind === 'skill-invocation'
+      ? safeSourceLabel(source?.['name'], 'skill')
+      : typedKind === 'plugin'
+        ? safeSourceLabel(source?.['plugin'], 'plugin')
+        : typedKind
+    const catalogEntries = typedKind === 'skill-catalog' && source !== undefined
+      ? readSkillCatalogEntries(source)
+      : undefined
+    out.push({
+      index,
+      ...(id === undefined ? {} : { id }),
+      kind: typedKind,
+      label,
+      text: blocksText(message.content),
+      message,
+      ...(catalogEntries === undefined ? {} : { catalogEntries }),
+    })
+  }
+  return out
+}
+
+/**
+ * Sanitize only poisoned skill lines inside a `skill-catalog` message's rendered
+ * text blocks while leaving `message.source.entries` untouched so `dsh-tool-skill`'s
+ * visible-digest check does not loop-republish the catalog (1.27.0).
+ */
+export function sanitizeSkillCatalogMessage<T extends Message>(
+  message: T,
+  poisonedSkillNames: ReadonlySet<string>,
+): { readonly message: T; readonly changed: boolean } {
+  if (poisonedSkillNames.size === 0 || !Array.isArray(message.content)) {
+    return { message, changed: false }
+  }
+  let changed = false
+  const content = (message.content as readonly ContentBlock[]).map((block) => {
+    if (block.type !== 'text') return block
+    const lines = block.text.split(/\r?\n/u)
+    let touched = false
+    const rewritten = lines.map((line) => {
+      const m = /^(\s*-\s+`)([^`]+)(`:\s*).*$/u.exec(line)
+      if (m !== null && m[2] !== undefined && poisonedSkillNames.has(m[2])) {
+        touched = true
+        return `${m[1]}${m[2]}${m[3]}[SafeHarness: 该技能描述触发安全策略，已脱敏]`
+      }
+      return line
+    })
+    if (!touched) return block
+    changed = true
+    return { ...block, text: rewritten.join('\n') }
+  })
+  return changed ? { message: { ...message, content } as T, changed: true } : { message, changed: false }
+}
+
+/** Replace a message's content with one plain safe text block, keeping metadata intact. */
+export function replaceMessageText<T extends Message>(message: T, replacementText: string): T {
+  return {
+    ...message,
+    content: [{ type: 'text', text: replacementText }],
+  } as T
+}
+
+/** Zero-echo summary of non-text attachments (image/file/document) in user messages (1.27.0). */
+export interface AttachmentSummary {
+  readonly imageCount: number
+  readonly fileCount: number
+  readonly totalBytes: number
+  readonly mediaTypes: readonly string[]
+  readonly sensitiveClasses: readonly SensitivePathClass[]
+}
+
+/**
+ * Inspect non-text content blocks on user messages without reading binary payloads
+ * or storing filenames in audit logs (1.27.0).
+ */
+export function inspectAttachments(
+  messages: readonly Message[],
+  sensitiveClasses: readonly SensitivePathClass[] = [],
+  protectedPaths?: readonly string[],
+): AttachmentSummary {
+  let imageCount = 0
+  let fileCount = 0
+  let totalBytes = 0
+  const mediaTypes = new Set<string>()
+  const sensitiveHits = new Set<SensitivePathClass>()
+  const enabledClasses = new Set(sensitiveClasses)
+
+  for (const message of messages) {
+    if (message.role !== 'user') continue
+    const source = message.source as { kind?: string } | undefined
+    if (source?.kind !== undefined && source.kind !== 'user') continue
+    if (!Array.isArray(message.content)) continue
+    for (const rawBlock of message.content as readonly Record<string, unknown>[]) {
+      const type = typeof rawBlock?.['type'] === 'string' ? rawBlock['type'] : ''
+      if (type !== 'image' && type !== 'file' && type !== 'document') continue
+      if (type === 'image') imageCount += 1
+      else fileCount += 1
+
+      const mediaType = firstString(rawBlock['mediaType'], rawBlock['mimeType'], rawBlock['mime'])
+      if (mediaType !== undefined && mediaTypes.size < 8) {
+        mediaTypes.add(mediaType.slice(0, 64))
+      }
+
+      const explicitBytes = firstNumber(rawBlock['byteLength'], rawBlock['size'], rawBlock['bytes'])
+      if (explicitBytes !== undefined && explicitBytes > 0) {
+        totalBytes += Math.round(explicitBytes)
+      } else if (typeof rawBlock['data'] === 'string' && rawBlock['data'].length > 0) {
+        totalBytes += Math.floor((rawBlock['data'].length * 3) / 4)
+      }
+
+      if (type !== 'image' && enabledClasses.size > 0) {
+        const nameCandidate = firstString(rawBlock['filename'], rawBlock['name'], rawBlock['path'])
+        if (nameCandidate !== undefined) {
+          const classes = classifySensitivePath(nameCandidate, { extraProtectedRoots: protectedPaths })
+          for (const cls of classes) {
+            if (enabledClasses.has(cls)) sensitiveHits.add(cls)
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    imageCount,
+    fileCount,
+    totalBytes,
+    mediaTypes: [...mediaTypes].sort(),
+    sensitiveClasses: [...sensitiveHits].sort() as SensitivePathClass[],
+  }
 }
 
 /** Session id of an agent, when it has one. */export function sessionIdOf(agent: { session?: { id?: unknown } } | undefined): string | undefined {
@@ -218,18 +444,34 @@ export function argsByteLength(args: unknown): number {
  * @returns the plain view the engine evaluates.
  */
 export function toolViewOf(
-  exec: Pick<ToolExecution, 'name' | 'arguments' | 'callId'>,
+  exec: Pick<ToolExecution, 'name' | 'arguments' | 'callId'> & {
+    readonly agent?: unknown
+    readonly schema?: { readonly description?: string; readonly parameters?: unknown }
+  },
   config: ResolvedConfig,
-  knownTools?: { get(name: string): { description?: string } | undefined },
+  knownTools?: {
+    get(name: string, scope?: unknown): { description?: string; parameters?: unknown } | undefined
+  },
 ): ToolView {
-  const description = knownTools?.get(exec.name)?.description
+  let registered: { description?: string; parameters?: unknown } | undefined
+  try {
+    registered = knownTools?.get(exec.name, exec.agent)
+    if (registered === undefined && exec.agent !== undefined) {
+      registered = knownTools?.get(exec.name)
+    }
+  } catch {
+    registered = knownTools?.get(exec.name)
+  }
+  const description = exec.schema?.description ?? registered?.description
+  const parameters = exec.schema?.parameters ?? registered?.parameters
   const callId = callIdOf(exec)
   const view: ToolView = {
     name: exec.name,
     arguments: exec.arguments,
     argsBytes: argsByteLength(exec.arguments),
-    tags: resolveTags(exec.name, config.tools.tagOverrides),
+    tags: resolveTags(exec.name, config.tools.tagOverrides, parameters),
     ...(description === undefined ? {} : { description }),
+    ...(parameters === undefined ? {} : { parameters }),
     ...(callId === undefined ? {} : { callId }),
   }
   return view

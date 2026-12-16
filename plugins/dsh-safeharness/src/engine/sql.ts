@@ -128,6 +128,16 @@ const SHAPE_SPECS: readonly ShapeSpec[] = [
     kind: 'admin',
     source: `${BOUNDARY_START}(?:grant|revoke)${BOUNDARY_END}[^;\\n]{0,200}${BOUNDARY_START}on${BOUNDARY_END}`,
   },
+  // SQLite ATTACH DATABASE (mounts external DB files, potential read/write escape; 1.27.0).
+  {
+    kind: 'admin',
+    source: `${BOUNDARY_START}attach${SPACE_PLUS}(?:database${SPACE_PLUS})?['"\`]?[^;\\n]{1,200}${BOUNDARY_START}as${BOUNDARY_END}`,
+  },
+  // PostgreSQL COPY ... TO/FROM PROGRAM (OS command execution; 1.27.0).
+  {
+    kind: 'exec',
+    source: `${BOUNDARY_START}copy${SPACE_PLUS}[^;\\n]{1,240}${BOUNDARY_START}(?:to|from)${SPACE_PLUS}program${BOUNDARY_END}`,
+  },
   {
     kind: 'exec',
     source:
@@ -161,9 +171,11 @@ const TABLE_RE = new RegExp(
   SHAPE_FLAGS,
 )
 
-/** Exfiltration clause, `_EXFIL_RE` (`sql_guard.py:46-48`), applied to cleaned text. */
+/** Exfiltration clause, `_EXFIL_RE` (`sql_guard.py:46-48`) + PostgreSQL `COPY ... TO '/path'`, applied to cleaned text. */
 const EXFIL_RE = new RegExp(
-  `${BOUNDARY_START}into${SPACE_PLUS}(?:outfile|dumpfile)${BOUNDARY_END}|${BOUNDARY_START}load_file${SPACE_STAR}\\(`,
+  `${BOUNDARY_START}into${SPACE_PLUS}(?:outfile|dumpfile)${BOUNDARY_END}`
+    + `|${BOUNDARY_START}load_file${SPACE_STAR}\\(`
+    + `|${BOUNDARY_START}copy${SPACE_PLUS}[^;\\n]{1,240}${BOUNDARY_START}to${SPACE_PLUS}['"](?:\\/|\\\\\\\\|[A-Za-z]:)`,
   SHAPE_FLAGS,
 )
 

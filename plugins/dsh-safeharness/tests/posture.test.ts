@@ -71,6 +71,7 @@ describe('runPostureChecks', () => {
       'plugin_version_mismatch',
       'engine_sidecar_unavailable',
       'arg_schema_invalid',
+      'third_party_plugins',
     ])
   })
 
@@ -167,12 +168,18 @@ describe('runPostureChecks', () => {
       .toEqual([])
   })
 
-  it('approval=never is WARN while delegating and FAIL when hardened still delegates', () => {
+  it('approval=never is WARN while delegating and FAIL when hardened still delegates or requires askTools', () => {
     const env = { ...healthyEnv(), approvalPolicy: 'never' as const }
     // balanced delegates: `never` means no human gate exists at all → WARN.
     expect(find(env, 'balanced', 'approval_never')?.severity).toBe('WARN')
-    // hardened turns the bridge into a policy engine, so `never` is compensated → OK.
-    expect(find(env, 'hardened', 'approval_never')?.severity).toBe('OK')
+    // hardened defaults to `askTools: ['cordis_run']`, so `never` conflicts with askTools → FAIL.
+    expect(find(env, 'hardened', 'approval_never')?.severity).toBe('FAIL')
+    // When hardened has no askTools, its policy-engine bridge compensates `never` → OK.
+    const hardPolicyOnly = runPostureChecks(
+      resolveConfig({ preset: 'hardened', tools: { askTools: [] } }),
+      env,
+    )
+    expect(hardPolicyOnly.find((item) => item.code === 'approval_never')?.severity).toBe('OK')
     // …unless the operator put hardened back on delegation: then it is fatal.
     const hardDelegating = runPostureChecks(
       resolveConfig({ preset: 'hardened', approval: { mode: 'delegate' } }),

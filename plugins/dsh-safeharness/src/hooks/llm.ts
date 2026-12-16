@@ -32,7 +32,7 @@ import type { Runtime } from '../runtime.js'
 import { foundSomething, OUTPUT_BLOCK_TEXT } from '../runtime.js'
 import { MAX_BUFFERED_OUTPUT_CHARS } from '../config.js'
 import { contentDigest } from '../util/hash.js'
-import { redactCredentialValues } from '../engine/tool.js'
+import { redactCredentialValues, redactCredentialWindow, scanCredentialLeaks, scanToolDescriptor, type DescriptorFinding } from '../engine/tool.js'
 import { ReasonCode, type Decision } from '../engine/types.js'
 import { createJudge, JUDGE_REQUEST_MARK, judgeLedgerMetrics, type Judge, type JudgeCallOptions, type JudgeCallOptionsForModel, type JudgeResult, type JudgeStatus } from '../judge/client.js'
 import { formatJudgeRoute } from '../judge/health.js'
@@ -138,6 +138,8 @@ export function outputJudgeLimits(runtime: Runtime): JudgeCallOptions {
 export function installLlmHook(ctx: Context, runtime: Runtime): void {
   const root = runtime
   const reviews = new WeakMap<Runtime,{judge:Judge;depth:number}>()
+  /** Per-tool-definition descriptor scan cache keyed by ruleset hash (1.27.0). */
+  const toolDescriptorCache = new WeakMap<object, { hash: string; finding: DescriptorFinding | null }>()
 
   ctx.on('llm/stream', async function* (options: GenerateOptions, next: () => AsyncIterable<StreamChunk>) {
     // Auxiliary calls (judge, rule drafting): never reviewed, never judged (D6).
@@ -151,12 +153,94 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       return
     }
 
-    const runtime = root.packs?.current(options.sessionId) ?? root
+    // Recover initiating agent when another plugin calls `ctx.llm.stream()` without
+    // passing `options.sessionId`; truly sessionless auxiliary calls resolve via
+    // `packs.forAuxiliaryLlm()` (base/wildcard pack only) so they are never false-blocked
+    // by `bindings.agents` (1.27.0).
+    let effectiveSessionId: string | undefined = typeof options.sessionId === 'string' && options.sessionId.length > 0
+      ? options.sessionId
+      : undefined
+    let initiatorAgent: unknown
+    if (effectiveSessionId === undefined) {
+      try {
+        const agentsService = ctx.get('agents') as { currentInitiator?: () => { session?: { id?: unknown } } | undefined } | undefined
+        const initiator = agentsService?.currentInitiator?.()
+        if (initiator !== undefined) {
+          initiatorAgent = initiator
+          if (typeof initiator.session?.id === 'string' && initiator.session.id.length > 0) {
+            effectiveSessionId = initiator.session.id
+          }
+        }
+      } catch {
+        // Optional on older hosts / test doubles.
+      }
+    }
+    const runtime = effectiveSessionId !== undefined
+      ? (root.packs?.current(effectiveSessionId, initiatorAgent) ?? root)
+      : (root.packs?.forAuxiliaryLlm() ?? root)
     if (runtime.policy?.error || !allowedModel(runtime, options)) {
-      runtime.audit('input_denied',{...runtime.sessionFields(options.sessionId),decision:'deny',
+      runtime.audit('input_denied',{...runtime.sessionFields(effectiveSessionId),decision:'deny',
         reason_code:runtime.policy?.error ? 'pack_unavailable' : 'model_not_allowed'})
       throw new Error('SafeHarness 拒绝当前模型或规则包，请在安全视图查看允许的模型。')
     }
+
+    // Pre-LLM tool descriptor poisoning scan (1.27.0): inspects tool names,
+    // descriptions, and JSON-schema parameter descriptions BEFORE the model ever
+    // receives the tool list, closing the pre-call MCP tool-poisoning blind spot.
+    const sessionId = effectiveSessionId
+    const descriptorMode = runtime.config.tools.descriptorScan
+    const advertisedTools = (options as { tools?: readonly { name?: unknown; description?: unknown; parameters?: unknown }[] }).tools
+    if (descriptorMode !== 'off' && Array.isArray(advertisedTools) && advertisedTools.length > 0) {
+      const ruleset = runtime.engine.ruleset
+      const enforceDescriptor = descriptorMode === 'enforce' && runtime.config.tools.mode === 'enforce'
+      for (const tool of advertisedTools) {
+        if (tool === null || typeof tool !== 'object' || typeof tool.name !== 'string' || tool.name.length === 0) {
+          continue
+        }
+        const cached = toolDescriptorCache.get(tool)
+        let finding: DescriptorFinding | undefined
+        if (cached !== undefined && cached.hash === ruleset.hash) {
+          finding = cached.finding ?? undefined
+        } else {
+          finding = scanToolDescriptor(ruleset, {
+            name: tool.name,
+            ...(typeof tool.description === 'string' ? { description: tool.description } : {}),
+            ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {}),
+          })
+          toolDescriptorCache.set(tool, { hash: ruleset.hash, finding: finding ?? null })
+        }
+        if (finding === undefined) continue
+        if (runtime.state.noteDescriptorFlag(sessionId, `pre_llm:${tool.name}`)) {
+          runtime.audit('tool_descriptor_flagged', {
+            ...runtime.sessionFields(sessionId),
+            tool: tool.name,
+            decision: enforceDescriptor ? 'deny' : 'warn',
+            reason_code: ReasonCode.ToolDescriptor,
+            rule_ids: [...finding.ruleIds],
+            severity: finding.severity,
+            category: 'descriptor_injection',
+            labels: { phase: 'pre_llm', fields: finding.fields.join(',') },
+          })
+          if (!enforceDescriptor) runtime.count('warn', sessionId)
+        }
+        if (enforceDescriptor) {
+          runtime.audit('tool_denied', {
+            ...runtime.sessionFields(sessionId),
+            tool: tool.name,
+            decision: 'deny',
+            reason_code: ReasonCode.ToolDescriptor,
+            rule_ids: [...finding.ruleIds],
+            severity: finding.severity,
+            category: 'descriptor_injection',
+            labels: { phase: 'pre_llm', fields: finding.fields.join(',') },
+          })
+          runtime.count('deny', sessionId)
+          yield* refusalChunks(undefined)
+          return
+        }
+      }
+    }
+
     const review = reviews.get(runtime) ?? {judge:createJudgeFor(ctx,runtime),depth:0}
     reviews.set(runtime,review)
     const judge = review.judge
@@ -169,15 +253,13 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         yield* next()
         return
       }
-      const session = typeof options.sessionId === 'string' ? options.sessionId : undefined
       for await (const chunk of next()) {
-        if (chunk.type === 'usage') noteBudget(runtime, session, chunk.usage)
+        if (chunk.type === 'usage') noteBudget(runtime, sessionId, chunk.usage)
         yield chunk
       }
       return
     }
 
-    const sessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
     const startedAt = Date.now()
     const held: StreamChunk[] = []
     /** Per-block redaction state for the streaming (non-buffering) path. */
@@ -264,93 +346,97 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       return chunks
     }
 
+    /**
+     * Feed one chunk through the sliding-window streaming credential redactor (1.27.0).
+     * Shared by streaming (`warn`) mode and degraded `enforce-buffer` pass-through so
+     * neither path ever leaks credentials split across deltas or in reasoning blocks.
+     */
+    const processStreamingChunk = (
+      chunk: StreamChunk,
+      opts: { readonly redactText: boolean; readonly redactReasoning: boolean; readonly tailChars?: number },
+    ): StreamChunk[] => {
+      const tailChars = opts.tailChars ?? REDACT_TAIL_CHARS
+      if (chunk.type === 'block-start') {
+        if (
+          (chunk.blockType === 'text' && opts.redactText)
+          || (chunk.blockType === 'reasoning' && opts.redactReasoning)
+        ) {
+          const kind = chunk.blockType === 'text' ? 'text' : 'reasoning'
+          redactStates.set(chunk.index, { pending: '', emitted: '', count: 0, opened: true, kind })
+        }
+        return [chunk]
+      }
+      if (chunk.type === 'reasoning-delta') {
+        if (!opts.redactReasoning) return [chunk]
+        const state = redactStates.get(chunk.index) ?? { pending: '', emitted: '', count: 0, opened: false, kind: 'reasoning' as const }
+        redactStates.set(chunk.index, state)
+        state.pending += chunk.text
+        const window = redactCredentialWindow(state.pending, tailChars)
+        if (window.emitText.length > 0 || window.count > 0) {
+          state.pending = window.remaining
+          state.count += window.count
+          reasoningRedacted += window.count
+          state.emitted += window.emitText
+          if (window.emitText.length > 0) return [{ ...chunk, text: window.emitText }]
+        }
+        return []
+      }
+      if (chunk.type === 'text-delta') {
+        if (!opts.redactText) return [chunk]
+        const state = redactStates.get(chunk.index) ?? { pending: '', emitted: '', count: 0, opened: false, kind: 'text' as const }
+        redactStates.set(chunk.index, state)
+        state.pending += chunk.text
+        const window = redactCredentialWindow(state.pending, tailChars)
+        if (window.emitText.length > 0 || window.count > 0) {
+          state.pending = window.remaining
+          state.count += window.count
+          redactedCount += window.count
+          state.emitted += window.emitText
+          if (window.emitText.length > 0) return [{ ...chunk, text: window.emitText }]
+        }
+        return []
+      }
+      if (chunk.type === 'block-end') {
+        const state = redactStates.get(chunk.index)
+        if (state !== undefined) {
+          const out: StreamChunk[] = [...flushBlock(chunk.index, state, state.kind)]
+          redactStates.delete(chunk.index)
+          const block = chunk.block
+          if (block.type !== 'text' && block.type !== 'reasoning') {
+            out.push(chunk)
+            return out
+          }
+          out.push({ ...chunk, block: { ...block, text: state.emitted } })
+          return out
+        }
+        return [chunk]
+      }
+      const out: StreamChunk[] = []
+      if (redactStates.size > 0) out.push(...flushAll())
+      out.push(chunk)
+      return out
+    }
+
     try {
+      const streamRedactOpts = {
+        redactText: true,
+        redactReasoning: runtime.config.output.reasoningRedact,
+      }
+      const degradedRedactOpts = {
+        ...streamRedactOpts,
+        tailChars: Math.min(REDACT_TAIL_CHARS, Math.max(0, runtime.config.output.bufferMaxChars)),
+      }
       for await (const chunk of next()) {
         observe(chunk)
         if (!buffering) {
-          // Streaming path: ordinary text passes through byte-identically, but a
-          // credential-shaped value is replaced before the user can see it. The
-          // tail (REDACT_TAIL_CHARS) is held so a secret split across deltas still
-          // matches; `block-end` carries the authoritative text, so it is rewritten
-          // with the redacted version.
-          if (chunk.type === 'block-start') {
-            if (chunk.blockType === 'text' || chunk.blockType === 'reasoning') {
-              const kind = chunk.blockType === 'text' ? 'text' : 'reasoning'
-              redactStates.set(chunk.index, { pending: '', emitted: '', count: 0, opened: true, kind })
-            }
-            yield chunk
-            continue
-          }
-          // Reasoning gets the same window as text (1.18.0). It is NOT reviewed for
-          // policy here — that happens once after the stream — but a credential the
-          // model repeats while thinking must not reach the screen unredacted, and the
-          // split-across-deltas problem is identical.
-          if (chunk.type === 'reasoning-delta') {
-            if (!runtime.config.output.reasoningRedact) {
-              yield chunk
-              continue
-            }
-            const state = redactStates.get(chunk.index) ?? { pending: '', emitted: '', count: 0, opened: false, kind: 'text' as const }
-            redactStates.set(chunk.index, state)
-            state.pending += chunk.text
-            if (state.pending.length > REDACT_TAIL_CHARS) {
-              const cut = state.pending.length - REDACT_TAIL_CHARS
-              const head = state.pending.slice(0, cut)
-              state.pending = state.pending.slice(cut)
-              const redacted = redactCredentialValues(head)
-              state.count += redacted.count
-              reasoningRedacted += redacted.count
-              state.emitted += redacted.text
-              if (redacted.text.length > 0) yield { ...chunk, text: redacted.text }
-            }
-            continue
-          }
-          if (chunk.type === 'text-delta') {
-            const state = redactStates.get(chunk.index) ?? { pending: '', emitted: '', count: 0, opened: false, kind: 'text' as const }
-            redactStates.set(chunk.index, state)
-            state.pending += chunk.text
-            if (state.pending.length > REDACT_TAIL_CHARS) {
-              const cut = state.pending.length - REDACT_TAIL_CHARS
-              const head = state.pending.slice(0, cut)
-              state.pending = state.pending.slice(cut)
-              const redacted = redactCredentialValues(head)
-              state.count += redacted.count
-              redactedCount += redacted.count
-              state.emitted += redacted.text
-              if (redacted.text.length > 0) yield { ...chunk, text: redacted.text }
-            }
-            continue
-          }
-          if (chunk.type === 'block-end') {
-            const state = redactStates.get(chunk.index)
-            if (state !== undefined) {
-              for (const flushed of flushBlock(chunk.index, state, state.kind)) yield flushed
-              redactStates.delete(chunk.index)
-              const block = chunk.block
-              // A reasoning block carries its own type: rewriting it as `text` would
-              // turn the model's scratchpad into part of the answer.
-              if (block.type !== 'text' && block.type !== 'reasoning') {
-                yield chunk
-                continue
-              }
-              yield { ...chunk, block: { ...block, text: state.emitted } }
-              continue
-            }
-            yield chunk
-            continue
-          }
-          // A terminal or usage chunk while text is still held: hand the text over
-          // first, so the host sees the provider's order and nothing is lost when a
-          // provider ends without a `block-end`.
-          if (redactStates.size > 0) for (const flushed of flushAll()) yield flushed
-          yield chunk
+          for (const outChunk of processStreamingChunk(chunk, streamRedactOpts)) yield outChunk
           continue
         }
         if (degraded !== undefined) {
-          // Past a bound the answer is already being handed over: passing every
-          // later chunk straight through keeps the “degrade to pass-through”
-          // promise and stops `held` from growing without limit.
-          yield chunk
+          // Past a bound the answer is already being handed over: still route
+          // through the sliding-window credential redactor so degradation never
+          // turns into an unredacted credential leak.
+          for (const outChunk of processStreamingChunk(chunk, degradedRedactOpts)) yield outChunk
           continue
         }
         held.push(chunk)
@@ -360,9 +446,11 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         if (chars > runtime.config.output.bufferMaxChars) degraded = 'max_chars'
         else if (Date.now() - startedAt > runtime.config.output.bufferTimeoutMs) degraded = 'timeout'
         if (degraded !== undefined) {
-          // Bound exceeded: hand over what we already hold and stop buffering
-          // rather than making the user wait for a review that may never finish.
-          for (const pending of held) yield pending
+          // Bound exceeded: drain held chunks through the streaming redactor rather
+          // than dumping raw unredacted credentials.
+          for (const pending of held) {
+            for (const outChunk of processStreamingChunk(pending, degradedRedactOpts)) yield outChunk
+          }
           held.length = 0
         }
       }
@@ -373,9 +461,9 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
     }
     if (!completed) return
 
-    // Text still held when the provider ended without a `block-end`: hand it over
-    // (redacted) before reviewing, so nothing the model produced is silently lost.
-    if (!buffering && redactStates.size > 0) {
+    // Text still held when the provider ended without a `block-end` (streaming or
+    // degraded enforce-buffer): hand it over redacted before reviewing.
+    if ((!buffering || degraded !== undefined) && redactStates.size > 0) {
       for (const flushed of flushAll()) yield flushed
     }
 
@@ -423,6 +511,26 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
     if (judgeMs !== undefined) metrics.judge_ms = judgeMs
     if (degraded !== undefined) metrics.buffer_chars = chars
     if (redactedCount > 0) metrics.redacted_count = redactedCount
+
+    // Non-degraded enforce-buffer replay: if reasoning carries credentials and
+    // `reasoningRedact` is enabled, pre-redact reasoning chunks before auditing so
+    // `reasoning_redacted_count` lands accurately in `invariant_probe` / `output_reviewed`.
+    let bufferedReplay: StreamChunk[] | undefined
+    if (
+      canReplace
+      && !outcome.blocked
+      && runtime.config.output.reasoningRedact
+      && reasoningChars > 0
+      && scanCredentialLeaks(reasoning).ruleIds.length > 0
+    ) {
+      const out: StreamChunk[] = []
+      const replayOpts = { redactText: false, redactReasoning: true }
+      for (const pending of held) {
+        out.push(...processStreamingChunk(pending, replayOpts))
+      }
+      if (redactStates.size > 0) out.push(...flushAll())
+      bufferedReplay = out
+    }
 
     // ---- reasoning (1.18.0) --------------------------------------------------
     //
@@ -520,7 +628,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       yield* refusalChunks(usage)
       return
     }
-    for (const pending of held) yield pending
+    for (const pending of bufferedReplay ?? held) yield pending
   }, { prepend: true })
 }
 

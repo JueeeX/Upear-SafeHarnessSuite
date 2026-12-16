@@ -121,10 +121,11 @@ export class BudgetGuard {
    * @param usage - token counts from the stream's `usage` chunk.
    * @returns the post-update snapshot; `exceeded` is true on the crossing call.
    */
-  record(sessionId: string | undefined, usage: BudgetUsage): BudgetSnapshot {
+  record(sessionId: string | undefined, usage: BudgetUsage, overrideLimit?: number): BudgetSnapshot {
     const key = keyOf(sessionId)
     const state = this.sessions.get(key) ?? { turn: 0, used: 0, exceeded: false }
     this.sessions.delete(key)
+    const effectiveLimit = overrideLimit !== undefined ? normalizeLimit(overrideLimit) : this.limit
     const delta = usageOf(usage)
     if (delta > 0) {
       state.used += delta
@@ -134,14 +135,57 @@ export class BudgetGuard {
     }
     this.sessions.set(key, state)
     this.evictIfNeeded()
-    return snapshotOf(key, state, this.limit)
+    return snapshotOf(key, state, effectiveLimit, overrideLimit !== undefined)
   }
 
   /** Read one session's state without mutating it (creates nothing). */
-  snapshot(sessionId: string | undefined): BudgetSnapshot {
+  snapshot(sessionId: string | undefined, overrideLimit?: number): BudgetSnapshot {
     const key = keyOf(sessionId)
     const state = this.sessions.get(key) ?? { turn: 0, used: 0, exceeded: false }
-    return snapshotOf(key, state, this.limit)
+    const effectiveLimit = overrideLimit !== undefined ? normalizeLimit(overrideLimit) : this.limit
+    return snapshotOf(key, state, effectiveLimit, overrideLimit !== undefined)
+  }
+
+  /**
+   * Return a lightweight scoped view that shares this guard's per-session turn
+   * counters while enforcing a per-pack token limit (1.27.0).
+   */
+  scoped(limit: number): BudgetGuard {
+    let scopedLimit = normalizeLimit(limit)
+    const parent = this
+    const proxy: Pick<
+      BudgetGuard,
+      'enabled' | 'limitValue' | 'size' | 'setLimit' | 'beginTurn' | 'record' | 'snapshot' | 'reset' | 'scoped'
+    > = {
+      get enabled(): boolean {
+        return scopedLimit > 0
+      },
+      get limitValue(): number {
+        return scopedLimit
+      },
+      get size(): number {
+        return parent.size
+      },
+      setLimit(next: number): void {
+        scopedLimit = normalizeLimit(next)
+      },
+      beginTurn(sessionId: string | undefined, turn: number): void {
+        parent.beginTurn(sessionId, turn)
+      },
+      record(sessionId: string | undefined, usage: BudgetUsage, overrideLimit?: number): BudgetSnapshot {
+        return parent.record(sessionId, usage, overrideLimit ?? scopedLimit)
+      },
+      snapshot(sessionId: string | undefined, overrideLimit?: number): BudgetSnapshot {
+        return parent.snapshot(sessionId, overrideLimit ?? scopedLimit)
+      },
+      reset(sessionId: string | undefined): void {
+        parent.reset(sessionId)
+      },
+      scoped(nextLimit: number): BudgetGuard {
+        return parent.scoped(nextLimit)
+      },
+    }
+    return proxy as BudgetGuard
   }
 
   /** Forget one session (e.g. after it ends). */
@@ -190,12 +234,17 @@ function finite(value: number | undefined): number {
 }
 
 /** Build the immutable snapshot callers see. */
-function snapshotOf(sessionId: string, state: TurnState, limit: number): BudgetSnapshot {
+function snapshotOf(
+  sessionId: string,
+  state: TurnState,
+  limit: number,
+  useOverrideLimit = false,
+): BudgetSnapshot {
   return {
     sessionId,
     turn: state.turn,
     used: state.used,
     limit,
-    exceeded: state.exceeded && limit > 0,
+    exceeded: limit > 0 && (useOverrideLimit ? state.used > limit : state.exceeded),
   }
 }

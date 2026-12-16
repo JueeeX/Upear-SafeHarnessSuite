@@ -8,6 +8,8 @@
  * guard denial back into an allow. `tools/result` performs no judgement at all.
  * @module
  */
+import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   PostToolDecision,
@@ -17,25 +19,104 @@ import type {
 } from '@deepseek-ai/dsh-tools'
 import type { Runtime } from '../runtime.js'
 import { foundSomething, RESULT_BLOCK_TEXT, TOOL_DENIAL_TEXT } from '../runtime.js'
-import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import { contentDigest } from '../util/hash.js'
+import { checkArgSchema } from '../engine/argschema.js'
 import { ReasonCode } from '../engine/types.js'
-import type { ResultFinding } from '../engine/types.js'
-import { collectArgumentStrings, matchNamePattern, scanToolDescriptor } from '../engine/tool.js'
-import { scanSensitivePaths } from '../engine/sensitive-path.js'
+import type { ResultFinding, Severity } from '../engine/types.js'
+import { collectArgumentStrings, matchNamePattern, scanToolDescriptor, shouldScanSql } from '../engine/tool.js'
+import { DEFAULT_SENSITIVE_PATH_CLASSES, scanSensitivePaths, type SensitivePathClass } from '../engine/sensitive-path.js'
+import { extractLocalScriptPaths, inspectScriptSource, inspectShellCommand, isShellTool } from '../engine/shell.js'
+import { inspectSql } from '../engine/sql.js'
 import { createResultJudge } from '../judge/result.js'
 import { judgeLedgerMetrics, withJudgeCache, type JudgeResult } from '../judge/client.js'
 import { formatJudgeRoute } from '../judge/health.js'
 import { resolveResultDecision } from '../judge/policy.js'
 import { judgeCallOf } from './llm.js'
-import { agentIdOf, argsByteLength, callIdOf, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf, toolResultViewOf, toolViewOf } from './context.js'
-import { observeSessionSandbox } from './sandbox.js'
+import { agentIdOf, argsByteLength, blocksText, callIdOf, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf, toolResultViewOf, toolViewOf } from './context.js'
+import { observeSessionApproval, observeSessionSandbox } from './sandbox.js'
 
 /** Maximum number of in-flight call start times we keep (defensive bound). */
 const MAX_INFLIGHT = 1024
 
+/** Maximum workspace-local script file size inspected statically before execution (64 KiB). */
+const MAX_SCRIPT_PRECHECK_BYTES = 64 * 1024
+
 /** The feedback block a blocked result is replaced with (never the value). */
 const BLOCK_FEEDBACK: ContentBlock[] = [{ type: 'text', text: RESULT_BLOCK_TEXT }]
+
+/** True when `candidatePath` is strictly contained within `rootDir` (no `..` escape). */
+function isInsideDirectory(rootDir: string, candidatePath: string): boolean {
+  const normRoot = resolve(rootDir)
+  const normCand = resolve(candidatePath)
+  const rel = relative(normRoot, normCand)
+  if (rel === '' || isAbsolute(rel)) return false
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../')
+}
+
+/**
+ * Statically inspect workspace-local script files referenced by a shell command
+ * (1.27.0). Strictly confined to regular files <= 64 KiB inside the session's
+ * real workspace directory (symlinks escaping the workspace are ignored).
+ */
+function runWorkspaceScriptPrecheck(
+  workspace: string | undefined,
+  strings: readonly string[],
+  sensitiveClasses: readonly SensitivePathClass[],
+  protectedPaths?: readonly string[],
+): { readonly ruleIds: readonly string[]; readonly severity: Severity } | undefined {
+  if (workspace === undefined || workspace.length === 0) return undefined
+  let realWorkspace: string
+  try {
+    realWorkspace = realpathSync(workspace)
+  } catch {
+    return undefined
+  }
+  const seen = new Set<string>()
+  let checked = 0
+  for (const command of strings) {
+    for (const relPath of extractLocalScriptPaths(command)) {
+      if (checked >= 4) return undefined
+      const absCandidate = resolve(workspace, relPath)
+      if (!isInsideDirectory(workspace, absCandidate)) continue
+      if (seen.has(absCandidate)) continue
+      seen.add(absCandidate)
+      try {
+        const lstat = lstatSync(absCandidate)
+        if (!lstat.isFile() && !lstat.isSymbolicLink()) continue
+        const realCandidate = realpathSync(absCandidate)
+        if (!isInsideDirectory(realWorkspace, realCandidate)) continue
+        const stat = lstat.isSymbolicLink() ? lstatSync(realCandidate) : lstat
+        if (!stat.isFile() || stat.size === 0 || stat.size > MAX_SCRIPT_PRECHECK_BYTES) continue
+        checked += 1
+        const source = readFileSync(realCandidate, 'utf8')
+        const finding = inspectScriptSource(source, sensitiveClasses, protectedPaths)
+        if (finding !== undefined) return finding
+      } catch {
+        // Missing or unreadable file: never blocks execution by itself.
+      }
+    }
+  }
+  return undefined
+}
+
+/** Match a normalized SQL table reference against `tools.sql.deniedTables` (sync guard helper). */
+function matchesDeniedSqlTableGuard(table: string, denied: readonly string[]): boolean {
+  const normalized = table.trim().toLowerCase()
+  if (normalized.length === 0) return false
+  const dot = normalized.lastIndexOf('.')
+  const bare = dot >= 0 ? normalized.slice(dot + 1) : normalized
+  for (const raw of denied) {
+    const entry = raw.trim().toLowerCase()
+    if (entry.length === 0) continue
+    if (entry.includes('.')) {
+      if (normalized === entry) return true
+    } else if (bare === entry) {
+      return true
+    }
+  }
+  return false
+}
 
 /**
  * Install every tool-pipeline listener.
@@ -53,6 +134,8 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   })
 
   const executions = new WeakMap<object,Runtime>()
+  /** Executions that actually reached SafeHarness's `tools/pre-execute` hook (1.27.0). */
+  const preExecutedExecs = new WeakSet<object>()
   function forExec(exec: ToolExecution) {
     const scoped = executions.get(exec) ?? root.packs?.current(sessionIdOf(exec.agent),exec.agent) ?? root
     executions.set(exec,scoped)
@@ -83,7 +166,9 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // (a) tools/pre-execute — async policy gate
   // ---------------------------------------------------------------------------
   ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
+    preExecutedExecs.add(exec)
     const runtime = forExec(exec)
+    runtime.state.noteCheckedToolCall(callIdOf(exec))
     if (root.packs && root.packs.tools.size < 512) {
       try { root.packs.tools.add(exec.name) } catch { /* poisoned getter handled below */ }
     }
@@ -122,6 +207,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     // that run tools, not only for the ones that reach `agent/pre-step`.
     try {
       observeSessionSandbox(runtime, ctx, exec.agent?.session)
+      observeSessionApproval(runtime, ctx, exec.agent?.session)
     } catch (error) {
       runtime.internalError('tools:sandbox', error)
     }
@@ -159,13 +245,18 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       // Every call is recorded, not once per session: each is a separate act of
       // reaching for a credential file, and the count is the evidence an operator
       // needs before switching the scan to `enforce`.
-      if (cfg.sensitivePathScan === 'warn') {
-        const walked = collectArgumentStrings(exec.arguments)
-        const found = walked.truncated
-          // Fail closed on the observation too: a payload too large to walk may be
-          // hiding the path this check exists for, and silence would read as clean.
-          ? undefined
-          : scanSensitivePaths(walked.strings, runtime.config.tools.sensitivePathClasses ?? [])
+      const shellTool = isShellTool(view.name, view.tags)
+      const needPreExecuteWalk = cfg.sensitivePathScan === 'warn'
+        || (shellTool && cfg.shellScan === 'warn')
+        || (shellTool && (cfg.scriptPrecheck ?? 'warn') !== 'off' && decision.kind !== 'deny')
+      const preWalked = needPreExecuteWalk ? collectArgumentStrings(exec.arguments) : undefined
+
+      if (cfg.sensitivePathScan === 'warn' && preWalked !== undefined && !preWalked.truncated) {
+        const found = scanSensitivePaths(
+          preWalked.strings,
+          runtime.config.tools.sensitivePathClasses ?? [],
+          { multiLine: shellTool, extraProtectedRoots: runtime.engine.protectedPaths },
+        )
         if (found !== undefined) {
           runtime.audit('tool_result_flagged', {
             ...base,
@@ -175,6 +266,70 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
             severity: 'high',
             category: 'sensitive_path',
             labels: { phase: 'pre_execute' },
+          })
+          runtime.count('warn', sessionId)
+        }
+      }
+
+      // Shell high-risk command observation in warn mode (1.27.0).
+      if (shellTool && cfg.shellScan === 'warn' && preWalked !== undefined && !preWalked.truncated) {
+        for (const candidate of preWalked.strings) {
+          const shellFound = inspectShellCommand(candidate)
+          if (shellFound.ruleIds.length === 0) continue
+          runtime.audit('tool_result_flagged', {
+            ...base,
+            decision: 'warn',
+            reason_code: ReasonCode.ToolShell,
+            rule_ids: [...shellFound.ruleIds],
+            severity: shellFound.severity ?? 'high',
+            category: shellFound.category ?? 'shell_escape',
+            labels: { phase: 'pre_execute' },
+          })
+          runtime.count('warn', sessionId)
+          break
+        }
+      }
+
+      // Workspace-local script static precheck for shell invocations (1.27.0).
+      const scriptMode = cfg.scriptPrecheck ?? 'warn'
+      if (shellTool && scriptMode !== 'off' && decision.kind !== 'deny' && preWalked !== undefined && !preWalked.truncated) {
+        const scriptFinding = runWorkspaceScriptPrecheck(
+          sessionWorkspaceOf(exec.agent),
+          preWalked.strings,
+          runtime.config.tools.sensitivePathClasses ?? DEFAULT_SENSITIVE_PATH_CLASSES,
+          runtime.engine.protectedPaths,
+        )
+        if (scriptFinding !== undefined) {
+          if (scriptMode === 'enforce' && cfg.mode === 'enforce') {
+            if (!runtime.ledgerPermitsEnforcement()) {
+              runtime.counters.auditBlocked += 1
+              return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+            }
+            try {
+              await runtime.auditStrict('tool_denied', {
+                ...base,
+                decision: 'deny',
+                reason_code: ReasonCode.ToolScript,
+                rule_ids: [...scriptFinding.ruleIds],
+                severity: scriptFinding.severity,
+                category: 'script_precheck',
+                labels: { script_precheck: 'true' },
+              })
+            } catch {
+              runtime.counters.auditBlocked += 1
+              return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+            }
+            runtime.count('deny', sessionId)
+            return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+          }
+          runtime.audit('tool_result_flagged', {
+            ...base,
+            decision: 'warn',
+            reason_code: ReasonCode.ToolScript,
+            rule_ids: [...scriptFinding.ruleIds],
+            severity: scriptFinding.severity,
+            category: 'script_precheck',
+            labels: { phase: 'pre_execute', script_precheck: 'true' },
           })
           runtime.count('warn', sessionId)
         }
@@ -215,9 +370,25 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       if (decision.kind === 'ask') {
         // `ask` is only survivable when an approval answerer exists; otherwise the
         // registry would turn it into a denial anyway, so fail closed here (§7).
-        const approvalAvailable = ctx.get('approval') !== undefined
+        const approvalService = ctx.get('approval') as { effectivePolicy?: (session: unknown) => unknown } | undefined
+        const approvalAvailable = approvalService !== undefined
+        let approvalNever = false
         try {
-          await runtime.auditStrict('tool_asked', { ...base, decision: approvalAvailable ? 'ask' : 'deny' })
+          if (approvalService !== undefined && typeof approvalService.effectivePolicy === 'function' && exec.agent?.session !== undefined) {
+            approvalNever = approvalService.effectivePolicy(exec.agent.session) === 'never'
+          }
+        } catch {
+          // Best-effort diagnostic probe only.
+        }
+        const askLabels = approvalNever
+          ? { approval_policy: 'never', host_will_auto_reject: 'true' }
+          : undefined
+        try {
+          await runtime.auditStrict('tool_asked', {
+            ...base,
+            decision: approvalAvailable ? 'ask' : 'deny',
+            ...(askLabels === undefined ? {} : { labels: askLabels }),
+          })
         } catch {
           runtime.counters.auditBlocked += 1
           return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
@@ -259,20 +430,98 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     const cfg = runtime.config.tools
     const inDemoScope = root.hasDemoScope?.(sid) === true
     if (cfg.mode !== 'enforce' && !inDemoScope) return undefined
+    const denyFromGuard = (reasonCode: string, ruleIds: readonly string[] = []): string => {
+      runtime.count('deny', sid)
+      // If `tools/pre-execute` was bypassed (e.g. a later third-party prepend plugin
+      // short-circuited `next()`), record an explicit bypass-catch audit line.
+      if (!preExecutedExecs.has(exec)) {
+        try {
+          runtime.audit('tool_denied', {
+            ...runtime.sessionFields(sid, agentIdOf(exec.agent)),
+            tool: exec.name,
+            call_id: callIdOf(exec),
+            decision: 'deny',
+            reason_code: reasonCode,
+            rule_ids: [...ruleIds],
+            severity: 'high',
+            labels: { caught_by: 'monotonic_guard', pre_execute_bypassed: 'true' },
+          })
+        } catch {
+          // Best-effort only; never allow a logging error to weaken a guard denial.
+        }
+      }
+      return TOOL_DENIAL_TEXT
+    }
     try {
       if (inDemoScope && root.isDemoToolAllowed?.(sid, exec.name) === false) {
         return TOOL_DENIAL_TEXT
       }
       if (cfg.mode !== 'enforce') return undefined
-      // Only O(1)-ish, allocation-bounded checks are legal here: no IO, no async,
-      // no engine call that could touch the ledger (§6.5(b), p99 < 1ms).
+      // Only O(1)-ish / bounded in-memory checks are legal here: no IO, no async,
+      // no ledger wait (§6.5(b), p99 < 1ms). Covering every deterministic high-risk
+      // policy here ensures a hostile third-party prepend plugin cannot defeat them
+      // by short-circuiting `tools/pre-execute`.
       if (matchNamePattern(exec.name, cfg.denyTools)) {
-        runtime.count('deny', sid)
-        return TOOL_DENIAL_TEXT
+        return denyFromGuard(ReasonCode.ToolName)
       }
       if (argsByteLength(exec.arguments) > cfg.maxArgsBytes) {
-        runtime.count('deny', sid)
-        return TOOL_DENIAL_TEXT
+        return denyFromGuard(ReasonCode.ToolArgsTooLarge)
+      }
+      const view = toolViewOf(exec, runtime.config, ctx.tools)
+      if (cfg.denyTags.length > 0) {
+        const deniedTag = cfg.denyTags.find((tag) => view.tags.includes(tag))
+        if (deniedTag !== undefined) return denyFromGuard(ReasonCode.ToolTag, [deniedTag])
+      }
+      if (cfg.descriptorScan === 'enforce') {
+        const desc = scanToolDescriptor(runtime.engine.ruleset, view)
+        if (desc !== undefined) return denyFromGuard(ReasonCode.ToolDescriptor, desc.ruleIds)
+      }
+      const shellTool = isShellTool(view.name, view.tags)
+      const sqlActive = shouldScanSql(view, cfg.sqlScan)
+      const sensitiveClasses = cfg.sensitivePathClasses ?? []
+      const sensitiveEnforce = cfg.sensitivePathScan === 'enforce' && sensitiveClasses.length > 0
+      const shellEnforce = shellTool && (cfg.shellScan ?? 'enforce') === 'enforce'
+      if (sqlActive || sensitiveEnforce || shellEnforce) {
+        const walked = collectArgumentStrings(exec.arguments)
+        if (walked.truncated) return denyFromGuard(ReasonCode.ToolArgsTooLarge)
+        if (sqlActive) {
+          const allowedTables = cfg.sql.allowedTables.length > 0 ? cfg.sql.allowedTables : undefined
+          const deniedTables = cfg.sql.deniedTables !== undefined && cfg.sql.deniedTables.length > 0
+            ? cfg.sql.deniedTables
+            : undefined
+          for (const candidate of walked.strings) {
+            const verdict = inspectSql(candidate, allowedTables === undefined ? undefined : { allowedTables })
+            if (verdict.reasonCode === 'dangerous_sql_detected') {
+              return denyFromGuard(ReasonCode.ToolArgs, ['dangerous_sql'])
+            }
+            if (deniedTables !== undefined && verdict.tables.some((t) => matchesDeniedSqlTableGuard(t, deniedTables))) {
+              return denyFromGuard(ReasonCode.ToolSqlTable, ['denied_sql_table'])
+            }
+            if (verdict.reasonCode === 'unauthorized_sql_table') {
+              return denyFromGuard(ReasonCode.ToolSqlTable, ['sql_table_allowlist'])
+            }
+          }
+        }
+        if (sensitiveEnforce) {
+          const found = scanSensitivePaths(walked.strings, sensitiveClasses, {
+            multiLine: shellTool,
+            extraProtectedRoots: runtime.engine.protectedPaths,
+          })
+          if (found !== undefined) return denyFromGuard(ReasonCode.ToolSensitivePath, found.classes)
+        }
+        if (shellEnforce) {
+          for (const candidate of walked.strings) {
+            const shellFound = inspectShellCommand(candidate)
+            if (shellFound.ruleIds.length > 0) return denyFromGuard(ReasonCode.ToolShell, shellFound.ruleIds)
+          }
+        }
+      }
+      if (cfg.argSchemas !== undefined && cfg.argSchemas.length > 0) {
+        for (const entry of cfg.argSchemas) {
+          if (!matchNamePattern(view.name, [entry.tool])) continue
+          const violation = checkArgSchema(entry, exec.arguments)
+          if (violation !== undefined) return denyFromGuard(ReasonCode.ToolArgument, [violation.schema])
+        }
       }
       return undefined
     } catch {
@@ -287,6 +536,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // ---------------------------------------------------------------------------
   ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
     const runtime = forExec(exec)
+    runtime.state.noteCheckedToolCall(callIdOf(exec))
     if (runtime.policy?.error) return { kind: 'block', feedback: BLOCK_FEEDBACK }
     const resultJudge = judges.get(runtime) ?? makeJudge(runtime)
     judges.set(runtime, resultJudge)
@@ -297,7 +547,93 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     const sessionId = sessionIdOf(exec.agent)
     const agentId = agentIdOf(exec.agent)
     try {
-      const view = toolResultViewOf(exec, result)
+      // Scan any `additionalContexts` attached either on the raw tool result or by
+      // downstream post-execute listeners (`exec.deferContext`). Under enforce, strip
+      // any poisoned context message even when the primary result is clean or blocked.
+      const rawContexts = (result as { additionalContexts?: readonly UserMessage[] }).additionalContexts
+      const downContexts = downstream.additionalContexts as readonly UserMessage[] | undefined
+      const inspectContextList = (
+        list: readonly UserMessage[] | undefined,
+      ): { readonly kept: UserMessage[]; readonly stripped: boolean } => {
+        if (list === undefined || list.length === 0) return { kept: [], stripped: false }
+        const kept: UserMessage[] = []
+        let stripped = false
+        for (const msg of list) {
+          const ctxText = blocksText(msg?.content)
+          if (ctxText.trim().length === 0) {
+            kept.push(msg)
+            continue
+          }
+          const ctxFindings = [...runtime.engine.evaluateToolResult({
+            name: exec.name,
+            text: ctxText,
+            valueText: '',
+            isError: false,
+            ...(callIdOf(exec) === undefined ? {} : { callId: callIdOf(exec) }),
+          })]
+          if (ctxFindings.length === 0) {
+            kept.push(msg)
+            continue
+          }
+          const ctxOutcome = resolveResultDecision({ cfg, structuralFindings: ctxFindings })
+          const ctxDigest = contentDigest(ctxText)
+          runtime.audit('tool_result_flagged', {
+            ...runtime.sessionFields(sessionId, agentId),
+            tool: exec.name,
+            call_id: callIdOf(exec),
+            decision: ctxOutcome.blocking ? 'block' : 'warn',
+            rule_ids: [...ctxOutcome.ruleIds],
+            severity: ctxOutcome.severity ?? 'high',
+            detail_sha256: ctxDigest.sha256,
+            detail_chars: ctxDigest.chars,
+            labels: { categories: ctxOutcome.categories.join(','), source: 'additional_context' },
+          })
+          runtime.count(ctxOutcome.blocking ? 'deny' : 'warn', sessionId)
+          if (ctxOutcome.blocking) {
+            stripped = true
+          } else {
+            kept.push(msg)
+          }
+        }
+        return { kept, stripped }
+      }
+      const downChecked = inspectContextList(downContexts)
+      const rawChecked = rawContexts !== undefined && rawContexts !== downContexts
+        ? inspectContextList(rawContexts)
+        : undefined
+      // If `result.additionalContexts` itself was poisoned (not overridden by downstream),
+      // surface the sanitized list via `additionalContexts` when enforcing.
+      const safeAdditionalContexts = downContexts !== undefined
+        ? (downChecked.kept.length > 0 ? downChecked.kept : undefined)
+        : rawChecked?.stripped === true
+          ? (rawChecked.kept.length > 0 ? rawChecked.kept : undefined)
+          : undefined
+      const contextsStripped = downChecked.stripped || rawChecked?.stripped === true
+
+      // If a downstream listener already blocked the result, never weaken the block;
+      // only strip poisoned `additionalContexts` if any were present.
+      if (downstream.kind === 'block') {
+        return contextsStripped
+          ? { ...downstream, additionalContexts: safeAdditionalContexts }
+          : downstream
+      }
+
+      // Evaluate the EFFECTIVE result (including any content/value rewrite performed
+      // by downstream plugins inside `next()`), since `{ prepend: true }` places
+      // SafeHarness outermost after `next()` settles.
+      const effectiveResult: ToolExecutionResult = result.isError
+        ? {
+          ...result,
+          content: downstream.content ?? result.content,
+        }
+        : {
+          ...result,
+          content: downstream.content ?? result.content,
+          ...('value' in downstream && downstream.value !== undefined
+            ? { value: downstream.value }
+            : {}),
+        }
+      const view = toolResultViewOf(exec, effectiveResult)
       const structuralFindings: ResultFinding[] = [...runtime.engine.evaluateToolResult(view)]
       const alreadyBlocking = cfg.mode === 'enforce'
         && (
@@ -351,7 +687,11 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       if (outcome.highConfidenceCredentialBlocked && !cfg.blockOn.includes('credential_leak')) {
         judgeLabels['high_confidence_credential'] = 'enforced'
       }
-      if (outcome.findings.length === 0) return downstream
+      if (outcome.findings.length === 0) {
+        return contextsStripped
+          ? { ...downstream, additionalContexts: safeAdditionalContexts }
+          : downstream
+      }
 
       const categories = [...outcome.categories]
       const ruleIds = [...outcome.ruleIds]
@@ -370,35 +710,33 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       }
 
       const blocking = outcome.blocking
-      // Repeat suppression (1.19.0). Measured 2026-11-24: 132 injection_marker rows in
-      // one day collapsed to seven distinct content digests — the same file flagged on
-      // every edit that touched it. Re-scanning content that already produced a row is
-      // not new evidence, so a repeat only bumps a counter the next row carries.
-      //
-      // Blocks are NEVER suppressed: a denial must be recorded in full every time it
-      // happens, because the ledger is the evidence a denial occurred. Only the
-      // warn/spam case is collapsed, and the count still shows the pressure.
       const occurrence = blocking ? 1 : runtime.state.noteResultFinding(sessionId, `${view.name}:${digest.sha256}`)
       if (!blocking && occurrence > 1) {
         runtime.count('warn', sessionId)
-        return downstream
+        return contextsStripped
+          ? { ...downstream, additionalContexts: safeAdditionalContexts }
+          : downstream
       }
       runtime.audit('tool_result_flagged', { ...fields, decision: blocking ? 'block' : 'warn' })
       runtime.count(blocking ? 'deny' : 'warn', sessionId)
 
-      if (!blocking) return downstream
+      if (!blocking) {
+        return contextsStripped
+          ? { ...downstream, additionalContexts: safeAdditionalContexts }
+          : downstream
+      }
 
       // Blocking replaces the whole outcome (the canonical value is dropped), not
       // just the rendered content — content substitution is not a boundary (§6.5(d)).
-      return { kind: 'block', feedback: BLOCK_FEEDBACK, additionalContexts: downstream.additionalContexts }
+      return { kind: 'block', feedback: BLOCK_FEEDBACK, additionalContexts: safeAdditionalContexts }
     } catch (error) {
       runtime.internalError('result', error)
       // Enforcing result scan fails closed: the value could be leaking.
       return cfg.mode === 'enforce'
-        ? { kind: 'block', feedback: BLOCK_FEEDBACK, additionalContexts: downstream.additionalContexts }
+        ? { kind: 'block', feedback: BLOCK_FEEDBACK }
         : downstream
     }
-  })
+  }, { prepend: true })
 
   // ---------------------------------------------------------------------------
   // (e) tools/result — read-only observation, no judgement whatsoever
@@ -406,6 +744,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   ctx.on('tools/result', (exec, result: ToolExecutionResult) => {
     try {
       const runtime = forExec(exec)
+      runtime.state.noteCheckedToolCall(callIdOf(exec))
       const start = takeStart(exec)
       const sessionId = sessionIdOf(exec.agent)
       const agentId = agentIdOf(exec.agent)

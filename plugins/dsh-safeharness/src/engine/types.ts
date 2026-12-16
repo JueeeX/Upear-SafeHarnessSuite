@@ -24,6 +24,8 @@ export const ReasonCode = {
   InputJudgeBlocked: 'input_judge_blocked',
   /** The input judge returned no usable verdict under the fail-closed policy. */
   InputJudgeUnavailable: 'input_judge_unavailable',
+  /** A turn carried an uninspected multimodal attachment under deny-uninspected (1.27.0). */
+  InputMultimodal: 'input_multimodal_uninspected',
   // tool surface
   ToolName: 'tool_denied_by_name',
   ToolTag: 'tool_denied_by_tag',
@@ -43,6 +45,10 @@ export const ReasonCode = {
   ToolArgument: 'unauthorized_tool_argument',
   /** An argument names a sensitive file (kernel secret-file taxonomy; 1.18.0). */
   ToolSensitivePath: 'sensitive_path_argument',
+  /** A shell command matched a high-risk escape/exfiltration/persistence pattern (1.27.0). */
+  ToolShell: 'tool_denied_by_shell',
+  /** A workspace-local script invoked via shell contained suspicious exfiltration/read patterns (1.27.0). */
+  ToolScript: 'tool_script_suspicious',
   GuardInternal: 'guard_internal_error',
   // result surface
   CredentialLeak: 'credential_leak',
@@ -108,12 +114,26 @@ export interface CompiledChainRule {
   readonly reason: string
 }
 
+/** One compiled structured-table detector rule loaded from YAML (1.27.0). */
+export interface CompiledStructuredTableRule {
+  readonly name: string
+  readonly headerSources: readonly string[]
+  readonly headerRegexes: readonly RegExp[]
+  readonly rowSources: readonly string[]
+  readonly rowRegexes: readonly RegExp[]
+  readonly severity: Severity
+  readonly category: 'pii' | 'credential_leak' | 'injection_marker'
+  readonly reason: string
+}
+
 /** The immutable, hashed result of loading and compiling the rule set. */
 export interface RuleSet {
   /** sha256 over the canonical form of every rule + chain (stable across reloads). */
   readonly hash: string
   readonly rules: readonly CompiledRule[]
   readonly chains: readonly CompiledChainRule[]
+  /** Optional structured-table rules loaded from YAML `structured_tables` blocks (1.27.0). */
+  readonly structuredTables?: readonly CompiledStructuredTableRule[]
   /** Number of deny rules (what `safeharness_status` reports). */
   readonly ruleCount: number
   /** Number of chain rules. */
@@ -122,6 +142,17 @@ export interface RuleSet {
   readonly sources: readonly string[]
   /** Epoch milliseconds of the load. */
   readonly loadedAt: number
+}
+
+/** A loaded structured-table rule before compilation (1.27.0). */
+export interface RawStructuredTableRule {
+  readonly name: string
+  readonly headerPatterns: readonly string[]
+  readonly rowPatterns: readonly string[]
+  readonly severity: Severity
+  readonly category: 'pii' | 'credential_leak' | 'injection_marker'
+  readonly reason: string
+  readonly origin: string
 }
 
 /** A loaded rule before compilation: exactly what a YAML/inline object may say. */
@@ -183,6 +214,8 @@ export interface ToolView {
   readonly tags: readonly string[]
   /** Registered description, when the registry knows the tool. */
   readonly description?: string
+  /** Registered JSON schema for tool parameters, when available (1.27.0). */
+  readonly parameters?: unknown
   /** Call id, for correlating ledger rows with session events. */
   readonly callId?: string
 }
@@ -351,6 +384,8 @@ export interface PostureEnv {
     readonly failureCode?: string
     readonly degraded: boolean
   }
+  /** Enabled non-official third-party plugins observed in the current DSH profile (1.27.0). */
+  readonly thirdPartyPlugins?: readonly string[]
 }
 
 /**

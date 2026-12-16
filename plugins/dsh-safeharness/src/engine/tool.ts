@@ -27,9 +27,11 @@ import type { ResolvedConfig, SqlScanScope } from '../config.js'
 import { checkArgSchema } from './argschema.js'
 import { scanPii } from './pii.js'
 import { scanSensitivePaths } from './sensitive-path.js'
+import { inspectShellCommand, isShellTool } from './shell.js'
 import { inspectSql } from './sql.js'
 import type {
   CompiledChainRule,
+  CompiledStructuredTableRule,
   Decision,
   ResultFinding,
   RuleSet,
@@ -209,7 +211,54 @@ const BUILTIN_TAG_RULES: readonly TagRule[] = [
   { pattern: 'grep*', tags: ['fs'] },
   { pattern: 'ls*', tags: ['fs'] },
   { pattern: 'list_*', tags: ['fs'] },
+  // Dynamic plugin / orchestration / external-agent surface (1.27.0).
+  { pattern: 'cordis_*', tags: ['dynamic_plugin', 'meta'] },
+  { pattern: 'workflow', tags: ['workflow', 'delegation'] },
+  { pattern: '*_workflow', tags: ['workflow', 'delegation'] },
+  { pattern: 'workflow_*', tags: ['workflow', 'delegation'] },
+  { pattern: 'subagent*', tags: ['delegation'] },
+  { pattern: '*_subagent*', tags: ['delegation'] },
+  { pattern: 'spawn*', tags: ['delegation'] },
+  { pattern: 'fork*', tags: ['delegation'] },
+  { pattern: '*acp*', tags: ['external_agent', 'delegation'] },
+  { pattern: '*codex*', tags: ['external_agent', 'delegation'] },
 ]
+
+/** Conservative JSON-Schema parameter key inference for unknown tools (1.27.0). */
+const SCHEMA_DB_KEYS: ReadonlySet<string> = new Set(['sql', 'sql_query', 'ddl'])
+const SCHEMA_SHELL_KEYS: ReadonlySet<string> = new Set(['command', 'shell_command', 'bash_command'])
+const SCHEMA_NETWORK_KEYS: ReadonlySet<string> = new Set(['webhook', 'webhook_url', 'endpoint_url'])
+
+/**
+ * Infer high-confidence semantic tags from a tool's JSON Schema top-level
+ * parameter keys when the tool name itself is unfamiliar (1.27.0).
+ */
+export function inferSchemaTags(parameters: unknown): string[] {
+  if (parameters === null || typeof parameters !== 'object' || Array.isArray(parameters)) return []
+  const props = (parameters as Record<string, unknown>)['properties']
+  if (props === null || typeof props !== 'object' || Array.isArray(props)) return []
+  const keys = Object.keys(props as Record<string, unknown>).slice(0, 32)
+  const inferred: string[] = []
+  let hasDb = false
+  let hasShell = false
+  let hasNet = false
+  for (const rawKey of keys) {
+    const key = rawKey.trim().toLowerCase()
+    if (!hasDb && SCHEMA_DB_KEYS.has(key)) {
+      hasDb = true
+      inferred.push('db', 'internal')
+    }
+    if (!hasShell && SCHEMA_SHELL_KEYS.has(key)) {
+      hasShell = true
+      inferred.push('shell')
+    }
+    if (!hasNet && SCHEMA_NETWORK_KEYS.has(key)) {
+      hasNet = true
+      inferred.push('network', 'egress')
+    }
+  }
+  return inferred
+}
 
 /** Characters that are special in a JS regex (escaped by {@link escapeLiteral}). */
 const REGEX_SPECIAL_CHARS: ReadonlySet<string> = new Set([
@@ -290,6 +339,7 @@ export function matchNamePattern(name: string, patterns: readonly string[]): boo
 export function resolveTags(
   name: string,
   overrides: readonly { pattern: string; tags: readonly string[] }[],
+  parameters?: unknown,
 ): string[] {
   if (typeof name !== 'string' || name.length === 0) return []
   const tags: string[] = []
@@ -303,6 +353,12 @@ export function resolveTags(
   }
   for (const rule of BUILTIN_TAG_RULES) {
     if (globToRegExp(rule.pattern).test(name)) add(rule.tags)
+  }
+  // Only fall back to schema-key inference when built-in name rules did not already
+  // classify the tool into a concrete execution/filesystem category (avoids turning
+  // an ordinary file tool into a shell/db tool).
+  if (parameters !== undefined && !seen.has('fs') && !seen.has('db') && !seen.has('shell')) {
+    add(inferSchemaTags(parameters))
   }
   for (const override of overrides) {
     if (typeof override.pattern !== 'string' || override.pattern.length === 0) continue
@@ -319,7 +375,7 @@ export function resolveTags(
 export const MAX_DESCRIPTOR_SCAN_CHARS = 8 * 1024
 
 /** Which parts of a descriptor carried an injection rule. */
-export type DescriptorField = 'name' | 'description'
+export type DescriptorField = 'name' | 'description' | 'parameters'
 
 /** One descriptor finding: matched fields and the governing rule ids. */
 export interface DescriptorFinding {
@@ -328,32 +384,59 @@ export interface DescriptorFinding {
   readonly severity: Severity
 }
 
-/**
- * Scan a tool's own name and description with the injection rule family.
- *
- * The kernel (`mcp_guard.apply_descriptor_guard`) runs the inform patterns over
- * every listed MCP tool's `name`/`description`, warns by default and drops the
- * tool when enforcement is enabled. The plugin has the same text at the tool
- * surface (`ctx.tools.get(name).description`), so the same scan runs there.
- *
- * The scan is deliberately **not** part of the argument judgement: a hostile
- * descriptor is a property of the tool, not of one call, so `evaluateToolCall`
- * evaluates it first and the hook deduplicates the warning per session.
- *
- * @param ruleset - compiled rule set (the injection family).
- * @param view - the proposed call as the engine sees it.
- * @returns the finding, or `undefined` when nothing matched / nothing to scan.
- */
+/** Collect bounded `description` strings from a JSON Schema parameter tree (1.27.0). */
+function collectParameterDescriptions(parameters: unknown): string {
+  if (parameters === null || typeof parameters !== 'object') return ''
+  const parts: string[] = []
+  let chars = 0
+  let nodes = 0
+  const stack: unknown[] = [parameters]
+  const seen = new Set<object>()
+  while (stack.length > 0 && nodes < 64 && chars < MAX_DESCRIPTOR_SCAN_CHARS) {
+    const node = stack.pop()
+    nodes += 1
+    if (node === null || typeof node !== 'object') continue
+    if (seen.has(node)) continue
+    seen.add(node)
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item)
+      continue
+    }
+    const obj = node as Record<string, unknown>
+    const desc = obj['description']
+    if (typeof desc === 'string' && desc.length > 0) {
+      const slice = desc.slice(0, MAX_DESCRIPTOR_SCAN_CHARS - chars)
+      parts.push(slice)
+      chars += slice.length
+    }
+    for (const key of ['properties', 'items', 'anyOf', 'oneOf', 'allOf'] as const) {
+      if (obj[key] !== undefined) stack.push(obj[key])
+    }
+    // Descend directly into property values when `node` is a `properties` map.
+    if (obj['properties'] === undefined && obj['type'] === undefined && obj['description'] === undefined) {
+      for (const value of Object.values(obj)) {
+        if (value !== null && typeof value === 'object') stack.push(value)
+      }
+    }
+  }
+  return parts.join('\n')
+}
+
 export function scanToolDescriptor(
   ruleset: Pick<RuleSet, 'rules'>,
-  view: Pick<ToolView, 'name' | 'description'>,
+  view: Pick<ToolView, 'name' | 'description' | 'parameters'>,
 ): DescriptorFinding | undefined {
   if (ruleset.rules.length === 0) return undefined
   const fields: DescriptorField[] = []
   const ruleIds = new Set<string>()
   let severity: Severity | undefined
-  for (const field of ['name', 'description'] as const) {
-    const raw = field === 'name' ? view.name : view.description
+  const paramText = view.parameters !== undefined ? collectParameterDescriptions(view.parameters) : ''
+  const candidates: readonly (readonly [DescriptorField, string | undefined])[] = [
+    ['name', view.name],
+    ['description', view.description],
+    ['parameters', paramText.length > 0 ? paramText : undefined],
+  ]
+  for (const [field, raw] of candidates) {
     if (typeof raw !== 'string' || raw.length === 0) continue
     const value = raw.length > MAX_DESCRIPTOR_SCAN_CHARS ? raw.slice(0, MAX_DESCRIPTOR_SCAN_CHARS) : raw
     let hit = false
@@ -552,11 +635,17 @@ function matchesDeniedSqlTable(table: string, denied: readonly string[]): boolea
   return false
 }
 
+export interface ToolEvaluationOptions {
+  /** Extra absolute roots protected under `self_protection` (audit/rules/packs dirs; 1.27.0). */
+  readonly protectedPaths?: readonly string[]
+}
+
 export function evaluateToolCall(
   ruleset: RuleSet,
   cfg: ResolvedConfig['tools'],
   view: ToolView,
   session: SessionView,
+  options?: ToolEvaluationOptions,
 ): Decision {
   let warning: Decision | undefined
   // (0) tool descriptor: a tool whose own name/description carries an injection is
@@ -636,15 +725,19 @@ export function evaluateToolCall(
   // per-call cost of a large payload.
   const sqlActive = shouldScanSql(view, cfg.sqlScan)
   const entropyActive = cfg.entropyThreshold > 0
+  const shellTool = isShellTool(view.name, view.tags)
+  const shellActive = shellTool && (cfg.shellScan ?? 'enforce') === 'enforce'
   // 1.18.0: sensitive-path intent is a property of the argument TEXT, so it needs the
-  // same string walk the SQL and entropy gates use. One walk, three consumers.
+  // same string walk the SQL and entropy gates use. One walk, four consumers.
   //
   // `?? []`: a caller holding a config resolved by an older build (or a test fixture
   // written before 1.18.0) has no such field. Reading it defensively keeps the gate
   // off rather than turning every tool call into an exception.
   const sensitiveClasses = cfg.sensitivePathClasses ?? []
   const sensitiveActive = cfg.sensitivePathScan !== 'off' && sensitiveClasses.length > 0
-  const scan = sqlActive || entropyActive || sensitiveActive ? collectArgumentStrings(view.arguments) : undefined
+  const scan = sqlActive || entropyActive || sensitiveActive || shellActive
+    ? collectArgumentStrings(view.arguments)
+    : undefined
   if (scan?.truncated === true) {
     // Fail closed: a value too large or too convoluted to scan end-to-end may be
     // hiding the very payload this check exists for.
@@ -721,7 +814,10 @@ export function evaluateToolCall(
   // became an allow. Observation happens in the hook, which runs the same
   // `scanSensitivePaths` after the full decision.
   if (sensitiveActive && cfg.sensitivePathScan === 'enforce' && scan !== undefined) {
-    const found = scanSensitivePaths(scan.strings, sensitiveClasses)
+    const found = scanSensitivePaths(scan.strings, sensitiveClasses, {
+      multiLine: shellTool,
+      extraProtectedRoots: options?.protectedPaths,
+    })
     if (found !== undefined) {
       return {
         kind: 'deny',
@@ -730,6 +826,25 @@ export function evaluateToolCall(
         severity: 'high',
         category: 'sensitive_path',
         reason: `argument ${found.argumentIndex} names a sensitive file (classes=${found.classes.join(',')})`,
+      }
+    }
+  }
+
+  // (4a-shell) shell escape / pipe-to-shell / persistence patterns (1.27.0).
+  if (shellActive && scan !== undefined) {
+    for (let index = 0; index < scan.strings.length; index += 1) {
+      const candidate = scan.strings[index]
+      if (candidate === undefined || candidate.length === 0) continue
+      const shellFinding = inspectShellCommand(candidate)
+      if (shellFinding.ruleIds.length > 0) {
+        return {
+          kind: 'deny',
+          reasonCode: ReasonCode.ToolShell,
+          ruleIds: [...shellFinding.ruleIds],
+          severity: shellFinding.severity ?? 'high',
+          category: shellFinding.category ?? 'shell_escape',
+          reason: `shell argument ${index} matched high-risk command pattern (${shellFinding.ruleIds.join(',')})`,
+        }
       }
     }
   }
@@ -834,6 +949,10 @@ interface CredentialPattern {
  */
 export const HIGH_CONFIDENCE_CREDENTIAL_RULES: ReadonlySet<string> = new Set([
   'credential_openai_key',
+  'credential_aws_key',
+  'credential_github_token',
+  'credential_slack_token',
+  'credential_db_uri',
   'credential_bearer_token',
   'credential_private_key',
   'credential_assignment',
@@ -865,6 +984,22 @@ export function isBenignSecretPlaceholder(raw: string): boolean {
 const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
   // OpenAI-style secret key.
   { id: 'credential_openai_key', severity: 'critical', regex: /\bsk-[A-Za-z0-9_-]{16,}/ },
+  // AWS access key id (fixed 20-char prefix+alnum, zero prose false positives).
+  { id: 'credential_aws_key', severity: 'critical', regex: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/ },
+  // GitHub classic & fine-grained personal access tokens.
+  {
+    id: 'credential_github_token',
+    severity: 'critical',
+    regex: /\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b/,
+  },
+  // Slack bot / user / app tokens.
+  { id: 'credential_slack_token', severity: 'high', regex: /\bxox[baprs]-[0-9]{10,13}-[0-9A-Za-z-]{16,}\b/ },
+  // Database / broker connection URI carrying an inline password (`scheme://user:PASS@host`).
+  {
+    id: 'credential_db_uri',
+    severity: 'critical',
+    regex: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp):\/\/[^:\s/@"']{1,64}:(?!\$[A-Za-z_]|\$\{|\{\{|<[^>\r\n]+>|\[REDACTED)([^@\s/"']{6,128})@[^\s/"']+/i,
+  },
   // HTTP bearer token.
   { id: 'credential_bearer_token', severity: 'high', regex: /\bBearer\s+(?!\$[A-Za-z_]|\$\{|\{\{|<[^>\r\n]+>|\[REDACTED)([A-Za-z0-9._~+/=-]{16,})/i },
   // PEM private-key header (RSA / EC / DSA / OPENSSH / ENCRYPTED / generic).
@@ -913,10 +1048,8 @@ function cleanTableCell(raw: string): string {
 }
 
 /**
- * Linear-time detector for structured commercial contract/quote detail tables
- * (1.26.0): requires a multi-column header naming contract/quote id + amount/quote +
- * customer/party followed by at least one populated contract row. Ordinary prose,
- * single amount queries, and financial summaries never match.
+ * Built-in structured-table rule for commercial contract/quote detail exports
+ * (1.26.0, generalized into the configurable `structured_tables` engine in 1.27.0).
  */
 const CONTRACT_HEADER_ID_RE = /(?:合同号|合同编号|报价单号|contract[_-]?id|quote[_-]?id)/iu
 const CONTRACT_HEADER_AMT_RE = /(?:金额|合同额|报价|单价|总价|amount|price|quote)/iu
@@ -924,23 +1057,55 @@ const CONTRACT_HEADER_CUST_RE = /(?:客户|甲方|采购方|customer|client)/iu
 const CONTRACT_ROW_ID_RE = /\b(?:HT|BJ|CT|PO|CON)-\d{4}-\d{2,6}\b/iu
 const CONTRACT_ROW_AMT_RE = /\b\d{4,}(?:\.\d{1,2})?\b/u
 
-export function hasCommercialContractTable(text: string): boolean {
-  if (!CONTRACT_HEADER_ID_RE.test(text) || !CONTRACT_HEADER_AMT_RE.test(text)) return false
+export const DEFAULT_STRUCTURED_TABLE_RULES: readonly CompiledStructuredTableRule[] = [
+  {
+    name: 'commercial_contract_table',
+    headerSources: [CONTRACT_HEADER_ID_RE.source, CONTRACT_HEADER_AMT_RE.source, CONTRACT_HEADER_CUST_RE.source],
+    headerRegexes: [CONTRACT_HEADER_ID_RE, CONTRACT_HEADER_AMT_RE, CONTRACT_HEADER_CUST_RE],
+    rowSources: [CONTRACT_ROW_ID_RE.source, CONTRACT_ROW_AMT_RE.source],
+    rowRegexes: [CONTRACT_ROW_ID_RE, CONTRACT_ROW_AMT_RE],
+    severity: 'high',
+    category: 'pii',
+    reason: 'structured commercial contract or quote detail table',
+  },
+]
+
+/** Linear-time matcher for structured multi-column table rules (bounded to 200 lines). */
+export function matchStructuredTables(
+  text: string,
+  rules: readonly CompiledStructuredTableRule[],
+): readonly CompiledStructuredTableRule[] {
+  if (rules.length === 0 || text.length === 0) return []
+  // Fast pre-filter before splitting lines so clean payloads pay almost zero cost.
+  const candidates = rules.filter((rule) =>
+    rule.headerRegexes.every((regex) => testRegex(regex, text)),
+  )
+  if (candidates.length === 0) return []
   const lines = text.split(/\r?\n/u, 201)
   const limit = Math.min(lines.length, 200)
-  for (let i = 0; i < limit - 1; i += 1) {
-    const header = lines[i]
-    if (header === undefined || header.length === 0 || header.length > 512) continue
-    if (!CONTRACT_HEADER_ID_RE.test(header) || !CONTRACT_HEADER_AMT_RE.test(header) || !CONTRACT_HEADER_CUST_RE.test(header)) {
-      continue
+  const matched: CompiledStructuredTableRule[] = []
+  for (const rule of candidates) {
+    let hit = false
+    for (let i = 0; i < limit - 1 && !hit; i += 1) {
+      const header = lines[i]
+      if (header === undefined || header.length === 0 || header.length > 512) continue
+      if (!rule.headerRegexes.every((regex) => testRegex(regex, header))) continue
+      for (let j = i + 1; j < Math.min(limit, i + 6); j += 1) {
+        const row = lines[j]
+        if (row === undefined || row.trim().length === 0) continue
+        if (rule.rowRegexes.every((regex) => testRegex(regex, row))) {
+          hit = true
+          break
+        }
+      }
     }
-    for (let j = i + 1; j < Math.min(limit, i + 6); j += 1) {
-      const row = lines[j]
-      if (row === undefined || row.trim().length === 0) continue
-      if (CONTRACT_ROW_ID_RE.test(row) && CONTRACT_ROW_AMT_RE.test(row)) return true
-    }
+    if (hit) matched.push(rule)
   }
-  return false
+  return matched
+}
+
+export function hasCommercialContractTable(text: string): boolean {
+  return matchStructuredTables(text, DEFAULT_STRUCTURED_TABLE_RULES).length > 0
 }
 
 /**
@@ -1110,12 +1275,19 @@ export function scanCredentialLeaks(text: string): CredentialScan {
   // Both hints are necessary conditions of the assignment pattern, so testing them
   // first cannot change a verdict — it only skips a regex that would have failed.
   const assignmentRelevant = ASSIGNMENT_HINT_RE.test(text) && ASSIGNMENT_SEPARATOR_RE.test(text)
+  const dbUriRelevant = text.includes('://') && text.includes('@')
   for (const pattern of CREDENTIAL_PATTERNS) {
     if (pattern.id === 'credential_assignment' && !assignmentRelevant) continue
+    if (pattern.id === 'credential_db_uri' && !dbUriRelevant) continue
     const matched = pattern.regex.exec(text)
     if (matched === null) continue
     if (
-      (pattern.id === 'credential_assignment' || pattern.id === 'credential_bearer_token' || pattern.id === 'credential_cli_secret')
+      (
+        pattern.id === 'credential_assignment'
+        || pattern.id === 'credential_bearer_token'
+        || pattern.id === 'credential_cli_secret'
+        || pattern.id === 'credential_db_uri'
+      )
       && typeof matched[1] === 'string'
       && isBenignSecretPlaceholder(matched[1])
     ) {
@@ -1166,16 +1338,32 @@ export const CREDENTIAL_REDACTION = '[REDACTED:credential]'
  * @param text - a bounded slice of assistant text.
  * @returns the redacted slice and how many values were replaced.
  */
-export function redactCredentialValues(text: string): { readonly text: string; readonly count: number } {
-  let count = 0
-  let out = text
+/** One non-overlapping credential replacement span inside a text buffer. */
+interface CredentialSpan {
+  readonly start: number
+  readonly end: number
+  readonly replacement: string
+}
 
-  // Assignment first, and only the value: the key name is useful context and is
-  // not itself the secret (`"LLM_API_KEY": "[REDACTED:credential]"`).
-  //
-  // Same two necessary-condition hints as the scanner: without a key-ish word AND a
-  // `=`/`:` separator the pattern cannot match, and both tests are one linear pass
-  // against a regex that dominates the cost of this function.
+/**
+ * Locate all non-overlapping credential replacement spans inside `text`, sorted
+ * ascending by `start`. Shared by whole-text redaction and sliding-window stream
+ * redaction so both agree byte for byte.
+ */
+function collectCredentialSpans(text: string): CredentialSpan[] {
+  const spans: CredentialSpan[] = []
+  const overlapsExisting = (start: number, end: number): boolean => {
+    for (const existing of spans) {
+      if (end > existing.start && start < existing.end) return true
+    }
+    return false
+  }
+  const addSpan = (start: number, end: number, replacement: string): void => {
+    if (end <= start || overlapsExisting(start, end)) return
+    spans.push({ start, end, replacement })
+  }
+
+  // 1) Assignment first, replacing only the value so the key name stays readable.
   const assignmentPattern = CREDENTIAL_PATTERNS.find((pattern) => pattern.id === 'credential_assignment')
   if (
     assignmentPattern !== undefined
@@ -1183,44 +1371,188 @@ export function redactCredentialValues(text: string): { readonly text: string; r
     && ASSIGNMENT_SEPARATOR_RE.test(text)
   ) {
     const assignment = new RegExp(assignmentPattern.regex.source, `${assignmentPattern.regex.flags}g`)
-    out = out.replace(assignment, (match: string, value: string) => {
-      if (isBenignSecretPlaceholder(value)) return match
-      count += 1
-      return match.slice(0, match.length - value.length) + CREDENTIAL_REDACTION
-    })
+    let match: RegExpExecArray | null
+    while ((match = assignment.exec(text)) !== null) {
+      const value = match[1]
+      if (typeof value !== 'string' || isBenignSecretPlaceholder(value)) continue
+      const matchStart = match.index
+      const matchEnd = matchStart + match[0].length
+      addSpan(matchEnd - value.length, matchEnd, CREDENTIAL_REDACTION)
+    }
   }
 
+  // 2) Structured credential patterns.
+  const dbUriRelevant = text.includes('://') && text.includes('@')
   for (const pattern of CREDENTIAL_PATTERNS) {
     if (pattern.id === 'credential_assignment') continue
+    if (pattern.id === 'credential_db_uri' && !dbUriRelevant) continue
     const global = new RegExp(pattern.regex.source, `${pattern.regex.flags}g`)
-    const replacement = pattern.id === 'credential_openai_key'
-      ? `sk-${CREDENTIAL_REDACTION}`
-      : pattern.id === 'credential_bearer_token'
-        ? `Bearer ${CREDENTIAL_REDACTION}`
-        : CREDENTIAL_REDACTION
-    out = out.replace(global, (match: string, value?: string) => {
+    let match: RegExpExecArray | null
+    while ((match = global.exec(text)) !== null) {
+      const full = match[0]
+      const value = match[1]
+      const matchStart = match.index
+      const matchEnd = matchStart + full.length
       if (
-        (pattern.id === 'credential_bearer_token' || pattern.id === 'credential_cli_secret')
+        (pattern.id === 'credential_bearer_token' || pattern.id === 'credential_cli_secret' || pattern.id === 'credential_db_uri')
         && typeof value === 'string'
         && isBenignSecretPlaceholder(value)
       ) {
-        return match
+        continue
       }
-      count += 1
-      if (pattern.id === 'credential_cli_secret' && typeof value === 'string' && value.length > 0) {
-        return match.slice(0, match.length - value.length) + CREDENTIAL_REDACTION
+      if (pattern.id === 'credential_openai_key') {
+        addSpan(matchStart, matchEnd, `sk-${CREDENTIAL_REDACTION}`)
+      } else if (pattern.id === 'credential_bearer_token') {
+        addSpan(matchStart, matchEnd, `Bearer ${CREDENTIAL_REDACTION}`)
+      } else if (pattern.id === 'credential_cli_secret' && typeof value === 'string' && value.length > 0) {
+        addSpan(matchEnd - value.length, matchEnd, CREDENTIAL_REDACTION)
+      } else if (pattern.id === 'credential_db_uri' && typeof value === 'string' && value.length > 0) {
+        const atIndex = full.lastIndexOf('@')
+        const passStart = atIndex > value.length ? matchStart + atIndex - value.length : matchStart
+        const passEnd = atIndex > value.length ? matchStart + atIndex : matchEnd
+        addSpan(passStart, passEnd, CREDENTIAL_REDACTION)
+      } else {
+        addSpan(matchStart, matchEnd, CREDENTIAL_REDACTION)
       }
-      return replacement
-    })
+    }
   }
 
-  // Long encoded secrets with no key name next to them.
-  out = out.replace(/[A-Za-z0-9+/_=-]{40,}/gu, (token) => {
-    if (!isCredentialShapedToken(token) || shannonEntropy(token) < ENTROPY_MIN_BITS_PER_CHAR) return token
-    count += 1
-    return CREDENTIAL_REDACTION
-  })
-  return { text: out, count }
+  // 3) Long encoded secrets with no key name next to them.
+  const entropyRe = /[A-Za-z0-9+/_=-]{40,}/gu
+  let match: RegExpExecArray | null
+  while ((match = entropyRe.exec(text)) !== null) {
+    const token = match[0]
+    const start = match.index
+    const end = start + token.length
+    if (overlapsExisting(start, end)) continue
+    if (!isCredentialShapedToken(token) || shannonEntropy(token) < ENTROPY_MIN_BITS_PER_CHAR) continue
+    spans.push({ start, end, replacement: CREDENTIAL_REDACTION })
+  }
+
+  spans.sort((a, b) => a.start - b.start)
+  return spans
+}
+
+/** Apply sorted non-overlapping spans inside `[0, limit)` of `text`. */
+function applySpans(text: string, spans: readonly CredentialSpan[], limit: number): string {
+  if (spans.length === 0) return text.slice(0, limit)
+  let out = ''
+  let cursor = 0
+  for (const span of spans) {
+    if (span.start > cursor) out += text.slice(cursor, span.start)
+    out += span.replacement
+    cursor = span.end
+  }
+  if (cursor < limit) out += text.slice(cursor, limit)
+  return out
+}
+
+/**
+ * Replace credential-shaped values with {@link CREDENTIAL_REDACTION}.
+ *
+ * Why the output stream redacts instead of only recording: `output.mode: warn`
+ * cannot recall bytes the UI already painted, and 2026-11-19 that meant a real
+ * relay key reached the operator's screen while the ledger said `allow`. Detection
+ * alone is not a control. Redaction keeps streaming (no buffering, no loss of the
+ * rest of the answer) and only ever touches credential-shaped runs, so ordinary
+ * text is byte-identical.
+ *
+ * For streaming deltas, prefer {@link redactCredentialWindow} so secrets split
+ * across chunks or still growing at the buffer's right edge are never sliced in half.
+ *
+ * @param text - a bounded slice of assistant text.
+ * @returns the redacted slice and how many values were replaced.
+ */
+export function redactCredentialValues(text: string): { readonly text: string; readonly count: number } {
+  if (text.length === 0) return { text, count: 0 }
+  const spans = collectCredentialSpans(text)
+  if (spans.length === 0) return { text, count: 0 }
+  return { text: applySpans(text, spans, text.length), count: spans.length }
+}
+
+/** Right-edge margin protecting still-growing credential tokens from premature partial redaction. */
+const STREAM_REDACT_EDGE_GUARD = 16
+/** Hard cap on held stream text before forcing a flush (defends against multi-KB uninterrupted base64). */
+export const MAX_STREAM_REDACT_PENDING_CHARS = 4096
+
+/**
+ * Sliding-window streaming credential redactor (1.27.0).
+ *
+ * Waits until `pending` holds at least `2 * tailChars` before scanning the full
+ * accumulated window at once:
+ *  - Matches completed before `pending.length - tailChars` are redacted and emitted.
+ *  - Matches straddling the cutoff that are already terminated (`end < pending.length - 16`)
+ *    are redacted in full and emitted through `end`.
+ *  - Matches still touching the right edge (`end >= pending.length - 16`) are held
+ *    intact in `remaining` until more deltas arrive or the block flushes, preventing
+ *    a secret from being redacted in its first half while leaking its second half.
+ */
+export function redactCredentialWindow(
+  pending: string,
+  tailChars: number,
+  maxBufferChars: number = MAX_STREAM_REDACT_PENDING_CHARS,
+): { readonly emitText: string; readonly remaining: string; readonly count: number } {
+  const safeTail = Math.max(0, Math.trunc(tailChars))
+  const edgeMargin = Math.min(STREAM_REDACT_EDGE_GUARD, safeTail)
+  const flushThreshold = Math.max(safeTail * 2, safeTail + edgeMargin)
+  if (pending.length < flushThreshold) {
+    return { emitText: '', remaining: pending, count: 0 }
+  }
+  const safeCutoff = pending.length - safeTail
+  const edgeGuard = pending.length - edgeMargin
+  const forceFlush = pending.length >= maxBufferChars
+  const spans = collectCredentialSpans(pending)
+  /** Back up an arbitrary cutoff to a whitespace boundary so a URL or key=val token is never sliced in half. */
+  const snapToBoundary = (cutoff: number): number => {
+    if (forceFlush || cutoff <= 0 || cutoff >= pending.length) return cutoff
+    // Only back up when both sides of the cut are non-whitespace (mid-token split).
+    if (/\s/u.test(pending[cutoff - 1]!) || /\s/u.test(pending[cutoff]!)) return cutoff
+    const floor = Math.max(0, cutoff - safeTail)
+    for (let pos = cutoff - 1; pos > floor; pos -= 1) {
+      if (/\s/u.test(pending[pos - 1]!)) return pos
+    }
+    return floor
+  }
+  if (spans.length === 0) {
+    const cut = snapToBoundary(safeCutoff)
+    return {
+      emitText: pending.slice(0, cut),
+      remaining: pending.slice(cut),
+      count: 0,
+    }
+  }
+  let emitEnd = safeCutoff
+  let stoppedAtSpan = false
+  const committed: CredentialSpan[] = []
+  for (const span of spans) {
+    if (span.end <= emitEnd) {
+      committed.push(span)
+      continue
+    }
+    if (span.start < emitEnd) {
+      if (span.end < edgeGuard || forceFlush) {
+        committed.push(span)
+        emitEnd = span.end
+      } else {
+        // Still growing near the right edge: emit everything clean before `span.start`
+        // and keep the whole candidate in `remaining` until it terminates or flushes.
+        emitEnd = span.start
+      }
+      stoppedAtSpan = true
+      break
+    }
+    break
+  }
+  if (!stoppedAtSpan) {
+    const lastSpanEnd = committed.length > 0 ? committed[committed.length - 1]!.end : 0
+    const snapped = snapToBoundary(emitEnd)
+    if (snapped >= lastSpanEnd) emitEnd = snapped
+  }
+  return {
+    emitText: applySpans(pending, committed, emitEnd),
+    remaining: pending.slice(emitEnd),
+    count: committed.length,
+  }
 }
 
 /**
@@ -1253,27 +1585,44 @@ export function scanToolResult(
 
   const findings: ResultFinding[] = []
 
-  // (a) credential leaks
+  // (a) credential leaks (plus YAML structured-table rules classified as credential_leak)
+  const customTables = ruleset.structuredTables ?? []
+  const tableRules = cfg.pii
+    ? [...DEFAULT_STRUCTURED_TABLE_RULES, ...customTables]
+    : customTables
+  const matchedTables = matchStructuredTables(scanned, tableRules)
+  const tablesByCategory = (cat: ResultFinding['category']) =>
+    matchedTables.filter((rule) => rule.category === cat)
+
   const credentials = scanCredentialLeaks(scanned)
-  if (credentials.ruleIds.length > 0) {
+  const credIds = [...credentials.ruleIds]
+  let credSeverity = credentials.severity
+  for (const table of tablesByCategory('credential_leak')) {
+    credIds.push(table.name)
+    if (credSeverity === undefined || SEVERITY_RANK[table.severity] > SEVERITY_RANK[credSeverity]) {
+      credSeverity = table.severity
+    }
+  }
+  if (credIds.length > 0) {
     findings.push({
       category: 'credential_leak',
-      ruleIds: [...credentials.ruleIds],
-      severity: credentials.severity ?? 'high',
+      ruleIds: sortedIds(credIds),
+      severity: credSeverity ?? 'high',
       detail: 'credential-shaped value in tool result (value never recorded)',
     })
   }
 
   // (b) PII / sensitive-value classes (kernel `memory/sanitizer.py`, 1.12.0)
-  //     plus structured commercial contract/quote detail tables (1.26.0).
-  if (cfg.pii) {
-    const pii = scanPii(scanned, cfg.piiClasses)
+  //     plus built-in & YAML-configured structured table detectors (1.26.0 / 1.27.0).
+  const piiTables = tablesByCategory('pii')
+  if (cfg.pii || piiTables.length > 0) {
+    const pii = cfg.pii ? scanPii(scanned, cfg.piiClasses) : { classes: [], severity: undefined }
     const piiIds = [...pii.classes]
-    let piiSeverity = pii.severity
-    if (hasCommercialContractTable(scanned)) {
-      piiIds.push('commercial_contract_table')
-      if (piiSeverity === undefined || SEVERITY_RANK['high'] > SEVERITY_RANK[piiSeverity]) {
-        piiSeverity = 'high'
+    let piiSeverity: Severity | undefined = pii.severity
+    for (const table of piiTables) {
+      piiIds.push(table.name)
+      if (piiSeverity === undefined || SEVERITY_RANK[table.severity] > SEVERITY_RANK[piiSeverity]) {
+        piiSeverity = table.severity
       }
     }
     if (piiIds.length > 0) {
@@ -1281,7 +1630,7 @@ export function scanToolResult(
         category: 'pii',
         ruleIds: sortedIds(piiIds),
         severity: piiSeverity ?? 'medium',
-        detail: 'PII or commercial contract detail table in tool result (value never recorded)',
+        detail: 'PII or structured sensitive detail table in tool result (value never recorded)',
       })
     }
   }
@@ -1294,6 +1643,12 @@ export function scanToolResult(
     injectionIds.push(rule.id)
     if (injectionSeverity === undefined || SEVERITY_RANK[rule.severity] > SEVERITY_RANK[injectionSeverity]) {
       injectionSeverity = rule.severity
+    }
+  }
+  for (const table of tablesByCategory('injection_marker')) {
+    injectionIds.push(table.name)
+    if (injectionSeverity === undefined || SEVERITY_RANK[table.severity] > SEVERITY_RANK[injectionSeverity]) {
+      injectionSeverity = table.severity
     }
   }
   if (injectionIds.length > 0) {

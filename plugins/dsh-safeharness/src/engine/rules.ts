@@ -36,8 +36,10 @@ import { PYTHON_ONLY_REGEX_PATTERNS, RuleLoadError } from './types.js'
 import type {
   CompiledChainRule,
   CompiledRule,
+  CompiledStructuredTableRule,
   RawChainRule,
   RawRule,
+  RawStructuredTableRule,
   RuleSet,
   Severity,
 } from './types.js'
@@ -96,10 +98,11 @@ export const NESTED_QUANTIFIER = /\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\})(?:[^()\\]|
 /** A rule source level, lowest precedence first. */
 type RuleLevel = 'packaged' | 'dir' | 'inline'
 
-/** Rules and chains collected from one precedence level (or one file batch). */
+/** Rules, chains and structured-table rules collected from one precedence level. */
 interface RuleBatch {
   readonly rules: RawRule[]
   readonly chains: RawChainRule[]
+  readonly structuredTables: RawStructuredTableRule[]
 }
 
 /** Options for {@link loadRuleSet}. */
@@ -172,6 +175,11 @@ function assembleRuleSet(
 
   const rawRules = mergeByName([packaged.rules, local.rules, inline.rules])
   const rawChains = mergeByName([packaged.chains, local.chains, inline.chains])
+  const rawStructuredTables = mergeByName([
+    packaged.structuredTables,
+    local.structuredTables,
+    inline.structuredTables,
+  ])
   if (rawRules.length === 0) {
     problems.push('no deny rules were loaded: refusing to load an inert rule set')
   }
@@ -179,13 +187,15 @@ function assembleRuleSet(
 
   const rules = rawRules.map(compileRule)
   const chains = rawChains.map(compileChain)
+  const structuredTables = rawStructuredTables.map(compileStructuredTableRule)
   return {
-    hash: canonicalRulesetHash(rawRules, rawChains),
+    hash: canonicalRulesetHash(rawRules, rawChains, rawStructuredTables),
     rules,
     chains,
+    ...(structuredTables.length > 0 ? { structuredTables } : {}),
     ruleCount: rules.length,
     chainCount: chains.length,
-    sources: collectSources(rawRules, rawChains),
+    sources: collectSources(rawRules, rawChains, rawStructuredTables),
     loadedAt: Date.now(),
   }
 }
@@ -248,7 +258,7 @@ export function validateRuleCandidate(opts: RuleCandidateOptions): RuleCandidate
   const local = extraDir === ''
     ? emptyBatch()
     : collectFromDirectory(extraDir, 'dir', problems, opts.filename)
-  const contributedBefore = local.rules.length + local.chains.length
+  const contributedBefore = local.rules.length + local.chains.length + local.structuredTables.length
   let documents: unknown[] = []
   try {
     documents = parseYamlDocuments(opts.yaml, origin)
@@ -257,8 +267,11 @@ export function validateRuleCandidate(opts: RuleCandidateOptions): RuleCandidate
     problems.push(errorMessage(cause))
   }
   for (const document of documents) collectDocument(document, origin, local, problems)
-  if (problems.length === 0 && local.rules.length + local.chains.length === contributedBefore) {
-    problems.push(`${origin}: contains no rules or chain rules`)
+  if (
+    problems.length === 0
+    && local.rules.length + local.chains.length + local.structuredTables.length === contributedBefore
+  ) {
+    problems.push(`${origin}: contains no rules or chain rules (or structured table rules)`)
   }
   const inline = opts.inline === undefined ? emptyBatch() : collectFromInline(opts.inline, problems)
   try {
@@ -341,6 +354,44 @@ export function compileChain(raw: RawChainRule): CompiledChainRule {
 }
 
 /**
+ * Compile one validated structured-table rule (1.27.0).
+ *
+ * @throws RuleLoadError when any pattern or field is invalid.
+ */
+export function compileStructuredTableRule(raw: RawStructuredTableRule): CompiledStructuredTableRule {
+  const label = `structured_table '${raw.name}'`
+  const problems: string[] = []
+  if (raw.headerPatterns.length === 0) {
+    problems.push(`${label}: 'header_patterns' must contain at least one pattern`)
+  }
+  if (raw.rowPatterns.length === 0) {
+    problems.push(`${label}: 'row_patterns' must contain at least one pattern`)
+  }
+  if (!isSeverity(raw.severity)) problems.push(`${label}: invalid severity '${raw.severity}'`)
+  const headerRegexes: RegExp[] = []
+  raw.headerPatterns.forEach((src, i) => {
+    const compiled = checkRegex(src, `${label} header_patterns[${i}]`, problems)
+    if (compiled !== undefined) headerRegexes.push(compiled)
+  })
+  const rowRegexes: RegExp[] = []
+  raw.rowPatterns.forEach((src, i) => {
+    const compiled = checkRegex(src, `${label} row_patterns[${i}]`, problems)
+    if (compiled !== undefined) rowRegexes.push(compiled)
+  })
+  if (problems.length > 0) throw new RuleLoadError(problems)
+  return {
+    name: raw.name,
+    headerSources: [...raw.headerPatterns],
+    headerRegexes,
+    rowSources: [...raw.rowPatterns],
+    rowRegexes,
+    severity: raw.severity,
+    category: raw.category,
+    reason: raw.reason,
+  }
+}
+
+/**
  * Stable identity of a rule set: sha256 over the canonical JSON of the raw specs.
  *
  * `origin` (a filesystem path) and `loadedAt` are excluded, so the hash is identical
@@ -349,35 +400,46 @@ export function compileChain(raw: RawChainRule): CompiledChainRule {
  *
  * @param rawRules - the effective (post-override) deny rules.
  * @param rawChains - the effective (post-override) chain rules.
+ * @param rawStructuredTables - optional structured-table rules (folded into the hash only when present).
  */
 export function canonicalRulesetHash(
   rawRules: readonly RawRule[],
   rawChains: readonly RawChainRule[],
+  rawStructuredTables: readonly RawStructuredTableRule[] = [],
 ): string {
-  return sha256Hex(
-    canonicalJson({
-      format: HASH_FORMAT,
-      rules: rawRules.map((raw) => ({
-        action: raw.action,
-        category: raw.category,
-        name: raw.name,
-        pattern: raw.pattern,
-        reason: raw.reason,
-        severity: raw.severity,
-      })),
-      chains: rawChains.map((raw) => ({
-        category: raw.category,
-        first: raw.first,
-        firstTags: [...raw.firstTags],
-        maxGap: raw.maxGap,
-        name: raw.name,
-        reason: raw.reason,
-        severity: raw.severity,
-        then: raw.then,
-        thenTags: [...raw.thenTags],
-      })),
-    }),
-  )
+  const payload: Record<string, unknown> = {
+    format: HASH_FORMAT,
+    rules: rawRules.map((raw) => ({
+      action: raw.action,
+      category: raw.category,
+      name: raw.name,
+      pattern: raw.pattern,
+      reason: raw.reason,
+      severity: raw.severity,
+    })),
+    chains: rawChains.map((raw) => ({
+      category: raw.category,
+      first: raw.first,
+      firstTags: [...raw.firstTags],
+      maxGap: raw.maxGap,
+      name: raw.name,
+      reason: raw.reason,
+      severity: raw.severity,
+      then: raw.then,
+      thenTags: [...raw.thenTags],
+    })),
+  }
+  if (rawStructuredTables.length > 0) {
+    payload['structuredTables'] = rawStructuredTables.map((raw) => ({
+      category: raw.category,
+      headerPatterns: [...raw.headerPatterns],
+      name: raw.name,
+      reason: raw.reason,
+      rowPatterns: [...raw.rowPatterns],
+      severity: raw.severity,
+    }))
+  }
+  return sha256Hex(canonicalJson(payload))
 }
 
 // ---------------------------------------------------------------------------
@@ -385,7 +447,7 @@ export function canonicalRulesetHash(
 // ---------------------------------------------------------------------------
 
 function emptyBatch(): RuleBatch {
-  return { rules: [], chains: [] }
+  return { rules: [], chains: [], structuredTables: [] }
 }
 
 /**
@@ -485,7 +547,8 @@ function collectDocument(
   const record = document as Record<string, unknown>
   const hasRules = Object.prototype.hasOwnProperty.call(record, 'rules')
   const hasChains = Object.prototype.hasOwnProperty.call(record, 'chain_rules')
-  if (!hasRules && !hasChains) {
+  const hasTables = Object.prototype.hasOwnProperty.call(record, 'structured_tables')
+  if (!hasRules && !hasChains && !hasTables) {
     collectRuleItem(record, origin, origin, batch, problems)
     return
   }
@@ -506,6 +569,16 @@ function collectDocument(
     } else {
       chains.forEach((item, index) => {
         collectChainItem(item, origin, `${origin}: chain_rules[${index}]`, batch, problems)
+      })
+    }
+  }
+  if (hasTables) {
+    const tables = record['structured_tables']
+    if (!Array.isArray(tables)) {
+      problems.push(`${origin}: 'structured_tables' must be a list of structured table rule mappings`)
+    } else {
+      tables.forEach((item, index) => {
+        collectStructuredTableItem(item, origin, `${origin}: structured_tables[${index}]`, batch, problems)
       })
     }
   }
@@ -559,6 +632,83 @@ function collectChainItem(
   }
   const chain = buildChain(record, origin, label, problems)
   if (chain !== undefined) batch.chains.push(chain)
+}
+
+/** Validate one structured-table mapping; push it only when it produced no problems at all. */
+function collectStructuredTableItem(
+  item: unknown,
+  origin: string,
+  label: string,
+  batch: RuleBatch,
+  problems: string[],
+): void {
+  const record = asRecord(item)
+  if (record === undefined) {
+    problems.push(`${label}: expected a structured table rule mapping, found ${describeValue(item)}`)
+    return
+  }
+  const tableRule = buildStructuredTable(record, origin, label, problems)
+  if (tableRule !== undefined) batch.structuredTables.push(tableRule)
+}
+
+const TABLE_RULE_CATEGORIES = ['pii', 'credential_leak', 'injection_marker'] as const
+
+function buildStructuredTable(
+  record: Record<string, unknown>,
+  origin: string,
+  label: string,
+  problems: string[],
+): RawStructuredTableRule | undefined {
+  const problemCount = problems.length
+  const name = readName(record, label, problems)
+  const tagged = name === undefined ? label : `${label} ('${name}')`
+  const headerPatterns = readPatternList(record, 'header_patterns', tagged, problems)
+  const rowPatterns = readPatternList(record, 'row_patterns', tagged, problems)
+  const severity = readSeverity(record, tagged, problems, 'high')
+  const rawCategory = readOptionalString(record, 'category', tagged, problems, 'pii')
+  let category: 'pii' | 'credential_leak' | 'injection_marker' = 'pii'
+  if ((TABLE_RULE_CATEGORIES as readonly string[]).includes(rawCategory)) {
+    category = rawCategory as 'pii' | 'credential_leak' | 'injection_marker'
+  } else {
+    problems.push(`${tagged}: 'category' must be one of ${TABLE_RULE_CATEGORIES.join(', ')}`)
+  }
+  const reason = readOptionalString(record, 'reason', tagged, problems, '')
+  if (name === undefined || problems.length !== problemCount) return undefined
+  return {
+    name,
+    headerPatterns,
+    rowPatterns,
+    severity,
+    category,
+    reason,
+    origin,
+  }
+}
+
+function readPatternList(
+  record: Record<string, unknown>,
+  key: 'header_patterns' | 'row_patterns',
+  label: string,
+  problems: string[],
+): string[] {
+  const raw = record[key]
+  if (!Array.isArray(raw) || raw.length === 0) {
+    problems.push(`${label}: '${key}' must be a non-empty list of regex strings`)
+    return []
+  }
+  if (raw.length > 8) {
+    problems.push(`${label}: '${key}' has ${raw.length} patterns; at most 8 are supported`)
+  }
+  const out: string[] = []
+  raw.forEach((item, index) => {
+    if (typeof item !== 'string' || item.trim() === '') {
+      problems.push(`${label}: '${key}[${index}]' must be a non-empty regex string`)
+      return
+    }
+    if (checkRegex(item, `${label} '${key}[${index}]'`, problems) === undefined) return
+    out.push(item)
+  })
+  return out
 }
 
 // ---------------------------------------------------------------------------
@@ -865,7 +1015,7 @@ function isSeverity(value: string): value is Severity {
   return false
 }
 
-/** Duplicate names inside one level are an error; rules and chains are separate namespaces. */
+/** Duplicate names inside one level are an error; rules, chains and structured tables are separate namespaces. */
 function reportDuplicateNames(batch: RuleBatch, level: string, problems: string[]): void {
   reportDuplicates(
     batch.rules.map((rule) => rule.name),
@@ -875,6 +1025,11 @@ function reportDuplicateNames(batch: RuleBatch, level: string, problems: string[
   reportDuplicates(
     batch.chains.map((chain) => chain.name),
     `${level}: duplicate chain name`,
+    problems,
+  )
+  reportDuplicates(
+    batch.structuredTables.map((table) => table.name),
+    `${level}: duplicate structured_table name`,
     problems,
   )
 }
@@ -913,6 +1068,7 @@ function mergeByName<T extends { readonly name: string }>(
 function collectSources(
   rules: readonly RawRule[],
   chains: readonly RawChainRule[],
+  structuredTables: readonly RawStructuredTableRule[] = [],
 ): string[] {
   const sources: string[] = []
   const seen = new Set<string>()
@@ -923,6 +1079,7 @@ function collectSources(
   }
   for (const rule of rules) add(rule.origin)
   for (const chain of chains) add(chain.origin)
+  for (const table of structuredTables) add(table.origin)
   return sources
 }
 

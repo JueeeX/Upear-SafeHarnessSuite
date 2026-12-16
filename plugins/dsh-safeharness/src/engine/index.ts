@@ -65,20 +65,22 @@ export interface Engine extends SecurityEngine {
    * settings write must take effect without a restart.
    */
   reconfigure?(next: ResolvedConfig): void
+  /** Optional runtime-resolved protected directories (audit/rules/packs; 1.27.0). */
+  setProtectedPaths?(paths: readonly string[]): void
+  /** Current runtime-resolved protected directories (1.27.0). */
+  readonly protectedPaths?: readonly string[]
 }
 
-/**
- * Build the engine over one compiled rule set.
- *
- * @param ruleset - compiled deny rules and chain rules.
- * @param config - resolved config; the engine consults only the fields that shape
- *   detection (`tools.*`, `results.*`, `input.maxChars`). Modes are the hooks' business.
- */
-export function createEngine(ruleset: RuleSet, config: ResolvedConfig): Engine {
+export function createEngine(
+  ruleset: RuleSet,
+  config: ResolvedConfig,
+  options?: { readonly protectedPaths?: readonly string[] },
+): Engine {
   let current = ruleset
   // Mutable so a settings hot-reload can move `input.maxChars` and the tool/result
   // thresholds without recreating the engine (the old capture made them stale).
   let currentConfig = config
+  let currentProtectedPaths: readonly string[] = options?.protectedPaths ? [...options.protectedPaths] : []
 
   const engine: Engine = {
     get ruleset(): RuleSet {
@@ -86,6 +88,9 @@ export function createEngine(ruleset: RuleSet, config: ResolvedConfig): Engine {
     },
     get config(): ResolvedConfig {
       return currentConfig
+    },
+    get protectedPaths(): readonly string[] {
+      return currentProtectedPaths
     },
     get rulesetHash(): string {
       return current.hash
@@ -103,7 +108,9 @@ export function createEngine(ruleset: RuleSet, config: ResolvedConfig): Engine {
     },
 
     evaluateTool(view: ToolView, session: SessionView): Decision {
-      return evaluateToolCall(current, currentConfig.tools, view, session)
+      return evaluateToolCall(current, currentConfig.tools, view, session, {
+        protectedPaths: currentProtectedPaths,
+      })
     },
 
     evaluateToolResult(view: ToolResultView): readonly ResultFinding[] {
@@ -156,6 +163,10 @@ export function createEngine(ruleset: RuleSet, config: ResolvedConfig): Engine {
 
     reconfigure(next: ResolvedConfig): void {
       currentConfig = next
+    },
+
+    setProtectedPaths(paths: readonly string[]): void {
+      currentProtectedPaths = [...paths]
     },
   }
   return engine

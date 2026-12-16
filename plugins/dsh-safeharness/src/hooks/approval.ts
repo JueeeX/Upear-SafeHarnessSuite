@@ -25,7 +25,7 @@ import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { Runtime } from '../runtime.js'
 import { matchNamePattern, resolveTags } from '../engine/tool.js'
 import { sessionCreatedAtOf, sessionTitleOf, sessionWorkspaceOf } from './context.js'
-import { observeSessionSandbox } from './sandbox.js'
+import { observeSessionApproval, observeSessionSandbox } from './sandbox.js'
 
 /** Maximum remembered grants across all sessions (LRU-ish, insertion order). */
 export const MAX_GRANTS = 512
@@ -79,6 +79,7 @@ export function installApprovalHook(ctx: Context, root: Runtime): boolean {
       // sandbox mode is part of the deployment picture posture must report.
       try {
         observeSessionSandbox(runtime, ctx, (request?.agent as { session?: unknown } | undefined)?.session)
+        observeSessionApproval(runtime, ctx, (request?.agent as { session?: unknown } | undefined)?.session)
       } catch (error) {
         runtime.internalError('approval:sandbox', error)
       }

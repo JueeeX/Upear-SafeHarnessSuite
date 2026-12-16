@@ -106,7 +106,7 @@ describe('M4: published package shape', () => {
 
   it('keeps the coarse dsh compatibility gate', () => {
     const engines = manifest()['engines'] as Record<string, string>
-    expect(engines['dsh']).toBe('>=0.2.2-rc.1 <0.3.0')
+    expect(engines['dsh']).toBe('>=0.2.2-rc.1 <0.4.0')
     expect(engines['node']).toBe('>=24')
   })
 

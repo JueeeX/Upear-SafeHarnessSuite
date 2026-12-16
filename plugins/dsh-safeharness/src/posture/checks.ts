@@ -7,6 +7,7 @@
 import type { ResolvedConfig } from '../config.js'
 import type { PostureEnv, PostureFinding, PostureSeverity } from '../engine/types.js'
 import { SANDBOX_MODES, widestSandboxMode } from '../engine/types.js'
+import { matchNamePattern } from '../engine/tool.js'
 
 /** Every posture code this version can emit; `posture.failOn` matches these. */
 export const POSTURE_CODES = [
@@ -21,6 +22,7 @@ export const POSTURE_CODES = [
   'plugin_version_mismatch',
   'engine_sidecar_unavailable',
   'arg_schema_invalid',
+  'third_party_plugins',
 ] as const
 
 /** One known posture code. */
@@ -275,6 +277,31 @@ export function runPostureChecks(config: ResolvedConfig, env: PostureEnv): Postu
     ))
   } else {
     findings.push(finding('arg_schema_invalid', 'OK', 'every declared argument schema compiled'))
+  }
+
+  // --- third-party plugins (same-process Node boundary visibility; 1.27.0) -----
+  if (env.thirdPartyPlugins === undefined) {
+    findings.push(finding(
+      'third_party_plugins',
+      'SKIP',
+      'loader entries not readable; third-party plugin inventory unknown',
+    ))
+  } else {
+    const allowed = config.posture.allowedPlugins ?? []
+    const unapproved = env.thirdPartyPlugins.filter(
+      (plugin) => allowed.length === 0 || !matchNamePattern(plugin, allowed),
+    )
+    if (unapproved.length > 0) {
+      const sample = unapproved.slice(0, 8).join(', ')
+      const suffix = unapproved.length > 8 ? ` (+${unapproved.length - 8} more)` : ''
+      findings.push(finding(
+        'third_party_plugins',
+        'WARN',
+        `${unapproved.length} unapproved third-party plugin(s) share this Node process (direct Node/fetch APIs bypass DSH hooks): ${sample}${suffix}`,
+      ))
+    } else {
+      findings.push(finding('third_party_plugins', 'OK', 'no unapproved third-party plugins enabled'))
+    }
   }
 
   return findings

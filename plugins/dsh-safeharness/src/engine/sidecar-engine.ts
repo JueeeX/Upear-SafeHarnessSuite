@@ -126,6 +126,15 @@ export class SidecarEngine implements Engine {
     return this.builtin.config
   }
 
+  /** Runtime-resolved protected directories (delegated; 1.27.0). */
+  get protectedPaths(): readonly string[] | undefined {
+    return this.builtin.protectedPaths
+  }
+
+  setProtectedPaths(paths: readonly string[]): void {
+    this.builtin.setProtectedPaths?.(paths)
+  }
+
   get rulesetHash(): string {
     return this.builtin.rulesetHash
   }

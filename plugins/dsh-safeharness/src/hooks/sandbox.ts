@@ -134,3 +134,99 @@ export function observeSandbox(ctx: Context, runtime: Runtime): PostureEnv['sand
     census: sessions.census,
   }
 }
+
+// ---------------------------------------------------------------------------
+// Per-session approval-policy observation (1.27.0)
+// ---------------------------------------------------------------------------
+
+/** Structural slice of `@deepseek-ai/dsh-user-approval` (optional host service). */
+interface ApprovalServiceLike {
+  readonly config?: { readonly policy?: unknown }
+  effectivePolicy?(session?: unknown): unknown
+  overrideOf?(session?: unknown): unknown
+}
+
+/** Structural slice of `@deepseek-ai/dsh-permission-presets` (optional host service). */
+interface PermissionPresetsLike {
+  readonly defaultPreset?: unknown
+  resolve?(name?: unknown): { readonly approvalPolicy?: unknown } | undefined
+}
+
+/** Narrow an untrusted value to a valid DSH approval policy (`ask` | `never`). */
+export function asApprovalPolicy(value: unknown): 'ask' | 'never' | undefined {
+  return value === 'ask' || value === 'never' ? value : undefined
+}
+
+/** Read the deployment-level default approval policy when exposed by host services. */
+export function resolveDefaultApprovalPolicy(ctx: Context): 'ask' | 'never' | undefined {
+  const approval = ctx.get('approval') as ApprovalServiceLike | undefined
+  if (approval !== undefined) {
+    try {
+      const fromConfig = asApprovalPolicy(approval.config?.policy)
+      if (fromConfig !== undefined) return fromConfig
+    } catch {
+      // Fall through to permissionPresets probe.
+    }
+  }
+  const presets = ctx.get('permissionPresets') as PermissionPresetsLike | undefined
+  if (presets !== undefined && typeof presets.resolve === 'function') {
+    try {
+      const defaultName = typeof presets.defaultPreset === 'string' ? presets.defaultPreset : undefined
+      const resolved = defaultName !== undefined ? presets.resolve(defaultName) : presets.resolve()
+      const fromPreset = asApprovalPolicy(resolved?.approvalPolicy)
+      if (fromPreset !== undefined) return fromPreset
+    } catch {
+      // Unknown policy stays undefined (SKIP).
+    }
+  }
+  return undefined
+}
+
+/** Resolve and record one session's approval policy the first time it is seen (1.27.0). */
+export function observeSessionApproval(runtime: Runtime, ctx: Context, session: unknown): void {
+  const sessionId = sessionIdOfLike(session)
+  if (sessionId === undefined) return
+  if (runtime.state.hasApprovalProbe(sessionId)) return
+  const approval = ctx.get('approval') as ApprovalServiceLike | undefined
+  let policy: 'ask' | 'never' | undefined
+  if (approval !== undefined) {
+    try {
+      if (typeof approval.effectivePolicy === 'function') {
+        policy = asApprovalPolicy(approval.effectivePolicy(session))
+      } else if (typeof approval.overrideOf === 'function') {
+        policy = asApprovalPolicy(approval.overrideOf(session)) ?? asApprovalPolicy(approval.config?.policy)
+      } else {
+        policy = asApprovalPolicy(approval.config?.policy)
+      }
+    } catch {
+      policy = undefined
+    }
+  }
+  if (policy === undefined) policy = resolveDefaultApprovalPolicy(ctx)
+  runtime.state.recordApprovalPolicy(sessionId, policy)
+}
+
+/** Apply an `approval/policy` session event directly so posture tracks live switches (1.27.0). */
+export function recordApprovalSwitch(
+  runtime: Runtime,
+  session: unknown,
+  event: { type?: unknown; data?: unknown },
+): void {
+  if (event.type !== 'approval/policy') return
+  const sessionId = sessionIdOfLike(session)
+  if (sessionId === undefined) return
+  const policy = asApprovalPolicy((event.data as { policy?: unknown } | undefined)?.policy)
+  if (policy !== undefined) runtime.state.recordApprovalPolicy(sessionId, policy)
+}
+
+/**
+ * Weakest-link approval policy across the deployment default and every observed
+ * session (1.27.0): `'never'` anywhere outranks `'ask'`; `undefined` keeps SKIP.
+ */
+export function observeApprovalPolicy(ctx: Context, runtime: Runtime): 'ask' | 'never' | undefined {
+  const defaultPolicy = resolveDefaultApprovalPolicy(ctx)
+  const sessionPolicy = runtime.state.approvalSummary().policy
+  if (defaultPolicy === 'never' || sessionPolicy === 'never') return 'never'
+  if (defaultPolicy === 'ask' || sessionPolicy === 'ask') return 'ask'
+  return undefined
+}

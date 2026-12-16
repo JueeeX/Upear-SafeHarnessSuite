@@ -49,6 +49,7 @@ describe('sensitive-path: each class', () => {
     ['cloud', '/home/u/.aws/credentials', 'cloud_credential'],
     ['kube', '/home/u/.kube/config', 'cloud_credential'],
     ['secret word', '/opt/app/password.txt', 'secret_file'],
+    ['self protection', '/home/u/.dsh/profiles/desktop/cordis.patch.yml', 'self_protection'],
   ]
   for (const [label, path, expected] of cases) {
     it(`classifies ${label}`, () => {
@@ -66,6 +67,7 @@ describe('sensitive-path: each class', () => {
       '/a/.aws/credentials',
       '/a/secrets.yaml',
       '/a/store.kdbx',
+      '/a/.dsh/safeharness/audit/ledger.ndjson',
     ]) for (const name of classifySensitivePath(path)) seen.add(name)
     expect([...seen].sort()).toEqual([...SENSITIVE_PATH_CLASSES].sort())
   })

@@ -3,7 +3,6 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Runtime } from '../runtime.js'
-import { BudgetGuard } from '../budget.js'
 import { hashValue } from '../util/hash.js'
 import { createLedger } from '../audit/ledger.js'
 import type { Ledger, AuditKind, AuditFields } from '../audit/types.js'
@@ -31,17 +30,22 @@ import {
 /** Demo capability adapter. Replace with a host-authenticated principal at the service boundary. */
 export const demoIdentity: IdentityProvider = { canManage: () => true, canUseSession: () => true }
 type Compiled = ReturnType<typeof compose>
-type HostAgent = { ctx?: unknown; session?: { id?: string; header?: { agentPreset?: string } } }
+type HostAgent = {
+  ctx?: unknown
+  session?: { id?: string; header?: { agentPreset?: string; parentSession?: string } }
+}
 type HostServices = {
-  agents?: { get(id: string): HostAgent | undefined }
+  agents?: { get(id: string): HostAgent | undefined; currentInitiator?(): HostAgent | undefined }
+  sessions?: { get?(id: string): { header?: { agentPreset?: string; parentSession?: string } } | undefined }
   agentPresets?: {
     defaultId?: string
     presetForSession?(session: unknown): string | null
     composedPreset?(ctx: unknown): string | undefined
+    standingKeyFor?(id: string): unknown
     list?(): Promise<{ id: string }[]>
   }
-  approval?: { overrideOf?(session: unknown): string | undefined }
-  tools?: { getAll?(): unknown }
+  approval?: { overrideOf?(session: unknown): string | undefined; effectivePolicy?(session: unknown): string | undefined }
+  tools?: { definitions?(scope?: unknown): unknown; schemas?(scope?: unknown): unknown; getAll?(): unknown }
 }
 const initial = (): PackState => ({
   schemaVersion: 1,
@@ -86,7 +90,7 @@ function validateState(s: PackState) {
   strings(s.bindings.scenes, '场景')
   check(s.bindings.base === '' || typeof s.bindings.base === 'string', '基础包无效')
   for (const [preset, id] of Object.entries(s.bindings.agents)) {
-    identifier(preset)
+    if (preset !== '*') identifier(preset)
     identifier(id)
   }
   const ids = new Set(s.published.map((r) => r.pack.id))
@@ -120,7 +124,7 @@ export class PackManager {
   private state = initial()
   private readonly file: string
   private readonly host: HostServices
-  private readonly seen = new Map<string, { preset: string; approval: string }>()
+  private readonly seen = new Map<string, { preset: string; approval: string; parentSession: string }>()
   private readonly turns = new Map<string, { turn: number; runtime: Runtime }>()
   private readonly cache = new Map<string, Compiled>()
   private readonly mirrors = new Map<string, Ledger>()
@@ -144,6 +148,9 @@ export class PackManager {
     this.host = {
       get agents() {
         return get('agents')
+      },
+      get sessions() {
+        return get('sessions')
       },
       get agentPresets() {
         return get('agentPresets')
@@ -177,7 +184,8 @@ export class PackManager {
   private facts(id: string, supplied?: unknown) {
     let agent = supplied as HostAgent | undefined
     let preset = '',
-      approval = ''
+      approval = '',
+      parentSession = ''
     try {
       agent ??= this.host.agents?.get(id)
     } catch {
@@ -195,33 +203,113 @@ export class PackManager {
         /* older registry */
       }
       preset ||= agent.session.header?.agentPreset ?? ''
+      parentSession = typeof agent.session.header?.parentSession === 'string'
+        ? agent.session.header.parentSession
+        : ''
       try {
-        approval = this.host.approval?.overrideOf?.(agent.session) ?? ''
+        approval = this.host.approval?.effectivePolicy?.(agent.session)
+          ?? this.host.approval?.overrideOf?.(agent.session)
+          ?? ''
       } catch {
         /* unknown */
       }
       if (this.seen.size >= 1024) this.seen.delete(this.seen.keys().next().value!)
-      this.seen.set(id, { preset, approval })
+      this.seen.set(id, { preset, approval, parentSession })
+    } else if (id) {
+      try {
+        const header = this.host.sessions?.get?.(id)?.header
+        if (header) {
+          preset = typeof header.agentPreset === 'string' ? header.agentPreset : ''
+          parentSession = typeof header.parentSession === 'string' ? header.parentSession : ''
+        }
+      } catch {
+        /* optional */
+      }
     }
-    return this.seen.get(id) ?? { preset, approval }
+    return this.seen.get(id) ?? { preset, approval, parentSession }
   }
-  private layers(s: PackState, preset: string, personal: SessionOverride) {
-    if (personal.scene) check(s.bindings.scenes.includes(personal.scene), '场景授权已撤销，请重新选择')
-    // A pack may serve multiple roles. Apply it once, at its highest route priority.
-    const ids = union([personal.scene, s.bindings.agents[preset] ?? '', s.bindings.base].filter(Boolean)).reverse()
+
+  /**
+   * Monotonically merge a session's own personal override with every ancestor
+   * session's override (`parentSession` chain from `dsh-subagent`, 1.27.0).
+   * A subagent spawned from a tightened parent session cannot escape the parent's
+   * scene pack, denied/asked tools, or tighter token cap.
+   */
+  private effectivePersonal(id: string): { readonly override: SessionOverride; readonly extraScenes: readonly string[] } {
+    if (!id) return { override: emptyOverride(), extraScenes: [] }
+    const chain: SessionOverride[] = []
+    const visited = new Set<string>()
+    let cur: string | undefined = id
+    for (let depth = 0; cur && depth < 16; depth += 1) {
+      if (visited.has(cur)) break
+      visited.add(cur)
+      const entry = this.state.sessions[cur]
+      if (entry) chain.push(entry)
+      const known = this.seen.get(cur)
+      let parent = known?.parentSession ?? ''
+      if (!parent) {
+        try {
+          const header = this.host.agents?.get(cur)?.session?.header ?? this.host.sessions?.get?.(cur)?.header
+          if (typeof header?.parentSession === 'string') parent = header.parentSession
+        } catch {
+          /* optional */
+        }
+      }
+      cur = parent || undefined
+    }
+    if (chain.length === 0) return { override: emptyOverride(), extraScenes: [] }
+    if (chain.length === 1) {
+      const only = chain[0]!
+      return { override: only, extraScenes: only.scene ? [only.scene] : [] }
+    }
+    // Rootmost ancestor first, child last (child's own scene keeps highest route priority).
+    const ordered = [...chain].reverse()
+    const scenes = union(ordered.map((o) => o.scene).filter(Boolean))
+    const limits = ordered.map((o) => o.maxTokens).filter((n) => n > 0)
+    const override: SessionOverride = {
+      scene: scenes.at(-1) ?? '',
+      denyTools: union(...ordered.map((o) => o.denyTools)),
+      askTools: union(...ordered.map((o) => o.askTools)),
+      maxTokens: limits.length > 0 ? Math.min(...limits) : 0,
+    }
+    return { override, extraScenes: scenes }
+  }
+
+  /** Synchronous in-memory check whether `id` or any known ancestor has a session override. */
+  private hasSessionOrAncestorOverride(id: string): boolean {
+    let cur: string | undefined = id
+    const visited = new Set<string>()
+    for (let depth = 0; cur && depth < 16; depth += 1) {
+      if (visited.has(cur)) break
+      visited.add(cur)
+      if (this.state.sessions[cur]) return true
+      cur = this.seen.get(cur)?.parentSession || undefined
+    }
+    return false
+  }
+
+  private layers(s: PackState, preset: string, personal: SessionOverride, extraScenes: readonly string[] = []) {
+    const scenes = union(extraScenes, personal.scene ? [personal.scene] : [])
+    for (const scene of scenes) {
+      check(s.bindings.scenes.includes(scene), '场景授权已撤销，请重新选择')
+    }
+    const agentPack = s.bindings.agents[preset] ?? s.bindings.agents['*'] ?? ''
+    // A pack may serve multiple roles. Apply it once, at its highest route priority
+    // (base < agent < ancestor scenes < child scene).
+    const ids = union([...[...scenes].reverse(), agentPack, s.bindings.base].filter(Boolean)).reverse()
     return ids.map((id) => {
       const r = s.published.find((v) => v.pack.id === id)
       check(r, '已绑定的规则包缺失')
       return r
     })
   }
-  private compile(preset: string, personal: SessionOverride) {
-    const layers = this.layers(this.state, preset, personal)
+  private compile(preset: string, personal: SessionOverride, extraScenes: readonly string[] = []) {
+    const layers = this.layers(this.state, preset, personal, extraScenes)
     if (this.config !== this.root.config) {
       this.cache.clear()
       this.config = this.root.config
     }
-    const key = hashValue([this.root.engine.rulesetHash, layers.map((r) => r.hash), personal])
+    const key = hashValue([this.root.engine.rulesetHash, layers.map((r) => r.hash), personal, extraScenes])
     let result = this.cache.get(key)
     if (!result) {
       result = compose(this.root, this.state, layers, personal)
@@ -237,16 +325,21 @@ export class PackManager {
     if (current && current.turn === turn) return current.runtime
     const { preset } = this.facts(key, agent)
     const s = this.state
-    if (!this.failure && !s.bindings.base && !Object.keys(s.bindings.agents).length && !s.sessions[key]) {
+    const inherited = this.effectivePersonal(key)
+    const hasPersonal = inherited.extraScenes.length > 0
+      || inherited.override.denyTools.length > 0
+      || inherited.override.askTools.length > 0
+      || inherited.override.maxTokens > 0
+    if (!this.failure && !s.bindings.base && !Object.keys(s.bindings.agents).length && !hasPersonal) {
       if (turn !== -1) this.turns.set(key, { turn, runtime: this.root })
       return this.root
     }
     let runtime: Runtime
     try {
       check(!this.failure, this.failure)
-      check(preset || !Object.keys(s.bindings.agents).length, '无法识别智能体预设')
-      const personal = s.sessions[key] ?? emptyOverride()
-      runtime = this.scoped(this.compile(preset, personal))
+      const hasWildcard = Object.hasOwn(s.bindings.agents, '*')
+      check(preset || !Object.keys(s.bindings.agents).length || hasWildcard, '无法识别智能体预设')
+      runtime = this.scoped(this.compile(preset, inherited.override, inherited.extraScenes))
     } catch (e) {
       runtime = {
         ...this.root,
@@ -264,6 +357,45 @@ export class PackManager {
     this.turns.set(key, { turn, runtime })
     return runtime
   }
+  /**
+   * Resolve policy for a sessionless auxiliary `ctx.llm.stream()` call from
+   * another plugin (1.27.0): applies `bindings.base` (and wildcard `agents['*']`
+   * when configured) without failing closed on a missing agent preset.
+   */
+  forAuxiliaryLlm(): Runtime {
+    const s = this.state
+    if (this.failure) {
+      return {
+        ...this.root,
+        policy: {
+          hash: '',
+          packs: [],
+          models: [],
+          mandatoryAsk: [],
+          auditTargets: [],
+          enforceBudget: false,
+          error: this.failure,
+        },
+      }
+    }
+    if (!s.bindings.base && !Object.hasOwn(s.bindings.agents, '*')) return this.root
+    try {
+      return this.scoped(this.compile('*', emptyOverride()))
+    } catch (e) {
+      return {
+        ...this.root,
+        policy: {
+          hash: '',
+          packs: [],
+          models: [],
+          mandatoryAsk: [],
+          auditTargets: [],
+          enforceBudget: false,
+          error: e instanceof PackError ? e.message : '策略不可用',
+        },
+      }
+    }
+  }
   replay() {
     let preset = ''
     try {
@@ -272,8 +404,9 @@ export class PackManager {
       /* optional on older hosts */
     }
     check(!this.failure, this.failure)
-    check(preset || !Object.keys(this.state.bindings.agents).length, '回放需要可识别的默认智能体')
-    if (!this.state.bindings.base && !this.state.bindings.agents[preset]) return this.root
+    const hasWildcard = Object.hasOwn(this.state.bindings.agents, '*')
+    check(preset || !Object.keys(this.state.bindings.agents).length || hasWildcard, '回放需要可识别的默认智能体')
+    if (!this.state.bindings.base && !this.state.bindings.agents[preset] && !hasWildcard) return this.root
     return this.scoped(this.compile(preset, emptyOverride()))
   }
   forDraft(id: string) {
@@ -281,8 +414,10 @@ export class PackManager {
     check(this.identity.canManage() && this.identity.canUseSession(id), '无权使用此会话')
     check(!this.failure, this.failure)
     const { preset } = this.facts(id)
-    check(preset || !Object.keys(this.state.bindings.agents).length, '无法识别会话预设')
-    return this.scoped(this.compile(preset, this.state.sessions[id] ?? emptyOverride()))
+    const hasWildcard = Object.hasOwn(this.state.bindings.agents, '*')
+    check(preset || !Object.keys(this.state.bindings.agents).length || hasWildcard, '无法识别会话预设')
+    const inherited = this.effectivePersonal(id)
+    return this.scoped(this.compile(preset, inherited.override, inherited.extraScenes))
   }
   guard(id?: string) {
     const value = this.turns.get(id ?? '')?.runtime
@@ -292,7 +427,7 @@ export class PackManager {
       this.failure ||
       this.state.bindings.base ||
       Object.keys(this.state.bindings.agents).length ||
-      this.state.sessions[id ?? '']
+      this.hasSessionOrAncestorOverride(id ?? '')
     )
       return undefined
     return this.root
@@ -353,7 +488,7 @@ export class PackManager {
       config,
       engine,
       policy,
-      budget: new BudgetGuard({ limit: config.budget.maxTokensPerTurn }),
+      budget: root.budget.scoped(config.budget.maxTokensPerTurn),
       ledgerPermitsEnforcement: () =>
         (controls.some((c) => c.requireAudit)
           ? root.ledger.stats.enabled && root.ledger.stats.writable
@@ -501,8 +636,12 @@ export class PackManager {
     let compiled: Compiled
     let error = ''
     try {
-      if (id && !preset && Object.keys(s.bindings.agents).length) throw new PackError('等待识别智能体预设')
-      compiled = this.compile(preset, s.sessions[id] ?? emptyOverride())
+      const hasWildcard = Object.hasOwn(s.bindings.agents, '*')
+      if (id && !preset && Object.keys(s.bindings.agents).length && !hasWildcard) {
+        throw new PackError('等待识别智能体预设')
+      }
+      const inherited = this.effectivePersonal(id)
+      compiled = this.compile(preset, inherited.override, inherited.extraScenes)
     } catch (e) {
       error = e instanceof PackError ? e.message : '策略不可用'
       compiled = compose(this.root, s, [], emptyOverride())
@@ -517,9 +656,29 @@ export class PackManager {
       /* optional */
     }
     try {
-      const tools = this.host.tools?.getAll?.()
-      if (Array.isArray(tools))
-        for (const row of tools) if (this.tools.size < 512 && typeof row?.name === 'string') this.tools.add(row.name)
+      const collectToolList = (raw: unknown): void => {
+        if (!Array.isArray(raw)) return
+        for (const row of raw) {
+          if (this.tools.size >= 512) break
+          if (row !== null && typeof row === 'object' && typeof (row as { name?: unknown }).name === 'string') {
+            this.tools.add((row as { name: string }).name)
+          }
+        }
+      }
+      const toolService = this.host.tools
+      collectToolList(toolService?.definitions?.() ?? toolService?.schemas?.() ?? toolService?.getAll?.())
+      // Also discover preset-scoped tools registered under standing agent presets (1.27.0).
+      const standingKeyFor = this.host.agentPresets?.standingKeyFor
+      if (typeof standingKeyFor === 'function' && typeof toolService?.definitions === 'function') {
+        for (const presetId of presets) {
+          try {
+            const key = standingKeyFor.call(this.host.agentPresets, presetId)
+            if (key !== undefined) collectToolList(toolService.definitions(key))
+          } catch {
+            /* preset not mounted yet */
+          }
+        }
+      }
     } catch {
       /* fall back to observed names */
     }

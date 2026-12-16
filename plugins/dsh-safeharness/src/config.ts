@@ -94,6 +94,12 @@ export type DescriptorScanScope = 'off' | 'warn' | 'enforce'
  * sensitive paths while leaving, say, entropy alone.
  */
 export type SensitivePathScanScope = 'off' | 'warn' | 'enforce'
+/** Policy for uninspected multimodal (image/file) input attachments (1.27.0). */
+export type MultimodalPolicy = 'observe' | 'warn' | 'deny-uninspected'
+/** High-risk shell command scan scope (1.27.0). */
+export type ShellScanScope = 'off' | 'warn' | 'enforce'
+/** Static precheck scope for workspace-local scripts invoked via shell (1.27.0). */
+export type ScriptPrecheckScope = 'off' | 'warn' | 'enforce'
 
 /**
  * Reasoning-text handling (1.18.0).
@@ -190,6 +196,8 @@ export interface SafeHarnessConfig {
        * whole turn.
        */
       judgeMaxTokens?: number
+      /** How to handle non-text (image/file) input attachments (1.27.0). */
+      multimodalPolicy?: MultimodalPolicy
     }
   tools?: {
     mode?: EnforcementMode
@@ -244,6 +252,10 @@ export interface SafeHarnessConfig {
      * list means the vocabulary is empty (so the scan can never fire).
      */
     sensitivePathClasses?: string[]
+    /** High-risk shell command pattern scan: off, warn, or enforce (1.27.0). */
+    shellScan?: ShellScanScope
+    /** Workspace-local script static precheck when invoked via shell: off, warn (default), or enforce (1.27.0). */
+    scriptPrecheck?: ScriptPrecheckScope
   }
   results?: {
     mode?: EnforcementMode
@@ -316,6 +328,8 @@ export interface SafeHarnessConfig {
     onLoad?: boolean
     /** Posture codes that refuse plugin load when they FAIL (intended for hardened). */
     failOn?: string[]
+    /** Non-official plugin names/prefixes explicitly allowed by posture checks (1.27.0). */
+    allowedPlugins?: string[]
   }
   patrol?: {
     windowMinutes?: number
@@ -451,6 +465,8 @@ export const Config = z.object({
     // judge's completion budget, so nothing changes for an existing profile.
     judgeMaxTokens: z.number().min(0).step(1).volatile()
       .description('Input judge completion budget per attempt; 0 reuses output.judge.maxTokens.'),
+    multimodalPolicy: z.union(['observe', 'warn', 'deny-uninspected'] as const).volatile()
+      .description('Handling of image/file input attachments: observe (default), warn, or deny-uninspected.'),
   }).description('Input guard (agent/pre-step).'),
 
   tools: z.object({
@@ -486,6 +502,10 @@ export const Config = z.object({
       .description('Sensitive-path argument scan: off, warn-only, or deny the call (1.18.0).'),
     sensitivePathClasses: keepAbsent(z.array(z.string())).volatile()
       .description('Enabled sensitive-path classes; absent means every class.'),
+    shellScan: z.union(['off', 'warn', 'enforce'] as const).volatile()
+      .description('High-risk shell command scan: off, warn, or enforce (1.27.0).'),
+    scriptPrecheck: z.union(['off', 'warn', 'enforce'] as const).volatile()
+      .description('Workspace-local script static precheck for shell invocations: off, warn (default), or enforce (1.27.0).'),
   }).description('Tool guard (pre-execute / guard).'),
 
   results: z.object({
@@ -552,6 +572,8 @@ export const Config = z.object({
   posture: z.object({
     onLoad: z.boolean().description('Run posture checks at plugin load.'),
     failOn: keepAbsent(z.array(z.string())).description('Posture codes that refuse plugin load.'),
+    allowedPlugins: keepAbsent(z.array(z.string()))
+      .description('Explicitly approved third-party plugin names/prefixes ignored by third_party_plugins posture check.'),
   }).description('Posture self-check.'),
 
   patrol: z.object({
@@ -644,6 +666,8 @@ export interface ResolvedConfig {
      * actually in force.
      */
     readonly judgeMaxTokens: number
+    /** Multimodal attachment handling policy (1.27.0). */
+    readonly multimodalPolicy?: MultimodalPolicy
   }
   readonly tools: {
     readonly mode: EnforcementMode
@@ -675,6 +699,10 @@ export interface ResolvedConfig {
     readonly sensitivePathScan: SensitivePathScanScope
     /** Enabled sensitive-path classes; empty disables the scan's vocabulary. */
     readonly sensitivePathClasses: readonly SensitivePathClass[]
+    /** High-risk shell command scan scope (1.27.0). */
+    readonly shellScan?: ShellScanScope
+    /** Workspace-local script static precheck scope (1.27.0). */
+    readonly scriptPrecheck?: ScriptPrecheckScope
   }
   readonly results: {
     readonly mode: EnforcementMode
@@ -728,7 +756,11 @@ export interface ResolvedConfig {
     readonly required: boolean
     readonly rotateMb: number
   }
-  readonly posture: { readonly onLoad: boolean; readonly failOn: readonly string[] }
+  readonly posture: {
+    readonly onLoad: boolean
+    readonly failOn: readonly string[]
+    readonly allowedPlugins?: readonly string[]
+  }
   readonly patrol: {
     readonly windowMinutes: number
     readonly baselineWindows: number
@@ -782,7 +814,7 @@ export interface ResolvedConfig {
 const PRESET_OVERRIDES: Record<PresetId, DeepPartial<SafeHarnessConfig>> = {
   observe: {
     input: { mode: 'warn' },
-    tools: { mode: 'warn' },
+    tools: { mode: 'warn', shellScan: 'warn' },
     results: { mode: 'warn', blockOn: [] },
     output: { mode: 'warn' },
     approval: { mode: 'delegate' },
@@ -791,7 +823,7 @@ const PRESET_OVERRIDES: Record<PresetId, DeepPartial<SafeHarnessConfig>> = {
   },
   balanced: {
     input: { mode: 'enforce' },
-    tools: { mode: 'enforce' },
+    tools: { mode: 'enforce', shellScan: 'enforce' },
     results: { mode: 'warn', blockOn: ['credential_leak'] },
     output: { mode: 'warn' },
     approval: { mode: 'delegate' },
@@ -804,7 +836,7 @@ const PRESET_OVERRIDES: Record<PresetId, DeepPartial<SafeHarnessConfig>> = {
     // UNCERTAIN). Forcing `always` here would deny every turn on a profile with no
     // judge route, so that stays an explicit operator choice.
     input: { mode: 'enforce', judgeFailClosed: true },
-    tools: { mode: 'enforce' },
+    tools: { mode: 'enforce', shellScan: 'enforce', askTools: ['cordis_run'] },
     results: { mode: 'enforce', blockOn: ['credential_leak', 'injection_marker'] },
     output: { mode: 'warn' },
     approval: { mode: 'policy' },
@@ -847,6 +879,7 @@ const BASE_DEFAULTS: SafeHarnessConfig & Record<string, unknown> = {
     judgeFailClosed: false,
     judgeTimeoutMs: 0,
     judgeMaxTokens: 0,
+    multimodalPolicy: 'observe',
   },
   tools: {
     mode: 'enforce',
@@ -876,6 +909,8 @@ const BASE_DEFAULTS: SafeHarnessConfig & Record<string, unknown> = {
     // in the ledger first, and `enforce` is one config line away.
     sensitivePathScan: 'warn',
     sensitivePathClasses: [...DEFAULT_SENSITIVE_PATH_CLASSES],
+    shellScan: 'enforce',
+    scriptPrecheck: 'warn',
   },
   results: {
     mode: 'warn',
@@ -915,7 +950,7 @@ const BASE_DEFAULTS: SafeHarnessConfig & Record<string, unknown> = {
   },
   approval: { mode: 'delegate', allowOnce: [] },
   audit: { format: 'ndjson', dir: '', redact: true, hashChain: true, required: true, rotateMb: 64 },
-  posture: { onLoad: true, failOn: [] },
+  posture: { onLoad: true, failOn: [], allowedPlugins: [] },
   patrol: {
     windowMinutes: 10,
     baselineWindows: 6,
@@ -1250,6 +1285,12 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
       judgeFailClosed: typeof input.judgeFailClosed === 'boolean' ? input.judgeFailClosed : false,
       judgeTimeoutMs: inputJudgeTimeoutMs,
       judgeMaxTokens: judgeBudgets.input,
+      multimodalPolicy: oneOf(
+        input.multimodalPolicy ?? 'observe',
+        ['observe', 'warn', 'deny-uninspected'] as const,
+        'input.multimodalPolicy',
+        problems,
+      ),
     },
     tools: {
       mode: oneOf(tools.mode, ['off', 'warn', 'enforce'] as const, 'tools.mode', problems),
@@ -1285,6 +1326,13 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
       sensitivePathScan: oneOf(tools.sensitivePathScan, ['off', 'warn', 'enforce'] as const, 'tools.sensitivePathScan', problems),
       sensitivePathClasses: resolveSensitivePathClasses(
         Array.isArray(tools.sensitivePathClasses) ? tools.sensitivePathClasses.filter((item): item is string => typeof item === 'string') : undefined,
+      ),
+      shellScan: oneOf(tools.shellScan ?? 'enforce', ['off', 'warn', 'enforce'] as const, 'tools.shellScan', problems),
+      scriptPrecheck: oneOf(
+        tools.scriptPrecheck ?? 'warn',
+        ['off', 'warn', 'enforce'] as const,
+        'tools.scriptPrecheck',
+        problems,
       ),
     },
     results: {
@@ -1328,6 +1376,7 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
     posture: {
       onLoad: typeof posture.onLoad === 'boolean' ? posture.onLoad : true,
       failOn: codeList(posture.failOn, 'posture.failOn', POSTURE_CODES, problems),
+      allowedPlugins: stringList(posture.allowedPlugins, 'posture.allowedPlugins', problems),
     },
     patrol: {
       windowMinutes: positive(patrol.windowMinutes, 'patrol.windowMinutes', problems, 10),

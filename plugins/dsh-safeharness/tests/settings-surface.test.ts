@@ -99,6 +99,7 @@ describe('settings schema', () => {
       // 1.21.0: the input judge's own completion budget, same "volatile because an
       // operator denied by a truncated judge answer has to fix it live" argument.
       'input.judgeMaxTokens',
+      'input.multimodalPolicy',
       'input.normalize',
       'output.bufferMaxChars',
       'output.bufferTimeoutMs',
@@ -129,11 +130,13 @@ describe('settings schema', () => {
       'tools.maxArgsBytes',
       'tools.mode',
       'tools.repeatedAttemptThreshold',
+      'tools.scriptPrecheck',
       // 1.18.0: the sensitive-path scan is a live knob — an operator who sees the
       // observations in the ledger has to be able to move it to `enforce` without a
       // restart, or the evidence arrives too late to act on.
       'tools.sensitivePathClasses',
       'tools.sensitivePathScan',
+      'tools.shellScan',
       'tools.trajectory',
     ].sort())
   })

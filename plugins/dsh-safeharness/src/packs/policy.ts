@@ -220,6 +220,12 @@ export const templates: RulePack[] = [
       },
     ],
   }),
+  template('meta_guard', '动态插件与代理管控包', '对动态插件执行（cordis_run）与外部智能体工具要求人工审批，启用工具描述投毒拦截。', {
+    askTools: ['cordis_run', '*acp*', '*codex*'],
+    descriptors: true,
+    sensitivePaths: true,
+    requireAudit: true,
+  }),
 ]
 export const emptyOverride = (): SessionOverride => ({ scene: '', askTools: [], denyTools: [], maxTokens: 0 })
 export function union(...lists: (readonly string[] | undefined)[]) {
@@ -368,7 +374,7 @@ export function compose(root: Runtime, state: PackState, layers: Release[], pers
         ruleCount: base.ruleCount + extraRules.length,
       }
     : base
-  const engine = createEngine(ruleset, config)
+  const engine = createEngine(ruleset, config, { protectedPaths: root.engine.protectedPaths })
   if (root.engine.evaluateInputAsync) engine.evaluateInputAsync = root.engine.evaluateInputAsync.bind(root.engine)
   return { policy, config, engine, controls: c, channels }
 }
