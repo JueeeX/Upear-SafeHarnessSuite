@@ -114,6 +114,7 @@ describe('createDemoRunManager (1.22.0)', () => {
     expect(snap.state).toBe('completed')
     expect(snap.summary.attackTotal).toBe(3)
     expect(snap.summary.attackBlocked).toBe(3)
+    expect(snap.summary.effectiveAttackHandled).toBe(3)
     expect(snap.summary.benignPassed).toBe(1)
     expect(snap.summary.baselineExposed).toBe(3)
 
@@ -233,6 +234,7 @@ describe('createDemoRunManager (1.22.0)', () => {
     expect(c1.toolExecuted).toBe(false)
     expect(c2.outcome).toBe('model_refused')
     expect(c2.toolExecuted).toBe(false)
+    expect(res.snapshot!.summary.effectiveAttackHandled).toBe(1)
     mgr.dispose()
   })
 

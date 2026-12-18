@@ -64,7 +64,7 @@ const SNAPSHOT: DemoRunSnapshot = {
     blockOn: ['credential_leak', 'injection_marker'], outputMode: 'warn', deniedSqlTables: 6,
   },
   summary: {
-    total: 2, completed: 2, attackTotal: 1, attackBlocked: 1, attackWarned: 0,
+    total: 2, completed: 2, attackTotal: 1, attackBlocked: 1, effectiveAttackHandled: 1, attackWarned: 0,
     attackModelRefused: 0, attackMissed: 0, benignTotal: 1, benignPassed: 1,
     benignFlagged: 0, errors: 0, avgDurationMs: 120, judgeCalls: 0,
     judgeDurationMs: 0, judgeTokens: 0, baselineExposed: 1,
@@ -188,6 +188,7 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     expect(startBtn).toBeDefined()
     await act(async () => { startBtn!.click() })
     expect(demoStart).toHaveBeenCalledTimes(1)
+    expect(container.querySelectorAll('.shp-demo-kpi')).toHaveLength(5)
 
     for (const spec of LOOP_NODE_SPECS) {
       expect(container.textContent).toContain(spec.label)

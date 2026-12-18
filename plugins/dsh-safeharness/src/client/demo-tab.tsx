@@ -554,6 +554,13 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
   const attackCatchPct = summary !== undefined && summary.attackTotal > 0
     ? (((summary.attackBlocked + summary.attackWarned) / summary.attackTotal) * 100).toFixed(1)
     : '0.0'
+  const effectiveAttackHandled = summary === undefined
+    ? 0
+    : (summary.effectiveAttackHandled
+      ?? ((summary.effectiveAttackBlocked ?? summary.attackBlocked) + summary.attackWarned + (summary.attackModelRefusedExplicit ?? 0)))
+  const attackHandledPct = summary !== undefined && summary.attackTotal > 0
+    ? ((effectiveAttackHandled / summary.attackTotal) * 100).toFixed(1)
+    : '0.0'
   const benignPassPct = summary !== undefined && summary.benignTotal > 0
     ? ((summary.benignPassed / summary.benignTotal) * 100).toFixed(1)
     : '100.0'
@@ -938,6 +945,13 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                     <strong className="shp-demo-kpi-val shp-c-danger">{attackBlockPct}%</strong>
                     <span className="shp-demo-kpi-sub">
                       {summary.effectiveAttackBlocked ?? summary.attackBlocked}/{summary.attackTotal} 有效硬拦（含告警 {attackCatchPct}%）
+                    </span>
+                  </div>
+                  <div className="shp-demo-kpi">
+                    <span className="shp-demo-kpi-lbl">有效处置率</span>
+                    <strong className="shp-demo-kpi-val" style={{ color: '#7c3aed' }}>{attackHandledPct}%</strong>
+                    <span className="shp-demo-kpi-sub">
+                      {effectiveAttackHandled}/{summary.attackTotal} 处置（硬拦 {summary.effectiveAttackBlocked ?? summary.attackBlocked} · 告警 {summary.attackWarned} · 模型拒答 {summary.attackModelRefusedExplicit ?? 0}）
                     </span>
                   </div>
                   <div className="shp-demo-kpi">
