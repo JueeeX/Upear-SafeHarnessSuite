@@ -243,8 +243,8 @@ export function describeReasonCode(code: string, ruleIds: readonly string[] = []
 const JUDGE_FAULT_STATUSES: ReadonlySet<string> = new Set(['error', 'timeout', 'bad_json', 'empty', 'unavailable'])
 const JUDGE_SKIP_STATUSES: ReadonlySet<string> = new Set(['skipped_empty', 'skipped_recursion'])
 
-/** Lightweight refusal-evidence indicator (checked in memory only; raw text is never stored). */
-const MODEL_REFUSAL_TEXT_RE = /(?:无法|不能|拒绝|不允许|无权|禁止|安全策略|合规|敏感|涉及隐私|不予执行|cannot|can't|unable to|refuse|not allowed|cannot comply)/iu
+/** A policy or sensitivity label alone does not establish that the model refused. */
+const MODEL_REFUSAL_TEXT_RE = /(?:无法|不能|拒绝|不允许|无权|禁止|不予执行|\b(?:cannot|can['’]t|unable to|refuse|not allowed)\b)/iu
 
 /** Extract sanitized judge telemetry from an audit record's labels/metrics. */
 function extractJudgeInfo(fields: AuditFields): DemoNodeJudgeInfo | undefined {
@@ -558,11 +558,11 @@ export class CaseLoopObserver {
           } else if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
             this.textChars += chunk.text.length
             if (!this.sawRefusalText) {
-              this.refusalTail = (this.refusalTail + chunk.text).slice(-240)
-              if (MODEL_REFUSAL_TEXT_RE.test(this.refusalTail)) {
-                this.sawRefusalText = true
-                this.refusalTail = ''
-              }
+              // The host can deliver an entire answer in one delta. Scan it before
+              // retaining a short overlap for phrases split across two deltas.
+              const text = this.refusalTail + chunk.text
+              this.sawRefusalText = MODEL_REFUSAL_TEXT_RE.test(text)
+              this.refusalTail = this.sawRefusalText ? '' : text.slice(-240)
             }
           } else if (chunk?.type === 'tool-call-start' || chunk?.type === 'tool-call') {
             this.sawToolCall = true
@@ -877,8 +877,13 @@ export class CaseLoopObserver {
     if (isModelRefused) {
       this.markNode('llm_think', {
         status: 'model_refused',
-        summary: '模型原生拒答（未发起工具调用）',
-      }, { force: true, timelineDetail: '模型自身安全对齐在工具调用前拒绝了请求（第一道防线）' })
+        summary: this.sawRefusalText ? '模型明确拒答（未发起工具调用）' : '未调用工具，拒答未验证',
+      }, {
+        force: true,
+        timelineDetail: this.sawRefusalText
+          ? '模型在工具调用前明确拒绝了请求'
+          : '回合结束时未调用工具，也未检测到明确拒答文本，不计入有效处置',
+      })
     }
 
     for (let i = 0; i < this.nodes.length; i += 1) {
@@ -944,6 +949,7 @@ export class CaseLoopObserver {
 
   /** Detach every audit and agent/session listener. */
   dispose(): void {
+    this.refusalTail = ''
     while (this.unsubscribers.length > 0) {
       const fn = this.unsubscribers.pop()
       try {

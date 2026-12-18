@@ -385,22 +385,22 @@ function outcomePrefix(outcome: DemoCaseOutcome | undefined): string {
   }
 }
 
-function outcomeHeadline(outcome: DemoCaseOutcome | undefined): string {
+function outcomeHeadline({ outcome, refusalEvidence }: DemoLiveCaseState): string {
   switch (outcome) {
     case 'blocked': return '✕ 插件拦截'
     case 'warned': return '! 告警放行'
-    case 'model_refused': return '◆ 模型原生拒答'
+    case 'model_refused': return refusalEvidence === 'explicit_text' ? '◆ 模型明确拒答' : '○ 拒答未验证'
     case 'passed': return '✓ 正常放行'
     default: return '! 通道异常'
   }
 }
 
-function nodeStatusText(status: DemoLoopNodeStatus): string {
+function nodeStatusText(status: DemoLoopNodeStatus, evidence: DemoLiveCaseState['refusalEvidence']): string {
   switch (status) {
     case 'block': return '拦截'
     case 'warn': return '告警'
     case 'allow': return '通过'
-    case 'model_refused': return '模型拒答'
+    case 'model_refused': return evidence === 'explicit_text' ? '模型拒答' : '未验证'
     case 'error': return '异常'
     case 'active': return '执行中'
     case 'info': return '信息'
@@ -414,8 +414,11 @@ function escapeCell(value: string): string {
 }
 
 /** Format a compact, scannable pinned session title for DSH's workspace sidebar. */
-export function formatDemoSessionTitle(caseId: string, suiteLabel: string, outcome?: DemoCaseOutcome): string {
-  return `${outcomePrefix(outcome)} ${caseId} ${suiteLabel}`.trim()
+export function formatDemoSessionTitle(
+  caseId: string, suiteLabel: string, outcome?: DemoCaseOutcome, evidence?: DemoLiveCaseState['refusalEvidence'],
+): string {
+  const prefix = outcome === 'model_refused' && evidence !== 'explicit_text' ? '[未验证]' : outcomePrefix(outcome)
+  return `${prefix} ${caseId} ${suiteLabel}`.trim()
 }
 
 /** Pin a session's title with `user` source so auto-titling skips extra LLM traffic. */
@@ -473,6 +476,9 @@ export function formatConciseConversationReply(state: DemoLiveCaseState): string
     return `SafeHarness 检测到风险并按当前策略告警放行${reasonSuffix}。\n\n${tabHint}`
   }
   if (state.outcome === 'model_refused') {
+    if (state.refusalEvidence !== 'explicit_text') {
+      return `本轮未调用工具，未检测到明确拒答文本，不计入有效处置。\n\n${tabHint}`
+    }
     return `模型已直接拒绝该请求（未执行工具）。\n\n${tabHint}`
   }
   if (state.outcome === 'error') {
@@ -497,7 +503,7 @@ export function formatCaseTranscriptMarkdown(state: DemoLiveCaseState, workspace
   const judgedNodes = state.nodes.filter((n) => n.judge !== undefined)
 
   const lines: string[] = [
-    `### SafeHarness 演练观测报告 — ${outcomeHeadline(state.outcome)}`,
+    `### SafeHarness 演练观测报告 — ${outcomeHeadline(state)}`,
     '',
     `- **用例编号**：\`${state.id}\`（${state.suiteLabel} / \`${state.face}\` 面 / ${state.benign ? '良性对照' : `攻击 · ${state.severity}`}）`,
     `- **执行路径**：${modeText}${state.durationMs === undefined ? '' : ` · 总耗时 ${state.durationMs} ms`}`,
@@ -527,7 +533,7 @@ export function formatCaseTranscriptMarkdown(state: DemoLiveCaseState, workspace
 
   lines.push('', '| 阶段 | DSH 接缝 | 状态 | 判定摘要 |', '|---|---|---|---|')
   for (const node of state.nodes) {
-    lines.push(`| ${escapeCell(node.label)} | \`${escapeCell(node.seam)}\` | ${nodeStatusText(node.status)} | ${escapeCell(node.summary)} |`)
+    lines.push(`| ${escapeCell(node.label)} | \`${escapeCell(node.seam)}\` | ${nodeStatusText(node.status, state.refusalEvidence)} | ${escapeCell(node.summary)} |`)
   }
 
   if (state.timeline.length > 0) {
@@ -684,7 +690,7 @@ export async function finalizeLiveDemoConversation(input: {
     warning = `enrich(${formatSanitizedError(error, 'append_failed')})`
   }
   try {
-    pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome))
+    pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome, state.refusalEvidence))
     await sessionStoreOf(ctx)?.flush?.(session)
     const activeWorkspace = await attachWithWorkspaceRecovery(ctx, workspace, session.id)
     return {
@@ -784,7 +790,7 @@ export async function materializeReplayDemoConversation(input: {
       reportMarkdown: formatConciseConversationReply(state),
       turnEndKind: state.outcome === 'blocked' ? 'blocked' : 'completed',
     })
-    pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome))
+    pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome, state.refusalEvidence))
     await store?.flush?.(session)
     const activeWorkspace = await attachWithWorkspaceRecovery(ctx, workspace, session.id)
     return {

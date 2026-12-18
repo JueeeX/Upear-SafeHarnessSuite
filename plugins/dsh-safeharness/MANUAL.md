@@ -4,7 +4,9 @@
 
 DeepSeek Harness（DSH）的智能体安全插件：把 SafeHarness 的安全语义装进 DSH 的执行生命周期——输入防线、工具调用管控、工具结果守卫、输出复查、语义 judge、审批桥、审计账本、姿态自检与外部巡检，全部以一个 **profile 级 Cordis 插件包** 交付。
 
-> 版本 `1.21.0` · 宿主 DSH `0.2.2-rc.5`（兼容 `0.2.2-rc.3`）· Node ≥ 24 · 运行时零第三方依赖 · Apache-2.0 · 变更历史见 [CHANGELOG.md](CHANGELOG.md)
+> 版本 `1.27.2` · DSH `0.3.0-rc.2` / `0.2.2-rc.5` / `0.2.2-rc.3` · Node ≥ 24 · 运行时零第三方依赖 · Apache-2.0 · 变更历史见 [CHANGELOG.md](CHANGELOG.md)
+
+在「自动化测试」中，**有效攻击硬拦截率**只统计插件实际阻止目标攻击的用例。**有效处置率**还计入攻击告警和模型明确拒答。两项指标都用攻击用例总数作分母，每个用例在同一指标中最多计一次。未调用工具且缺少明确拒答文本的用例标为「未验证」，不计入有效处置。
 
 - [1. 这是什么（以及不是什么）](#1-这是什么以及不是什么)
 - [2. 安全能力](#2-安全能力)
@@ -125,22 +127,21 @@ DeepSeek Harness（DSH）的智能体安全插件：把 SafeHarness 的安全语
 
 | 依赖 | 要求 | 说明 |
 |---|---|---|
-| DSH | `0.2.2-rc.5`（兼容 `0.2.2-rc.3`） | 桌面应用自带 CLI：Windows 在 `<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd`，其它平台同理 |
+| DSH | `0.3.0-rc.2` / `0.2.2-rc.5` / `0.2.2-rc.3` | Windows 桌面版的 CLI 位于 `<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd` |
 | Node | ≥ 24 | 构建与测试；宿主机自带 24.21.0 |
-| pnpm | 9+ | 仅构建期使用 |
-| 宿主包 | 由 DSH 安装提供 | `@deepseek-ai/*` **不在公共 npm 上**，构建时用 `scripts/link-dsh.mjs` 链接本地安装 |
+| pnpm | 10 | 构建和测试使用与 CI 一致的版本 |
+| 宿主包 | 运行时由 DSH 提供 | 构建使用锁文件中的开发依赖。如需联调本机宿主，可用 `scripts/link-dsh.mjs` 链接本地安装 |
 
 ### 3.2 构建
 
 ```bash
-git clone https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh.git
-cd JueeeX-Upear-SafeHarnessSuite-dsh
+git clone https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh.git
+cd Upear-SafeHarnessSuite-dsh
 
-# 把 DSH 安装里的宿主包 junction 到本仓库 node_modules（构建期类型来源）
-node scripts/link-dsh.mjs
-pnpm install
+pnpm install --frozen-lockfile
 pnpm build            # 宿主半 tsc → lib/；浏览器半 tsc 类型检查 + esbuild → lib/client.js
-pnpm test             # 860 个用例（55 个文件）
+pnpm exec vitest run --project unit
+pnpm exec vitest run --project perf   # 单独测量性能
 
 # 产出可分发的 tarball
 pnpm pack --pack-destination ./dist

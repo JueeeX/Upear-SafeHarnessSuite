@@ -134,7 +134,7 @@ describe('M4: published package shape', () => {
     // GitHub URLs, and the manual opens from the page head (see the client half).
     const readme = readFileSync(join(pluginRoot, 'README.md'), 'utf8')
     expect(readme.split('\n').length).toBeLessThan(30)
-    expect(readme).toContain('https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md')
+    expect(readme).toContain('https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md')
     expect(readme).not.toContain('](MANUAL.md)')
   })
 

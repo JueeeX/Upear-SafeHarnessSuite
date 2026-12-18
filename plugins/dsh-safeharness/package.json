@@ -1,6 +1,6 @@
 {
   "name": "@upear/dsh-safeharness",
-  "version": "1.27.1",
+  "version": "1.27.2",
   "description": "Agent security suite for DeepSeek Harness: input/tool/output guards, evidence ledger, posture and patrol.",
   "keywords": [
     "deepseek-harness",
@@ -15,11 +15,11 @@
   "author": "Juexiao <182746526+JueeeX@users.noreply.github.com> (https://github.com/JueeeX)",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh.git"
+    "url": "git+https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh.git"
   },
-  "homepage": "https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh#readme",
+  "homepage": "https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh#readme",
   "bugs": {
-    "url": "https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/issues"
+    "url": "https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/issues"
   },
   "type": "module",
   "main": "lib/index.js",

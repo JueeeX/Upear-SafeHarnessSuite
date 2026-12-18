@@ -16,6 +16,9 @@ import {
   attachLiveSessionEarly,
   ensureDemoWorkspace,
   finalizeLiveDemoConversation,
+  formatCaseTranscriptMarkdown,
+  formatConciseConversationReply,
+  formatDemoSessionTitle,
   hasBalancedTurns,
   isValidWorkspaceTitle,
   listWorkspacePaths,
@@ -95,6 +98,15 @@ afterEach(() => {
 })
 
 describe('demo workspace helpers (1.23.0)', () => {
+  it('requires explicit refusal evidence for a refusal title and recap', () => {
+    const state = sampleCaseState({ outcome: 'model_refused', blockedAt: undefined, refusalEvidence: 'no_tool_turn_completed' })
+    expect(formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome, state.refusalEvidence)).toMatch(/^\[未验证\]/u)
+    expect(formatConciseConversationReply(state)).toContain('不计入有效处置')
+    expect(formatCaseTranscriptMarkdown(state)).toContain('拒答未验证')
+    expect(formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome, 'explicit_text')).toMatch(/^\[拒答\]/u)
+    expect(formatConciseConversationReply({ ...state, refusalEvidence: 'explicit_text' })).toContain('模型已直接拒绝')
+  })
+
   it('resolves demo-workspace under DSH_HOME and validates titles', () => {
     const home = makeHome()
     expect(resolveDemoWorkspaceDir({ DSH_HOME: home })).toBe(join(home, 'safeharness', 'demo-workspace'))

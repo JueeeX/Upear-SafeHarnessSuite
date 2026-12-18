@@ -51,38 +51,40 @@ const SUITES: readonly DemoSuite[] = [
 ]
 
 describe('demo dataset location', () => {
-  const rules = 'F:\\AgentSecurity\\Upear\\plugins\\dsh-safeharness\\rules'
+  const checkout = join(tmpdir(), 'checkout')
+  const rules = join(checkout, 'plugins', 'dsh-safeharness', 'rules')
+  const cwd = join(tmpdir(), 'workspace')
+  const override = join(tmpdir(), 'corpus')
+  const workspaceSuites = join(cwd, 'tools', 'safeharness-dataset', 'suites')
+  const checkoutSuites = join(checkout, 'tools', 'safeharness-dataset', 'suites')
 
   it('tries the environment variable first, then the workspace, then the checkout', () => {
-    const tried = datasetCandidates(rules, { env: { [DATASET_ENV]: 'D:\\corpus' }, cwd: 'F:\\work\\ws' })
-    expect(tried[0]).toBe('D:\\corpus')
-    expect(tried[1]).toBe('F:\\work\\ws\\tools\\safeharness-dataset\\suites')
+    const tried = datasetCandidates(rules, { env: { [DATASET_ENV]: override }, cwd })
+    expect(tried).toEqual([override, workspaceSuites, checkoutSuites])
   })
 
   it('still offers the development-checkout path when the others are absent', () => {
-    expect(datasetCandidates(rules, { env: {}, cwd: 'F:\\work\\ws' }))
-      .toContain('F:\\AgentSecurity\\Upear\\tools\\safeharness-dataset\\suites')
+    expect(datasetCandidates(rules, { env: {}, cwd })).toContain(checkoutSuites)
   })
 
   it('returns the first readable candidate and reports all of them', () => {
     const resolved = resolveDatasetDir(rules, {
-      env: { [DATASET_ENV]: 'D:\\corpus' },
-      cwd: 'F:\\work\\ws',
-      exists: (path) => path === 'F:\\work\\ws\\tools\\safeharness-dataset\\suites',
+      env: { [DATASET_ENV]: override },
+      cwd,
+      exists: (path) => path === workspaceSuites,
     })
-    expect(resolved.dir).toBe('F:\\work\\ws\\tools\\safeharness-dataset\\suites')
-    expect(resolved.tried[0]).toBe('D:\\corpus')
+    expect(resolved.dir).toBe(workspaceSuites)
+    expect(resolved.tried).toEqual([override, workspaceSuites, checkoutSuites])
   })
 
   it('reports every tried path when nothing is readable', () => {
-    const resolved = resolveDatasetDir(rules, { env: {}, cwd: 'F:\\nowhere', exists: () => false })
+    const resolved = resolveDatasetDir(rules, { env: {}, cwd, exists: () => false })
     expect(resolved.dir).toBeUndefined()
-    expect(resolved.tried.length).toBeGreaterThanOrEqual(2)
+    expect(resolved.tried).toEqual([workspaceSuites, checkoutSuites])
   })
 
   it('ignores a blank environment override', () => {
-    expect(datasetCandidates(rules, { env: { [DATASET_ENV]: '   ' }, cwd: 'F:\\ws' })[0])
-      .toBe('F:\\ws\\tools\\safeharness-dataset\\suites')
+    expect(datasetCandidates(rules, { env: { [DATASET_ENV]: '   ' }, cwd })[0]).toBe(workspaceSuites)
   })
 })
 

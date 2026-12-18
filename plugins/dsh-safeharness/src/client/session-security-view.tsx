@@ -10,7 +10,6 @@
 import { PackPanel } from './packs.js'
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import type {
-  DemoCaseOutcome,
   DemoLoopNodeStatus,
   DemoSessionTraceValue,
 } from '../panel/protocol.js'
@@ -22,11 +21,13 @@ export interface SessionSecurityViewProps {
   readonly onSwitchToTrajectory?: () => boolean
 }
 
-function outcomeInfo(outcome: DemoCaseOutcome): { readonly label: string; readonly cls: string } {
+function outcomeInfo({ outcome, demoCase }: DemoSessionTraceValue): { readonly label: string; readonly cls: string } {
   switch (outcome) {
     case 'blocked': return { label: '✕ 插件拦截', cls: 'shp-sv-danger' }
     case 'warned': return { label: '! 告警放行', cls: 'shp-sv-warn' }
-    case 'model_refused': return { label: '◆ 模型拒答', cls: 'shp-sv-purple' }
+    case 'model_refused': return demoCase?.refusalEvidence === 'explicit_text'
+      ? { label: '◆ 模型拒答', cls: 'shp-sv-purple' }
+      : { label: '○ 拒答未验证', cls: 'shp-sv-muted' }
     case 'passed': return { label: '✓ 正常放行', cls: 'shp-sv-ok' }
     default: return { label: '! 通道异常', cls: 'shp-sv-error' }
   }
@@ -71,6 +72,7 @@ export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode 
   }, [refresh])
 
   const blockedIdx = trace === null ? -1 : trace.nodes.findIndex((n) => n.status === 'block')
+  const badge = trace !== null && trace.source !== 'empty' ? outcomeInfo(trace) : null
 
   return (
     <div className="shp-sv-root">
@@ -80,8 +82,8 @@ export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode 
         <div className="shp-sv-head">
           <div className="shp-sv-title-row">
             <h3 className="shp-sv-h3">SafeHarness 会话安全视图</h3>
-            {trace !== null && trace.source !== 'empty' ? (
-              <span className={`shp-sv-badge ${outcomeInfo(trace.outcome).cls}`}>{outcomeInfo(trace.outcome).label}</span>
+            {badge !== null ? (
+              <span className={`shp-sv-badge ${badge.cls}`}>{badge.label}</span>
             ) : null}
             {trace?.source === 'demo' && trace.demoCase !== null ? (
               <span className="shp-sv-chip">演练用例 {trace.demoCase.id} · {trace.demoCase.suiteLabel}</span>
@@ -224,6 +226,7 @@ const SESSION_SECURITY_CSS = `
 .shp-sv-warn{background:#fef3c7;color:#92400e}
 .shp-sv-ok{background:#dcfce7;color:#15803d}
 .shp-sv-purple{background:#f3e8ff;color:#6d28d9}
+.shp-sv-muted{background:rgba(148,163,184,0.16);color:var(--dsw-alias-label-secondary,#64748b)}
 .shp-sv-error{background:#ffedd5;color:#c2410c}
 .shp-sv-chip{padding:2px 7px;border-radius:6px;font-size:11px;background:rgba(148,163,184,0.16);color:inherit}
 .shp-sv-chip-ok{background:#dcfce7;color:#166534}

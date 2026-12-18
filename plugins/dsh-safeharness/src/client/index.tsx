@@ -224,7 +224,7 @@ const ROW_CONFIG_SLOT = 'plugins.row.config'
 const DETAIL_ACTIONS_SLOT = 'plugins.detail.actions'
 
 /** Full manual on GitHub (absolute: the detail document only links absolutes). */
-const DOCS_URL = 'https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md'
+const DOCS_URL = 'https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md'
 
 /** Package name used as the bundle key (also the registration id of the tab). */
 const PACKAGE_NAME = '@upear/dsh-safeharness'

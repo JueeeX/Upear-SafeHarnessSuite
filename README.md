@@ -146,34 +146,36 @@ Upear SafeHarness Suite 的核心判断（源自 SafeHarness 论文并在此实�
 
 ## DSH 插件（DeepSeek Harness）
 
-> `@upear/dsh-safeharness` **1.8.0** · 宿主 DSH `0.2.2-rc.1` · Apache-2.0 · 源码 [`plugins/dsh-safeharness`](plugins/dsh-safeharness) · 独立发布仓库 [JueeeX/Upear-SafeHarnessSuite-dsh](https://github.com/JueeeX/JueeeX-Upear-SafeHarnessSuite-dsh)
+> `@upear/dsh-safeharness` **[1.27.2](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/releases/tag/v1.27.2)** · Node ≥ 24 · Apache-2.0 · [源码](plugins/dsh-safeharness) · [插件仓库](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh) · [使用手册](plugins/dsh-safeharness/MANUAL.md)
 
-同一套安全语义在 **DeepSeek Harness** 这一端的落地形态。它不是外挂进程，而是一个 **profile 级 Cordis 插件包**：装进 DSH profile 后直接接管执行生命周期接缝，运行时零第三方依赖、不启动子进程（语义 judge 走宿主自己的 `ctx.llm`，Python 输入引擎为可选 sidecar）。
+SafeHarness 作为 **Cordis 插件** 安装到指定的 DSH profile，在输入、工具调用和输出阶段执行检查。语义评审使用宿主的 `ctx.llm`，也可选用独立的 Python 输入引擎。
 
 | 接缝 | 做的事 |
 |---|---|
-| `agent/pre-step` | 用户输入注入检测（20 条中英规则，critical 直接拒绝） |
+| `agent/pre-step` | 检查用户输入中的提示注入，按策略告警或拦截 |
 | `tools/pre-execute` + `ctx.tools.guard()` | 工具名/标签策略、参数字节预算、SQL 结构判定、轨迹链规则；异步与同步双保险 |
 | `tools/post-execute` / `tools/result` | 工具结果守卫（凭据形态、注入标记、被拒重试压力）+ 只读观察落账 |
 | `llm/stream` | 输出复检 + 可选语义 judge（带内部标记，不会自我复核） |
 | `approval/request` | 审批桥：一次性授予 → 复用 deny 列表 → 其余委托 |
-| 账本 / 姿态 / 巡检 | NDJSON 哈希链账本（只存哈希与长度）、10 项姿态自检、5 项外部巡检、多通道通知、预算护栏 |
-| 设置页 | 宿主 `settings` 表单服务从插件 `Config` 的 `.volatile()` 字段自动生成，改完即时生效（1.2.1 起） |
-| Web 面板 | 设置 → 内置插件 → `SafeHarness`：五个标签工作台（概览 / 事件 / 规则 / 巡检 / 设置）；工作区与对话筛选跨重启保留；可在面板内保存语义评审与起草路由、添加自定义模型（URL/Key/协议）并测试连接、导出账本片段（1.8.0） |
+| 账本 / 姿态 / 巡检 | NDJSON 哈希链账本、姿态自检、外部巡检、多通道通知和预算限制 |
+| 安全视图与管理视图 | 选择业务场景、调整审批策略、编辑和试算规则包、查看审计事件 |
+| 自动化测试 | 查看执行过程、有效攻击硬拦截率与有效处置率，导出 HTML 报告 |
 
-安装（详见[插件 README](plugins/dsh-safeharness/README.md)）：
+**1.27.2** 修复了长回复和跨片段的拒答漏计。有效攻击硬拦截率只统计插件拦住目标攻击的用例。有效处置率还计入攻击告警和模型明确拒答。未调用工具且缺少明确拒答文本时，用例标为「未验证」。
+
+在仓库根目录打开 PowerShell，使用 pnpm 10 构建并安装到 Desktop。请先把 `$dsh` 改为本机 CLI 路径。
 
 ```powershell
-cd plugins/dsh-safeharness
-node scripts/link-dsh.mjs; pnpm install; pnpm build; pnpm pack --pack-destination ./dist
-
-# 装进 profile（$dsh 为 DSH 自带 CLI），再把 entry 以 insert: 追加到 cordis.patch.yml
-& $dsh plugin --profile <profile> add "file:$PWD\dist\upear-dsh-safeharness-1.8.0.tgz"
+Set-Location plugins/dsh-safeharness
+$dsh = '<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd'
+pnpm install --frozen-lockfile
+pnpm pack --pack-destination ./dist
+& $dsh plugin --profile desktop add "file:$PWD\dist\upear-dsh-safeharness-1.27.2.tgz"
 ```
 
-自检：`safeharness_status` / `safeharness_posture` / `safeharness_patrol` 三个只读工具，或 `/safeharness status`。1.2.2 已在桌面端实测：`seams` 八面全真、`engine.kind: builtin`、姿态无 FAIL。
+重启 Desktop 后运行 `/safeharness status` 查看加载版本与防护状态。也可使用 `safeharness_status`、`safeharness_posture` 和 `safeharness_patrol` 进行自检。
 
-边界：DSH 是"无特权核心"的插件化运行时，**插件可被停用、可被替换**。插件承诺的是"每步可观测 + 执行面 fail-closed + 插件外巡检兜底"，不是内核级强制；客户端 UI 面板（T5.3）尚未开始。
+**防护边界**受 DSH 运行时约束。插件可被停用或替换，绕过 DSH 服务的直接调用和外部子进程仍需操作系统沙箱与网络隔离。
 
 ---
 

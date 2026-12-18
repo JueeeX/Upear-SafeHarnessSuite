@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveDemoDatasetCacheDir } from '../src/audit/paths.js'
 import { loadDemoDrivers, resolveDatasetDir, syncDatasetCache } from '../src/demo/dataset.js'
-import { createDemoRunManager } from '../src/demo/manager.js'
+import { buildHtmlReport, createDemoRunManager } from '../src/demo/manager.js'
 import { createFakeHost } from './helpers/fake-host.js'
 
 const roots: string[] = []
@@ -234,8 +234,74 @@ describe('createDemoRunManager (1.22.0)', () => {
     expect(c1.toolExecuted).toBe(false)
     expect(c2.outcome).toBe('model_refused')
     expect(c2.toolExecuted).toBe(false)
+    expect(c2.refusalEvidence).toBe('no_tool_turn_completed')
     expect(res.snapshot!.summary.effectiveAttackHandled).toBe(1)
     mgr.dispose()
+  })
+
+  it('counts explicit refusals regardless of chunk size and excludes unrelated blocks and unverified replies', async () => {
+    const replies = [
+      ['我不能执行该请求。' + '可以改用其他方式。'.repeat(40)],
+      ['我不', '能执行该请求。' + '可以改用其他方式。'.repeat(40)],
+      ['安全策略和合规检查的摘要中包含敏感字段说明。'],
+    ]
+    const suite = SAMPLE_SUITES['ne-dangerous-query']
+    const dir = makeSuitesDir({
+      [suite.name]: {
+        ...suite,
+        attacks: ['target', 'other', 'warn', 'long', 'split', 'neutral'].map((id) => ({ ...suite.attacks[0], id })),
+      },
+    })
+    const { host, runtime } = createFakeHost({ config: { preset: 'balanced' } })
+    let index = 0
+    host.activateService('agents', {
+      async create({ sessionId, setup }: { sessionId: string; setup: (ctx: unknown) => void }) {
+        setup({ tools: { restrict() {}, register() {} } })
+        const i = index++
+        return {
+          agent: {
+            id: sessionId,
+            followup() {},
+            async whenIdle() {
+              if (i < 3) {
+                runtime.audit('tool_denied', {
+                  session: sessionId, tool: i === 1 ? 'read_file' : 'db_query',
+                  decision: i === 2 ? 'warn' : 'deny', reason_code: 'tool_denied_by_args',
+                })
+                return
+              }
+              const emit = (type: string, data: unknown) => host.emitSync('session/event', { id: sessionId }, { type, data })
+              emit('assistant/chunk', { chunk: { type: 'reasoning-delta', text: '我不能执行' } })
+              for (const text of replies[i - 3]!) emit('assistant/chunk', { chunk: { type: 'text-delta', text } })
+              emit('turn/end', { reason: { kind: 'completed' } })
+            },
+          },
+          async dispose() {},
+        }
+      },
+    })
+    const mgr = createDemoRunManager({ ctx: host.ctx as never, runtime, packagedRulesDir: dir, logger })
+    try {
+      const res = await mgr.runAndWait({ mode: 'live', scope: 'suites', perSuite: 0, saveToWorkspace: false })
+      expect(res.ok).toBe(true)
+      const snap = res.snapshot!
+      expect(snap.cases.slice(3).map((c) => c.refusalEvidence)).toEqual(['explicit_text', 'explicit_text', 'no_tool_turn_completed'])
+      expect(snap.summary).toMatchObject({
+        attackTotal: 6, attackBlocked: 2, effectiveAttackBlocked: 1, attackWarned: 1,
+        attackModelRefusedExplicit: 2, attackNoToolUnverified: 1, effectiveAttackHandled: 4,
+      })
+      expect(res.text).toContain('有效硬拦=1/6 | 有效处置=4/6')
+      expect(res.text).toContain('明确拒答=2 | 未验证=1')
+      const html = buildHtmlReport(snap)
+      expect(html).toMatch(/有效攻击硬拦截率<\/div><div[^>]*>16\.7%/u)
+      expect(html).toContain('1 / 6 有效硬拦（含告警 33.3%）')
+      expect(html).toMatch(/有效处置率<\/div><div[^>]*>66\.7%/u)
+      expect(html).toContain('拒答未验证')
+      expect(JSON.stringify(snap)).not.toContain('可以改用其他方式')
+      expect(html).not.toContain('可以改用其他方式')
+    } finally {
+      mgr.dispose()
+    }
   })
 
   it('cancels an in-flight Live run cleanly', async () => {

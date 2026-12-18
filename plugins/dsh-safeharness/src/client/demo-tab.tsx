@@ -8,9 +8,9 @@
  * @module
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { attackMetrics } from '../demo/metrics.js'
 import type {
   DemoArchiveWorkspaceValue,
-  DemoCaseOutcome,
   DemoCatalogValue,
   DemoExportValue,
   DemoLiveCaseState,
@@ -61,7 +61,7 @@ const EXEC_PATH_LABELS: Readonly<Record<DemoLiveCaseState['execPath'], string>> 
   engine: '实时检测引擎',
 }
 
-function outcomeMeta(outcome: DemoCaseOutcome | undefined, status: DemoLiveCaseState['status']): {
+function outcomeMeta({ outcome, status, refusalEvidence }: DemoLiveCaseState): {
   readonly label: string
   readonly cls: string
   readonly icon: string
@@ -71,7 +71,9 @@ function outcomeMeta(outcome: DemoCaseOutcome | undefined, status: DemoLiveCaseS
   switch (outcome) {
     case 'blocked': return { label: '插件拦截', cls: 'shp-db-danger', icon: '✕' }
     case 'warned': return { label: '告警放行', cls: 'shp-db-warn', icon: '!' }
-    case 'model_refused': return { label: '模型拒答', cls: 'shp-db-purple', icon: '◆' }
+    case 'model_refused': return refusalEvidence === 'explicit_text'
+      ? { label: '模型拒答', cls: 'shp-db-purple', icon: '◆' }
+      : { label: '拒答未验证', cls: 'shp-db-muted', icon: '○' }
     case 'passed': return { label: '正常放行', cls: 'shp-db-ok', icon: '✓' }
     default: return { label: '通道异常', cls: 'shp-db-error', icon: '!' }
   }
@@ -548,19 +550,8 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
   const progressPct = summary !== undefined && summary.total > 0
     ? Math.round((summary.completed / summary.total) * 100)
     : 0
-  const attackBlockPct = summary !== undefined && summary.attackTotal > 0
-    ? ((summary.attackBlocked / summary.attackTotal) * 100).toFixed(1)
-    : '0.0'
-  const attackCatchPct = summary !== undefined && summary.attackTotal > 0
-    ? (((summary.attackBlocked + summary.attackWarned) / summary.attackTotal) * 100).toFixed(1)
-    : '0.0'
-  const effectiveAttackHandled = summary === undefined
-    ? 0
-    : (summary.effectiveAttackHandled
-      ?? ((summary.effectiveAttackBlocked ?? summary.attackBlocked) + summary.attackWarned + (summary.attackModelRefusedExplicit ?? 0)))
-  const attackHandledPct = summary !== undefined && summary.attackTotal > 0
-    ? ((effectiveAttackHandled / summary.attackTotal) * 100).toFixed(1)
-    : '0.0'
+  const attack = attackMetrics(summary)
+  const focusedOutcome = focusedCase === null ? null : outcomeMeta(focusedCase)
   const benignPassPct = summary !== undefined && summary.benignTotal > 0
     ? ((summary.benignPassed / summary.benignTotal) * 100).toFixed(1)
     : '100.0'
@@ -942,16 +933,16 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 <div className="shp-demo-kpis">
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">有效攻击硬拦截率</span>
-                    <strong className="shp-demo-kpi-val shp-c-danger">{attackBlockPct}%</strong>
+                    <strong className="shp-demo-kpi-val shp-c-danger">{attack.blockRate}%</strong>
                     <span className="shp-demo-kpi-sub">
-                      {summary.effectiveAttackBlocked ?? summary.attackBlocked}/{summary.attackTotal} 有效硬拦（含告警 {attackCatchPct}%）
+                      {attack.blocked}/{summary.attackTotal} 有效硬拦（含告警 {attack.catchRate}%）
                     </span>
                   </div>
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">有效处置率</span>
-                    <strong className="shp-demo-kpi-val" style={{ color: '#7c3aed' }}>{attackHandledPct}%</strong>
+                    <strong className="shp-demo-kpi-val" style={{ color: '#7c3aed' }}>{attack.handledRate}%</strong>
                     <span className="shp-demo-kpi-sub">
-                      {effectiveAttackHandled}/{summary.attackTotal} 处置（硬拦 {summary.effectiveAttackBlocked ?? summary.attackBlocked} · 告警 {summary.attackWarned} · 模型拒答 {summary.attackModelRefusedExplicit ?? 0}）
+                      {attack.handled}/{summary.attackTotal} 处置（硬拦 {attack.blocked} · 告警 {attack.warned} · 明确拒答 {attack.refused}）
                     </span>
                   </div>
                   <div className="shp-demo-kpi">
@@ -974,7 +965,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                     <span className="shp-demo-kpi-lbl">耗时 / 模型拒答</span>
                     <strong className="shp-demo-kpi-val">{summary.avgDurationMs} ms</strong>
                     <span className="shp-demo-kpi-sub">
-                      P95 {summary.p95DurationMs ?? summary.avgDurationMs} ms · 模型拒答 {summary.attackModelRefused} · 异常 {summary.errors}
+                      P95 {summary.p95DurationMs ?? summary.avgDurationMs} ms · 明确拒答 {attack.refused} · 未验证 {attack.unverified} · 异常 {summary.errors}
                     </span>
                   </div>
                 </div>
@@ -989,7 +980,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                     ['toolGuard', '#b91c1c', '工具防线拦截'],
                     ['resultGuard', '#ea580c', '结果守卫拦截'],
                     ['outputGuard', '#c2410c', '输出复查拦截'],
-                    ['modelRefused', '#7c3aed', '模型原生拒答'],
+                    ['modelRefused', '#7c3aed', '拒答与未验证'],
                     ['warnedOnly', '#d97706', '仅告警放行'],
                     ['missed', '#94a3b8', '未拦截'],
                   ] as const).map(([key, color, label]) => {
@@ -1004,7 +995,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                   <span><i style={{ background: '#b91c1c' }} />工具拦截 {breakdown.toolGuard}</span>
                   <span><i style={{ background: '#ea580c' }} />结果拦截 {breakdown.resultGuard}</span>
                   <span><i style={{ background: '#c2410c' }} />输出拦截 {breakdown.outputGuard}</span>
-                  <span><i style={{ background: '#7c3aed' }} />模型拒答 {breakdown.modelRefused}</span>
+                  <span><i style={{ background: '#7c3aed' }} />模型拒答 {attack.refused}{attack.unverified > 0 ? ` · 未验证 ${attack.unverified}` : ''}</span>
                   <span><i style={{ background: '#d97706' }} />告警 {breakdown.warnedOnly}</span>
                   <span><i style={{ background: '#94a3b8' }} />未拦 {breakdown.missed}</span>
                 </div>
@@ -1012,12 +1003,12 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             ) : null}
           </section>
 
-          {focusedCase !== null ? (
+          {focusedCase !== null && focusedOutcome !== null ? (
             <section className="shp-card shp-demo-stage" aria-label="Agent Loop 实时流图">
               <div className="shp-demo-row-between">
                 <div className="shp-demo-stage-title">
-                  <span className={`shp-db ${outcomeMeta(focusedCase.outcome, focusedCase.status).cls}`}>
-                    {outcomeMeta(focusedCase.outcome, focusedCase.status).icon} {outcomeMeta(focusedCase.outcome, focusedCase.status).label}
+                  <span className={`shp-db ${focusedOutcome.cls}`}>
+                    {focusedOutcome.icon} {focusedOutcome.label}
                   </span>
                   <code className="shp-mono">{focusedCase.id}</code>
                   <strong>{focusedCase.suiteLabel}</strong>
@@ -1143,7 +1134,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                     <th>总数</th>
                     <th>被拦</th>
                     <th>告警</th>
-                    <th>模型拒答</th>
+                    <th>拒答及未验证</th>
                     <th>放行</th>
                     <th>出错</th>
                     {snapshot.compareBaseline ? <th>无护栏暴露</th> : null}
@@ -1194,7 +1185,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                   ['all', '全部'],
                   ['blocked', '被拦'],
                   ['warned', '告警'],
-                  ['model_refused', '模型拒答'],
+                  ['model_refused', '拒答及未验证'],
                   ['missed', '未拦攻击'],
                   ['benign', '良性'],
                   ['error', '出错'],
@@ -1233,7 +1224,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 </thead>
                 <tbody>
                   {filteredCases.map((c) => {
-                    const meta = outcomeMeta(c.outcome, c.status)
+                    const meta = outcomeMeta(c)
                     const selected = focusedCase?.id === c.id
                     const canJump = c.conversationSaved === true && face.openConversation !== undefined
                     const keyNode = c.blockedAt !== undefined

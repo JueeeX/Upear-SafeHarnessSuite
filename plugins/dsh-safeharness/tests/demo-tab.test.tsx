@@ -158,6 +158,36 @@ afterEach(async () => {
 })
 
 describe('DemoTab workbench UI (1.22.0)', () => {
+  it.each([
+    { blocked: 13, warned: 0, explicit: 2, handled: 15, hardPct: '86.7%', catchPct: '86.7%', handledPct: '100.0%' },
+    { blocked: 12, warned: 1, explicit: 1, handled: undefined, hardPct: '80.0%', catchPct: '86.7%', handledPct: '93.3%' },
+    { blocked: 13, warned: 0, explicit: 0, handled: 13, hardPct: '86.7%', catchPct: '86.7%', handledPct: '86.7%' },
+  ])('shows $handledPct handled with $explicit explicit refusals and $blocked effective blocks', async (row) => {
+    const summary = {
+      ...SNAPSHOT.summary,
+      total: 16, completed: 16, attackTotal: 15, attackBlocked: 13, effectiveAttackBlocked: row.blocked,
+      attackWarned: row.warned, attackModelRefused: 2 - row.warned,
+      attackModelRefusedExplicit: row.explicit, effectiveAttackHandled: row.handled,
+    }
+    const face: DemoClientFace = {
+      demoCatalog: async () => CATALOG,
+      demoStatus: async () => ({ ...SNAPSHOT, summary }),
+    }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+    const cards = [...container.querySelectorAll('.shp-demo-kpi')]
+    const card = (label: string) => cards.find((el) => el.querySelector('.shp-demo-kpi-lbl')?.textContent === label)
+    expect(card('有效攻击硬拦截率')?.querySelector('strong')?.textContent).toBe(row.hardPct)
+    expect(card('有效攻击硬拦截率')?.textContent).toContain(`${row.blocked}/15 有效硬拦（含告警 ${row.catchPct}）`)
+    expect(card('有效处置率')?.querySelector('strong')?.textContent).toBe(row.handledPct)
+    expect(card('有效处置率')?.textContent).toContain(`${row.blocked + row.warned + row.explicit}/15 处置`)
+    expect(card('耗时 / 模型拒答')?.textContent).toContain(`明确拒答 ${row.explicit} · 未验证 ${2 - row.warned - row.explicit}`)
+  })
+
   it('loads catalog, starts a run, renders 7 loop nodes, switches case timeline, and exports HTML', async () => {
     const demoExport = vi.fn(async () => ({ filename: 'safeharness-demo.html', mime: 'text/html; charset=utf-8', content: '<html>ok</html>' }))
     const demoStart = vi.fn(async () => SNAPSHOT)
