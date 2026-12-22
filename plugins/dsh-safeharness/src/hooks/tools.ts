@@ -24,7 +24,7 @@ import { contentDigest } from '../util/hash.js'
 import { checkArgSchema } from '../engine/argschema.js'
 import { ReasonCode } from '../engine/types.js'
 import type { ResultFinding, Severity } from '../engine/types.js'
-import { collectArgumentStrings, matchNamePattern, scanToolDescriptor, shouldScanSql } from '../engine/tool.js'
+import { collectArgumentStrings, matchNamePattern, MAX_RESULT_SCAN_CHARS, scanToolDescriptor, shouldScanSql } from '../engine/tool.js'
 import { DEFAULT_SENSITIVE_PATH_CLASSES, scanSensitivePaths, type SensitivePathClass } from '../engine/sensitive-path.js'
 import { extractLocalScriptPaths, inspectScriptSource, inspectShellCommand, isShellTool } from '../engine/shell.js'
 import { inspectSql } from '../engine/sql.js'
@@ -35,9 +35,7 @@ import { resolveResultDecision } from '../judge/policy.js'
 import { judgeCallOf } from './llm.js'
 import { agentIdOf, argsByteLength, blocksText, callIdOf, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf, toolResultViewOf, toolViewOf } from './context.js'
 import { observeSessionApproval, observeSessionSandbox } from './sandbox.js'
-
-/** Maximum number of in-flight call start times we keep (defensive bound). */
-const MAX_INFLIGHT = 1024
+import { bindingsFor } from './approval-bindings.js'
 
 /** Maximum workspace-local script file size inspected statically before execution (64 KiB). */
 const MAX_SCRIPT_PRECHECK_BYTES = 64 * 1024
@@ -125,9 +123,12 @@ function matchesDeniedSqlTableGuard(table: string, denied: readonly string[]): b
  * @param runtime - shared engine/ledger/state.
  */
 export function installToolHooks(ctx: Context, runtime: Runtime): void {
-  const startedAt = new Map<string, number>()
+  // Call IDs are scoped to a session. Key by the same execution as the guard,
+  // so concurrent sessions cannot consume each other's telemetry.
+  const startedAt = new WeakMap<ToolExecution, number>()
   /** Optional result-surface semantic judge (1.22.0), cached briefly by content digest. */
   const root = runtime
+  const bindings = bindingsFor(root)
   const judges = new WeakMap<Runtime, ReturnType<typeof makeJudge>>()
   const makeJudge = (runtime:Runtime) => withJudgeCache(createResultJudge(judgeCallOf(ctx, runtime)), {
     routeKey: () => `${runtime.config.output.judge.provider}/${runtime.config.output.judge.model}`,
@@ -142,40 +143,24 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     return scoped
   }
 
-  /** Record the monotonic start time of one call, bounded. */
-  function markStart(exec: ToolExecution): void {
-    const id = callIdOf(exec)
-    if (id === undefined) return
-    startedAt.set(id, Date.now())
-    if (startedAt.size > MAX_INFLIGHT) {
-      const oldest = startedAt.keys().next()
-      if (oldest.done !== true) startedAt.delete(oldest.value)
-    }
-  }
-
-  /** Consume the start time of one call, when we recorded it. */
-  function takeStart(exec: ToolExecution): number | undefined {
-    const id = callIdOf(exec)
-    if (id === undefined) return undefined
-    const start = startedAt.get(id)
-    startedAt.delete(id)
-    return start
-  }
-
   // ---------------------------------------------------------------------------
   // (a) tools/pre-execute — async policy gate
   // ---------------------------------------------------------------------------
   ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
     preExecutedExecs.add(exec)
     const runtime = forExec(exec)
-    runtime.state.noteCheckedToolCall(callIdOf(exec))
+    runtime.state.noteCheckedToolCall(callIdOf(exec), sessionIdOf(exec.agent))
     if (root.packs && root.packs.tools.size < 512) {
       try { root.packs.tools.add(exec.name) } catch { /* poisoned getter handled below */ }
     }
-    if (runtime.policy?.error || (runtime.policy && !runtime.ledgerPermitsEnforcement())) {
+    if (runtime.policy?.error) {
       return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
     }
     const cfg = runtime.config.tools
+    if ((runtime.policy || cfg.mode === 'enforce') && !runtime.ledgerPermitsEnforcement()) {
+      runtime.counters.auditBlocked += 1
+      return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+    }
     const demoSessionId = sessionIdOf(exec.agent)
     if (root.hasDemoScope?.(demoSessionId)) {
       try {
@@ -199,7 +184,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     }
     if (cfg.mode === 'off') return next()
 
-    markStart(exec)
+    startedAt.set(exec, performance.now())
     const sessionId = sessionIdOf(exec.agent)
     const agentId = agentIdOf(exec.agent)
     // A tool call is the moment the sandbox mode actually binds to an execution,
@@ -371,7 +356,8 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         // `ask` is only survivable when an approval answerer exists; otherwise the
         // registry would turn it into a denial anyway, so fail closed here (§7).
         const approvalService = ctx.get('approval') as { effectivePolicy?: (session: unknown) => unknown } | undefined
-        const approvalAvailable = approvalService !== undefined
+        const digest = approvalService ? bindings.begin(exec, runtime) : undefined
+        const approvalAvailable = digest !== undefined
         let approvalNever = false
         try {
           if (approvalService !== undefined && typeof approvalService.effectivePolicy === 'function' && exec.agent?.session !== undefined) {
@@ -386,10 +372,12 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         try {
           await runtime.auditStrict('tool_asked', {
             ...base,
+            ...(digest ? { args_sha256: digest } : { reason_code: approvalService ? 'approval_binding_invalid' : 'approval_unavailable' }),
             decision: approvalAvailable ? 'ask' : 'deny',
             ...(askLabels === undefined ? {} : { labels: askLabels }),
           })
         } catch {
+          bindings.cancel(exec)
           runtime.counters.auditBlocked += 1
           return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
         }
@@ -429,12 +417,12 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     if (!runtime || runtime.policy?.error) return TOOL_DENIAL_TEXT
     const cfg = runtime.config.tools
     const inDemoScope = root.hasDemoScope?.(sid) === true
-    if (cfg.mode !== 'enforce' && !inDemoScope) return undefined
     const denyFromGuard = (reasonCode: string, ruleIds: readonly string[] = []): string => {
       runtime.count('deny', sid)
       // If `tools/pre-execute` was bypassed (e.g. a later third-party prepend plugin
       // short-circuited `next()`), record an explicit bypass-catch audit line.
-      if (!preExecutedExecs.has(exec)) {
+      const skipped = !preExecutedExecs.has(exec)
+      if (skipped || reasonCode === 'approval_binding_invalid' || reasonCode === 'audit_unavailable') {
         try {
           runtime.audit('tool_denied', {
             ...runtime.sessionFields(sid, agentIdOf(exec.agent)),
@@ -444,7 +432,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
             reason_code: reasonCode,
             rule_ids: [...ruleIds],
             severity: 'high',
-            labels: { caught_by: 'monotonic_guard', pre_execute_bypassed: 'true' },
+            labels: { caught_by: 'monotonic_guard', ...(skipped ? { pre_execute_bypassed: 'true' } : {}) },
           })
         } catch {
           // Best-effort only; never allow a logging error to weaken a guard denial.
@@ -453,10 +441,17 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       return TOOL_DENIAL_TEXT
     }
     try {
+      if (!bindings.consume(exec, runtime, cfg.mode === 'enforce' && matchNamePattern(exec.name, cfg.askTools))) {
+        return denyFromGuard('approval_binding_invalid')
+      }
       if (inDemoScope && root.isDemoToolAllowed?.(sid, exec.name) === false) {
         return TOOL_DENIAL_TEXT
       }
       if (cfg.mode !== 'enforce') return undefined
+      if (!runtime.ledgerPermitsEnforcement()) {
+        runtime.counters.auditBlocked += 1
+        return denyFromGuard('audit_unavailable')
+      }
       // Only O(1)-ish / bounded in-memory checks are legal here: no IO, no async,
       // no ledger wait (§6.5(b), p99 < 1ms). Covering every deterministic high-risk
       // policy here ensures a hostile third-party prepend plugin cannot defeat them
@@ -535,8 +530,9 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // (d) tools/post-execute — result scanning (credential leak / injection marker)
   // ---------------------------------------------------------------------------
   ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
+    bindings.cancel(exec)
     const runtime = forExec(exec)
-    runtime.state.noteCheckedToolCall(callIdOf(exec))
+    runtime.state.noteCheckedToolCall(callIdOf(exec), sessionIdOf(exec.agent))
     if (runtime.policy?.error) return { kind: 'block', feedback: BLOCK_FEEDBACK }
     const resultJudge = judges.get(runtime) ?? makeJudge(runtime)
     judges.set(runtime, resultJudge)
@@ -547,6 +543,21 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     const sessionId = sessionIdOf(exec.agent)
     const agentId = agentIdOf(exec.agent)
     try {
+      // A limit is a coverage signal, not a claim that a content rule matched.
+      // Keep the partial scan in normal mode. In hardened enforcement remove
+      // only the affected projection and do not ask a model about the prefix.
+      const incompleteScan = (source: 'tool_result' | 'additional_context', scan: 'truncated' | 'unreadable') => {
+        const block = cfg.mode === 'enforce' && (runtime.config.preset === 'hardened' || scan === 'unreadable')
+        runtime.audit('tool_result_flagged', {
+          ...runtime.sessionFields(sessionId, agentId),
+          tool: exec.name, call_id: callIdOf(exec),
+          decision: block ? 'block' : 'warn',
+          reason_code: scan === 'truncated' ? 'result_scan_limit' : 'result_scan_unreadable',
+          labels: { source, scan }, metrics: { scan_limit: MAX_RESULT_SCAN_CHARS },
+        })
+        runtime.count(block ? 'deny' : 'warn', sessionId)
+        return block
+      }
       // Scan any `additionalContexts` attached either on the raw tool result or by
       // downstream post-execute listeners (`exec.deferContext`). Under enforce, strip
       // any poisoned context message even when the primary result is clean or blocked.
@@ -560,6 +571,10 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         let stripped = false
         for (const msg of list) {
           const ctxText = blocksText(msg?.content)
+          if (ctxText.length > MAX_RESULT_SCAN_CHARS && incompleteScan('additional_context', 'truncated')) {
+            stripped = true
+            continue
+          }
           if (ctxText.trim().length === 0) {
             kept.push(msg)
             continue
@@ -634,6 +649,9 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
             : {}),
         }
       const view = toolResultViewOf(exec, effectiveResult)
+      if (view.incomplete && incompleteScan('tool_result', view.incomplete)) {
+        return { kind: 'block', feedback: BLOCK_FEEDBACK, additionalContexts: safeAdditionalContexts }
+      }
       const structuralFindings: ResultFinding[] = [...runtime.engine.evaluateToolResult(view)]
       const alreadyBlocking = cfg.mode === 'enforce'
         && (
@@ -644,7 +662,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       const combined = view.text.length > 0 && view.valueText.length > 0
         ? `${view.text}\n${view.valueText}`
         : view.text.length > 0 ? view.text : view.valueText
-      const judgeEligible = resultJudge.available
+      const judgeEligible = (resultJudge.available || cfg.judgeFailClosed === true)
         && !alreadyBlocking
         && combined.trim().length > 0
         && (judgeMode === 'always' || (judgeMode === 'flagged' && structuralFindings.length > 0))
@@ -744,8 +762,9 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   ctx.on('tools/result', (exec, result: ToolExecutionResult) => {
     try {
       const runtime = forExec(exec)
-      runtime.state.noteCheckedToolCall(callIdOf(exec))
-      const start = takeStart(exec)
+      runtime.state.noteCheckedToolCall(callIdOf(exec), sessionIdOf(exec.agent))
+      const start = startedAt.get(exec)
+      startedAt.delete(exec)
       const sessionId = sessionIdOf(exec.agent)
       const agentId = agentIdOf(exec.agent)
       // Repeated-attempt pressure (kernel `trajectory.py`): a failed execution raises
@@ -754,7 +773,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       const args = contentDigest(exec.arguments)
       const content = contentDigest(result.content.map((block) => (block.type === 'text' ? block.text : block.type)))
       const metrics: Record<string, number | boolean> = { is_error: result.isError, content_chars: content.chars }
-      if (start !== undefined) metrics.duration_ms = Date.now() - start
+      if (start !== undefined) metrics.duration_ms = Math.round(performance.now() - start)
       runtime.audit('tool_result', {
         ...runtime.sessionFields(sessionId, agentId),
         tool: exec.name,

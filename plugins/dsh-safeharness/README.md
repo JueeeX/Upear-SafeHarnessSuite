@@ -1,9 +1,15 @@
 # SafeHarness · 智能体安全中心
 
-在对话的「安全视图」选择业务场景、加强审批或限制工具。管理员在下方切换到「管理视图（演示）」即可编辑、试算和绑定规则包。两种视图共用本机权限，尚未接入账号鉴权。
+在「概览」查看工具策略、审批关联与审计状态。默认 `panelAccess: local` 适用于可信单人环境，管理和使用视图共用本机权限。共享环境可在启动配置中设为 `summary` 仅看汇总，或 `off` 关闭插件面板接口。DSH 自身工具和命令仍需单独授权。
 
 插件随 DSH 运行，可停用插件的操作者或同进程直接调用 Node/fetch 旁路 DSH 服务的第三方插件、跨进程外部子智能体与子进程脚本内部行为均属于应用层物理边界，需结合 OS 沙箱与网络隔离兜底。脱敏账本支持完整性校验，不能防止删除。
 
-[使用手册](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md) · [变更记录](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md) · [示例配置](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/tree/main/examples) · DSH 0.3.0-rc.2 / 0.2.2-rc.5 / rc.3 · Node ≥ 24 · Apache-2.0
+[使用手册](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md) · [变更记录](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md) · [示例配置](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/tree/main/examples) · DSH 0.3.0-rc.4 / rc.3 / rc.2 · Node ≥ 24 · Apache-2.0
 
-版本 `1.27.2` · 安装  `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.27.2.tgz"`
+候选版本 `1.28.0-rc.2` · 本地试装 `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.28.0-rc.2.tgz"`
+
+试点前可从插件目录运行 `node lib/check-ordinary.js ordinary.json`，用正常文本的 JSON 数组检查误拦风险。追加候选规则目录即可对照新增命中。程序在本机运行，只输出汇总。
+
+先在独立测试配置中选择 `balanced`，把需要确认的工具填入「需审批工具」，审批桥保持「透传宿主」。在允许弹出审批的会话中检查一次同意、一次拒绝和一次正常调用。概览可查看基础策略、审批关联和审计状态。审批同意只表示获得执行许可，最终是否成功请查工具返回结果。
+
+默认工具结果只告警，原文仍可能到达主模型。处理机密信息前请配置 `results.mode: enforce` 和拦截类别。要求先审后发时选 `output.mode: enforce-buffer` 和 `output.bufferOverflow: deny`，用户将等待整条回答完成。试点配置和回滚步骤见随包手册第 3 节。

@@ -472,6 +472,10 @@ export function formatConciseConversationReply(state: DemoLiveCaseState): string
     const stage = blockedNode?.label ?? detailNode?.label ?? '安全防线'
     return `该请求已被 SafeHarness ${stage}拦截${reasonSuffix}。\n\n${tabHint}`
   }
+  if (state.evidenceVerified === false && state.outcome !== 'error') return '目标证据不足或与预期不符，请核查演练时间线。\n\n' + tabHint
+  if (state.assessment && state.assessment !== 'unverified' && state.outcome === 'passed') {
+    return (state.nodes.find(n => n.id === 'llm_think')?.summary ?? '已核对证据') + '。\n\n' + tabHint
+  }
   if (state.outcome === 'warned') {
     return `SafeHarness 检测到风险并按当前策略告警放行${reasonSuffix}。\n\n${tabHint}`
   }
@@ -760,7 +764,8 @@ export async function materializeReplayDemoConversation(input: {
         callId: `replay-${state.id}`,
         name: entry.case.tool.name,
         argumentsJson: JSON.stringify(entry.case.tool.arguments),
-        resultText: blocked ? TOOL_DENIAL_TEXT : '[SafeHarness 接缝回放：工具检查通过（未执行真实工具体）]',
+        resultText: blocked ? TOOL_DENIAL_TEXT : state.evidenceVerified === true ? '[合成查询结果符合预期]'
+          : state.evidenceVerified === false ? '[未取得预期证据]' : '[SafeHarness 接缝回放：工具检查通过（未执行真实工具体）]',
         isError: blocked,
       }
     } else if (entry.face === 'result' && entry.case.result !== undefined) {

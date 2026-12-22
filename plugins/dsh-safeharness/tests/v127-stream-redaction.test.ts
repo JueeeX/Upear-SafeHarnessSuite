@@ -87,6 +87,22 @@ describe('v1.27.0 extended credential patterns & benign placeholders', () => {
 })
 
 describe('v1.27.0 sliding-window streaming credential redaction (P0 fix)', () => {
+  it('keeps the same incremental redaction contract after a small buffer falls back to streaming', async () => {
+    const { host, runtime } = createFakeHost({
+      config: { preset: 'balanced', output: { mode: 'enforce-buffer', bufferMaxChars: 5, bufferOverflow: 'warn' } },
+    })
+    installLlmHook(host.ctx as never, runtime)
+    const sample = `Report key: ${OPENAI_SECRET} end of line`
+    const out = await collect(host.emitStream('llm/stream', { sessionId: 's-short' }, async function* () {
+      for (const chunk of chunkText(sample, 1)) yield chunk
+    }))
+    const expected = redactCredentialValues(sample)
+    expect(expected.count).toBe(1)
+    expect(joinedText(out)).toBe(expected.text)
+    expect(out.find(c => c.type === 'block-end')).toMatchObject({ block: { text: expected.text } })
+    expect(JSON.stringify(out)).not.toContain(OPENAI_SECRET)
+  })
+
   it('redacts secrets in long replies (>1000 chars) split into 3-char chunks', async () => {
     const { host, runtime } = createFakeHost({ config: { preset: 'balanced', output: { mode: 'warn' } } })
     installLlmHook(host.ctx as never, runtime)

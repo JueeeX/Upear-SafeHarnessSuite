@@ -199,6 +199,60 @@ describe('ledger writes and hash chain', () => {
     await ledger.close()
   })
 
+  it('reports malformed complete records in the verified window, while queries recover readable rows', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const ledger = createLedger(optionsFor(dir))
+    await ledger.append('tool_checked', { decision: 'allow' })
+    await ledger.append('tool_checked', { decision: 'deny' })
+    await ledger.close()
+    const path = ledgerFile(dir)
+    const [first, second] = readLines(path)
+    writeFileSync(path, `${first}\ninvalid-ndjson\n${second}\n`, 'utf8')
+    await expect(ledger.verifyChain(1)).resolves.toMatchObject({ ok: true, checked: 1 })
+    await expect(ledger.verifyChain(2)).resolves.toMatchObject({ ok: false, status: 'corrupted' })
+    await expect(ledger.verifyChain()).resolves.toMatchObject({ ok: false, status: 'corrupted' })
+    await expect(ledger.query({ limit: 2 })).resolves.toHaveLength(2)
+  })
+
+  it('does not report success after only reading the first segment of the active file', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const ledger = createLedger(optionsFor(dir))
+    await ledger.append('tool_checked', { decision: 'allow' })
+    await ledger.append('tool_checked', { decision: 'deny' })
+    await ledger.close()
+    const path = ledgerFile(dir)
+    const [first, second] = readLines(path)
+    writeFileSync(path, `${first}\n${first}\n${second?.replace('"decision":"deny"', '"decision":"allow"')}\n`, 'utf8')
+    for (const tail of [undefined, 3]) {
+      await expect(ledger.verifyChain(tail)).resolves.toMatchObject({ ok: false, status: 'corrupted' })
+    }
+  })
+
+  it('checks the unfinished tail without parsing it as a valid query row across windows', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const ledger = createLedger(optionsFor(dir))
+    await ledger.append('tool_checked', { decision: 'allow' })
+    await ledger.close()
+    const path = ledgerFile(dir)
+    writeFileSync(path, readFileSync(path, 'utf8') + '{"note":"' + 'x'.repeat(130_000), 'utf8')
+    for (const tail of [undefined, 5]) {
+      await expect(ledger.verifyChain(tail)).resolves.toMatchObject({ ok: false, status: 'corrupted' })
+    }
+    await expect(ledger.query({ limit: 2 })).resolves.toHaveLength(1)
+  })
+
+  it('surfaces oversize audit records instead of verifying just the readable prefix', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const ledger = createLedger(optionsFor(dir))
+    await ledger.append('tool_checked', { decision: 'allow' })
+    await ledger.close()
+    const path = ledgerFile(dir)
+    writeFileSync(path, readFileSync(path, 'utf8') + ' '.repeat(1100 * 1024) + '\n', 'utf8')
+    for (const tail of [undefined, 3]) {
+      await expect(ledger.verifyChain(tail)).rejects.toThrow('audit record exceeds read limit')
+    }
+  })
+
   it('detects a single tampered field and reports the sequence', async () => {
     const dir = join(makeTempRoot(), 'ledger')
     const ledger = createLedger(optionsFor(dir))
@@ -460,6 +514,52 @@ describe('rotation', () => {
 // ---------------------------------------------------------------------------
 
 describe('serialized writes', () => {
+  it('does not append without the writer lock and recovers once it is available', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const ledger = createLedger(optionsFor(dir))
+    const lock = ledgerFile(dir) + '.lock'
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      writeFileSync(lock, 'held', 'utf8')
+      const results = await Promise.allSettled([
+        ledger.append('tool_checked', { session: 's1' }),
+        ledger.append('tool_checked', { session: 's2' }),
+      ])
+      expect(results.map(r => r.status)).toEqual(['rejected', 'rejected'])
+      expect(readFileSync(lock, 'utf8')).toBe('held')
+      expect(statSync(ledgerFile(dir)).size).toBe(0)
+      expect(ledger.stats).toMatchObject({ writable: false, failures: 2, records: 0 })
+      expect(warning).toHaveBeenCalledTimes(1)
+      rmSync(lock)
+      await ledger.append('tool_checked', { session: 'again' })
+      expect(ledger.stats).toMatchObject({ writable: true, records: 1, lastSeq: 1 })
+      await expect(ledger.verifyChain()).resolves.toMatchObject({ ok: true, checked: 1 })
+    } finally {
+      warning.mockRestore()
+      await ledger.close()
+    }
+  })
+
+  it('yields the event loop inside a burst and preserves all rows through close and rotation', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const ledger = createLedger(optionsFor(dir, { rotateMb: 0.04 }))
+    const interleave = new Promise<number>(resolve => setImmediate(() => resolve(ledger.stats.records)))
+    const writes = Array.from({ length: 400 }, (_, index) =>
+      ledger.append('tool_checked', { session: 'bulk', metrics: { index } }))
+    await Promise.all([...writes, ledger.close()])
+    expect(await interleave).toBeLessThan(400)
+    const files = [...rotatedFiles(dir), LEDGER_FILENAME]
+    expect(files.length).toBeGreaterThan(1)
+    const rows = files.flatMap(name => {
+      const records = readRecords(join(dir, name))
+      expect(verifyOffline(records)).toBe(true)
+      return records
+    })
+    expect(rows.map(row => row.seq)).toEqual(Array.from({ length: 400 }, (_, index) => index + 1))
+    expect(rows.map(row => row.metrics?.index)).toEqual(Array.from({ length: 400 }, (_, index) => index))
+    expect(ledger.stats).toMatchObject({ records: 400, lastSeq: 400, failures: 0 })
+  })
+
   it('serializes 20 concurrent appends with no interleaving or corruption', async () => {
     const dir = join(makeTempRoot(), 'ledger')
     const ledger = createLedger(optionsFor(dir))
@@ -608,6 +708,17 @@ describe('query', () => {
 
     await expect(ledger.verifyChain(50)).resolves.toEqual({ ok: true, status: 'ok', checked: 50 })
     await expect(ledger.verifyChain()).resolves.toEqual({ ok: true, status: 'ok', checked: total })
+  })
+
+  it('distinguishes a missing previously populated file from an unused ledger', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const ledger = createLedger(optionsFor(dir))
+    await ledger.append('tool_checked', { decision: 'allow' })
+    await ledger.close()
+    rmSync(ledgerFile(dir))
+    await expect(ledger.query()).rejects.toThrow(/ledger read failed/)
+    await expect(ledger.verifyChain()).rejects.toThrow(/ledger read failed/)
+    await expect(ledger.verifyChain(20)).rejects.toThrow(/ledger read failed/)
   })
 
   it('returns an empty page when the ledger file does not exist yet', async () => {

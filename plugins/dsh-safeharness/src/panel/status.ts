@@ -10,6 +10,7 @@
  * @module
  */
 import type { LedgerRecord } from '../audit/types.js'
+import { summarizeApprovals } from '../audit/approvals.js'
 import type { Runtime } from '../runtime.js'
 import type { SessionSummary } from '../state.js'
 import { VERSION } from '../version.js'
@@ -70,6 +71,8 @@ const SYSTEM_FAULT_REASONS: ReadonlySet<string> = new Set([
   'internal_error',
   'input_judge_unavailable',
   'output_judge_unavailable',
+  'output_buffer_limit',
+  'audit_unavailable',
   'result_judge_unavailable',
   'input_engine_unavailable',
   'pack_unavailable',
@@ -96,6 +99,7 @@ export function shortSessionId(sessionId: string): string {
 
 /** True when one ledger record belongs in the panel's event list. */
 function isPanelEvent(record: LedgerRecord): boolean {
+  if (record.kind === 'approval_decided') return true
   // `tool_result` is pure observation (every finished call writes one, including
   // the error result of a call we just denied); it is not a disposition.
   if (record.kind === 'tool_result') return false
@@ -120,7 +124,9 @@ function toPanelEvent(
     ...(record.labels?.policy_hash ? {policyHash:record.labels.policy_hash,packs:record.labels.packs} : {}),
     kind: record.kind,
     decision: record.decision ?? '',
-    reasonCode: record.reason_code === 'approval_allowed_once' && record.labels?.decided_by
+    reasonCode: record.kind === 'tool_asked' && record.labels?.host_will_auto_reject === 'true'
+      ? 'approval_host_never'
+      : record.reason_code === 'approval_allowed_once' && record.labels?.decided_by
       ? 'approval_' + record.labels.decided_by + '_allowed' : record.reason_code ?? '',
     ...(record.tool === undefined ? {} : { tool: record.tool }),
     ...(typeof record.call_id === 'string' && record.call_id.length > 0 ? { callId: record.call_id } : {}),
@@ -207,6 +213,8 @@ function toPanelRules(runtime: Runtime, hits: ReadonlyMap<string, number>): Pane
 
 /** Live facts `apply()` owns but the runtime does not. */
 export interface PanelFacts {
+  readonly approvalRegistered?: () => boolean
+  readonly guardRegistered?: () => boolean
   /** Engine identity/health; defaults to the built-in engine when absent. */
   readonly engine?: () => PanelEngine
   /** Extra rules directory (empty means packaged rules only). */
@@ -242,7 +250,8 @@ export async function buildPanelPayload(
 ): Promise<PanelPayload> {
   const stats = runtime.ledger.stats
   const counters = runtime.counters
-  const summaries = safeSessions(runtime)
+  const summaryOnly = runtime.config.panelAccess === 'summary'
+  const summaries = summaryOnly ? [] : safeSessions(runtime)
   const bySession = new Map(summaries.map(summary => [summary.sessionId, summary]))
   const sessionFacts = (session: string): { workspace?: string; title?: string } | undefined => {
     const summary = bySession.get(session)
@@ -254,15 +263,19 @@ export async function buildPanelPayload(
   }
 
   let scanned = 0
+  let readFailed = stats.enabled && !stats.writable && stats.lastSeq === 0
+  let approvals = summarizeApprovals([])
   let recentEvents: PanelEvent[] = []
   try {
     const records = await runtime.ledger.query({ limit: PANEL_SCAN_LIMIT })
     scanned = records.length
-    recentEvents = records
+    approvals = summarizeApprovals(records)
+    recentEvents = summaryOnly ? [] : records
       .filter(isPanelEvent)
       .slice(-PANEL_EVENT_LIMIT)
       .map(record => toPanelEvent(record, sessionFacts))
   } catch {
+    readFailed = true
     scanned = 0
     recentEvents = []
   }
@@ -297,7 +310,10 @@ export async function buildPanelPayload(
     .slice(0, PANEL_SESSION_LIMIT)
 
   const judgeCfg = runtime.config.output?.judge
-  const judgeFact: PanelJudgeFact = facts.judge?.() ?? {
+  const judgeFact: PanelJudgeFact = summaryOnly ? {
+    enabled: judgeCfg?.enabled === true, scope: judgeCfg?.scope ?? 'flagged',
+    provider: '', model: '', available: false,
+  } : facts.judge?.() ?? {
     enabled: judgeCfg?.enabled === true,
     scope: judgeCfg?.scope ?? 'flagged',
     provider: judgeCfg?.provider ?? '',
@@ -307,6 +323,14 @@ export async function buildPanelPayload(
 
   return {
     generatedAt: new Date().toISOString(),
+    ...(summaryOnly ? { summaryOnly: true } : {}),
+    protection: {
+      approvalRegistered: facts.approvalRegistered?.(),
+      guardRegistered: facts.guardRegistered?.(),
+      auditRequired: runtime.config.audit?.required === true,
+      readFailed,
+      approvals,
+    },
     version: VERSION,
     preset: runtime.config.preset,
     uptimeMs: Date.now() - startedAt,
@@ -317,8 +341,8 @@ export async function buildPanelPayload(
       count: runtime.engine.ruleCount,
       chains: runtime.engine.chainCount,
     },
-    rulesDetail: toPanelRules(runtime, ruleHits(recentEvents)),
-    rulesDir: facts.rulesDir?.() ?? '',
+    rulesDetail: summaryOnly ? [] : toPanelRules(runtime, ruleHits(recentEvents)),
+    rulesDir: summaryOnly ? '' : facts.rulesDir?.() ?? '',
     modes: {
       input: runtime.config.input.mode,
       tools: runtime.config.tools.mode,
@@ -340,12 +364,12 @@ export async function buildPanelPayload(
       records: stats.records,
       failures: stats.failures,
       lastWriteAt: stats.lastWriteAt ?? null,
-      path: stats.path !== undefined && stats.path.length > 0 ? stats.path : null,
+      path: !summaryOnly && stats.path !== undefined && stats.path.length > 0 ? stats.path : null,
     },
     engine: facts.engine?.() ?? { kind: 'builtin', status: 'ready', rulesStale: false, pending: 0, badLines: 0 },
-    draft: facts.draft?.() ?? NO_DRAFT,
+    draft: summaryOnly ? NO_DRAFT : facts.draft?.() ?? NO_DRAFT,
     judge: judgeFact,
-    schedule: facts.schedule?.() ?? NO_SCHEDULE,
+    schedule: summaryOnly ? NO_SCHEDULE : facts.schedule?.() ?? NO_SCHEDULE,
     recentEvents,
     eventWindow: {
       scanned,

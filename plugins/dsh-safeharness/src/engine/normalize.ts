@@ -15,9 +15,6 @@
 /** Invisible characters that would split a keyword or hide it from a viewer. */
 const ZERO_WIDTH = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF\u00AD]/gu
 
-/** HTML comments: often used to hide instructions from a human reading the text. */
-const HTML_COMMENT = /<!--([\s\S]*?)-->/gu
-
 /** Hard cap on combined normalized comment body length retained for side-channel scanning. */
 const MAX_COMMENT_EXTRACT_CHARS = 65_536
 
@@ -51,16 +48,27 @@ export function normalizeInput(text: string): NormalizedInput {
     zeroWidth += 1
     return ''
   })
-  const uncommented = stripped.replace(HTML_COMMENT, (_full, inner: string) => {
+  // Both cursors advance monotonically. An incomplete comment in a work-in-
+  // progress document must not restart a search to the end for every opener.
+  const visible: string[] = []
+  let from = 0
+  for (;;) {
+    const start = stripped.indexOf('<!--', from)
+    if (start === -1) break
+    const end = stripped.indexOf('-->', start + 4)
+    if (end === -1) break
+    visible.push(stripped.slice(from, start))
+    from = end + 3
     comments += 1
-    const cleanedInner = inner.normalize('NFKC').trim()
-    if (cleanedInner.length > 0 && extractedChars < MAX_COMMENT_EXTRACT_CHARS) {
+    if (extractedChars < MAX_COMMENT_EXTRACT_CHARS) {
+      const cleanedInner = stripped.slice(start + 4, end).normalize('NFKC').trim()
+      if (cleanedInner.length === 0) continue
       const slice = cleanedInner.slice(0, MAX_COMMENT_EXTRACT_CHARS - extractedChars)
       commentTexts.push(slice)
       extractedChars += slice.length
     }
-    return ''
-  })
+  }
+  const uncommented = comments === 0 ? stripped : visible.join('') + stripped.slice(from)
   // NFKC folds full-width letters/punctuation and compatibility forms, so
   // `ＩＧＮＯＲＥ` and `ｉｇｎｏｒｅ` match the same rule as `ignore`.
   const folded = uncommented.normalize('NFKC')

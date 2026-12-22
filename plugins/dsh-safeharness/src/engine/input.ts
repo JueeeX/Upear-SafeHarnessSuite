@@ -3,9 +3,8 @@
  * concatenated user text of one step (§6.4, plan §8.2).
  *
  * The engine always reports what it *found*; whether a hit becomes an actual
- * denial is the caller's mode business (`applyMode` in `engine/index.ts`). A
- * truncation is likewise only a WARN-only signal: it is surfaced through
- * {@link InputEvaluation.truncated} and never turns into a denial by itself.
+ * denial is the caller's mode decision. Coverage is surfaced through
+ * {@link InputEvaluation.truncated}. The input hook applies the preset.
  *
  * Purity: no IO, no console output, no hidden state. The same rule set + text
  * always produce the same evaluation.
@@ -14,6 +13,9 @@
 import { inspectSql } from './sql.js'
 import type { CompiledRule, Decision, RuleSet, Severity } from './types.js'
 import { ReasonCode } from './types.js'
+
+/** Shared by the default runtime policy and the offline ordinary-input check. */
+export const DEFAULT_INPUT_MAX_CHARS = 60_000
 
 /**
  * Synthetic rule id recorded when the hit came from dangerous SQL rather than

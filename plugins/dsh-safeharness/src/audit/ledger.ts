@@ -20,9 +20,9 @@
  *     active file before the next record is built, the sequence number continues
  *     across files, and the new file's first record carries `chain_start`.
  *
- * All IO here is deliberately synchronous inside the queue step: one
- * `appendFileSync` per record is both the simplest and the most obviously
- * serialized thing the Node event loop can do.
+ * A bounded group shares one descriptor while the writer lock is held. Each
+ * row remains a distinct append with its own rollback point. Bursts yield
+ * between groups so unrelated timers and tool calls continue to run.
  * @module
  */
 import {
@@ -71,6 +71,8 @@ const WARN_INTERVAL_MS = 30_000
 const CHUNK_BYTES = 64 * 1024
 /** A ledger line longer than this is corruption, not a record. */
 const MAX_LINE_BYTES = 1024 * 1024
+/** Yield both the event loop and the file lock between groups in a burst. */
+const MAX_WRITES_PER_LOCK = 128
 /** Recursion cap for {@link recoverTailSync}'s broken-line trimming. */
 const MAX_RECOVERY_TRIMS = 16
 
@@ -207,14 +209,12 @@ const LOCK_STALE_MS = 10_000
 
 /** Non-blocking delay for lock contention backoff (never freezes the Node event loop; 1.27.0). */
 function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    timer.unref?.()
-  })
+  // A pending mandatory append must complete or reject even during shutdown.
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 /**
- * Best-effort exclusive cross-process lockfile around one ledger drain batch.
+ * Exclusive cross-process lockfile around one ledger drain batch.
  * Prevents two profiles sharing a single `audit.dir` from reading the same tail and
  * forking the hash chain. Uses non-blocking backoff when contended and evicts stale
  * lockfiles left by crashed processes (1.27.0).
@@ -230,7 +230,7 @@ async function withAppendLockAsync<T>(activePath: string, fn: () => T): Promise<
       break
     } catch (error) {
       const code = (error as { code?: unknown }).code
-      if (code !== 'EEXIST') break
+      if (code !== 'EEXIST') throw error
       try {
         const age = Date.now() - statSync(lockPath).mtimeMs
         if (age > LOCK_STALE_MS) {
@@ -244,15 +244,14 @@ async function withAppendLockAsync<T>(activePath: string, fn: () => T): Promise<
       await sleepMs(delay)
     }
   }
+  if (!acquired) throw Object.assign(new Error('audit writer lock busy'), { code: 'EBUSY' })
   try {
     return fn()
   } finally {
-    if (acquired) {
-      try {
-        unlinkSync(lockPath)
-      } catch {
-        // Lock already removed; nothing else to clean up.
-      }
+    try {
+      unlinkSync(lockPath)
+    } catch {
+      // A stale lock is recovered by the next writer.
     }
   }
 }
@@ -263,60 +262,55 @@ async function withAppendLockAsync<T>(activePath: string, fn: () => T): Promise<
  * is self-consistent and every `prev_sha256` resolves to an earlier record
  * (`forked`), and real corruption/tampering/truncation (`corrupted`).
  */
-function verifyRecords(records: readonly LedgerRecord[]): ChainVerification {
+function chainVerifier() {
   let expectedPrev: string | undefined
   let checked = 0
   let firstForkSeq: number | undefined
+  let failure: ChainVerification | undefined
   const seen = new Set<string>()
   const childCount = new Map<string, number>()
 
-  for (const record of records) {
-    if (record.chain_start === true) {
-      expectedPrev = undefined
-      seen.clear()
-      childCount.clear()
+  function visit(record: LedgerRecord | undefined): boolean {
+    // Rotation always starts a new file. Only the first record in the window
+    // may start a chain. A slice can legitimately start midway through one.
+    if (record === undefined || (record.chain_start === true && checked > 0)) {
+      failure = { ok: false, status: 'corrupted', checked, brokenAt: record?.seq ?? checked + 1 }
+      return true
     }
     const copy: Record<string, unknown> = Object.fromEntries(Object.entries(record))
     delete copy.sha256
-    const actual = sha256Hex(canonicalJson(copy))
-    if (actual !== record.sha256) {
-      return { ok: false, status: 'corrupted', checked, brokenAt: record.seq }
+    const prev = record.prev_sha256
+    // Records written with hashChain disabled have a digest but no link.
+    // The current setting need not match the setting when the row was written.
+    if (sha256Hex(canonicalJson(copy)) !== record.sha256
+      || (expectedPrev !== undefined && prev !== undefined && !seen.has(prev))) {
+      failure = { ok: false, status: 'corrupted', checked, brokenAt: record.seq }
+      return true
     }
-    checked += 1
-    if (record.prev_sha256 !== undefined) {
-      if (expectedPrev !== undefined && record.prev_sha256 !== expectedPrev) {
-        if (!seen.has(record.prev_sha256)) {
-          return { ok: false, status: 'corrupted', checked: checked - 1, brokenAt: record.seq }
-        }
-        firstForkSeq ??= record.seq
-      }
-      if (seen.has(record.prev_sha256)) {
-        childCount.set(record.prev_sha256, (childCount.get(record.prev_sha256) ?? 0) + 1)
-      }
+    if (prev !== undefined && expectedPrev !== undefined) {
+      if (prev !== expectedPrev) firstForkSeq ??= record.seq
+      childCount.set(prev, (childCount.get(prev) ?? 0) + 1)
     }
     seen.add(record.sha256)
     expectedPrev = record.sha256
-    if (record.chain_start === true && checked > 1) break
+    checked++
+    return false
   }
-  if (firstForkSeq !== undefined) {
+
+  function result(): ChainVerification {
+    if (failure !== undefined) return failure
+    if (firstForkSeq === undefined) return { ok: true, status: 'ok', checked }
     let forks = 0
-    for (const count of childCount.values()) {
-      if (count > 1) forks += 1
-    }
     let leaves = 0
-    for (const hash of seen) {
-      if ((childCount.get(hash) ?? 0) === 0) leaves += 1
-    }
+    for (const count of childCount.values()) if (count > 1) forks++
+    for (const hash of seen) if (!childCount.has(hash)) leaves++
     return {
-      ok: false,
-      status: 'forked',
-      checked,
-      brokenAt: firstForkSeq,
-      forks: Math.max(1, forks),
-      leaves: Math.max(2, leaves),
+      ok: false, status: 'forked', checked, brokenAt: firstForkSeq,
+      forks: Math.max(1, forks), leaves: Math.max(2, leaves),
     }
   }
-  return { ok: true, status: 'ok', checked }
+
+  return { visit, result }
 }
 
 /** What tail recovery found after trimming any crash-torn trailing line. */
@@ -447,6 +441,9 @@ class FileLedger implements Ledger {
   async query(query: AuditQuery = {}): Promise<LedgerRecord[]> {
     const limit = normalizeQueryLimit(query.limit) // throws RangeError synchronously
     if (!this.state.enabled) return []
+    // Preserve best-effort queries on a sink which never successfully opened.
+    // The panel sees writable=false and must show the degraded state.
+    if (!this.options.required && !this.state.writable && this.state.lastSeq === 0) return []
     const newestFirst: LedgerRecord[] = []
     await this.forEachTailLine((line) => {
       const record = parseLedgerRecord(line)
@@ -463,78 +460,23 @@ class FileLedger implements Ledger {
     if (tailRecords !== undefined && (!Number.isFinite(tailRecords) || tailRecords <= 0)) {
       return { ok: true, status: 'ok', checked: 0 }
     }
+    const verifier = chainVerifier()
     if (tailRecords !== undefined) {
-      const newestFirst: LedgerRecord[] = []
+      // Keep invalid lines in the selected window. Queries can recover older
+      // readable rows, but verification must never skip unreadable evidence.
+      const newestFirst: (LedgerRecord | undefined)[] = []
       const want = Math.floor(tailRecords)
       await this.forEachTailLine((line) => {
-        const record = parseLedgerRecord(line)
-        if (record === undefined) return false
-        newestFirst.push(record)
+        newestFirst.push(parseLedgerRecord(line))
         return newestFirst.length >= want
-      })
-      return verifyRecords(newestFirst.reverse())
+      }, true)
+      for (const record of newestFirst.reverse()) {
+        if (verifier.visit(record)) break
+      }
+    } else {
+      await this.forEachFileLine(line => verifier.visit(parseLedgerRecord(line)))
     }
-    // Whole active file, verified in one streaming pass (never slurped), classifying
-    // concurrent writer forks separately from tampered/missing links.
-    let expectedPrev: string | undefined
-    let checked = 0
-    let firstForkSeq: number | undefined
-    const seen = new Set<string>()
-    const childCount = new Map<string, number>()
-    let failure: ChainVerification | undefined
-    await this.forEachFileLine((line) => {
-      const record = parseLedgerRecord(line)
-      if (record === undefined) {
-        failure = { ok: false, status: 'corrupted', checked, brokenAt: checked + 1 }
-        return true
-      }
-      const result = verifyRecords([record])
-      if (!result.ok) {
-        failure = { ok: false, status: 'corrupted', checked, brokenAt: record.seq }
-        return true
-      }
-      if (record.chain_start === true) {
-        expectedPrev = undefined
-        seen.clear()
-        childCount.clear()
-      }
-      if (record.prev_sha256 !== undefined) {
-        if (expectedPrev !== undefined && record.prev_sha256 !== expectedPrev) {
-          if (!seen.has(record.prev_sha256)) {
-            failure = { ok: false, status: 'corrupted', checked, brokenAt: record.seq }
-            return true
-          }
-          firstForkSeq ??= record.seq
-        }
-        if (seen.has(record.prev_sha256)) {
-          childCount.set(record.prev_sha256, (childCount.get(record.prev_sha256) ?? 0) + 1)
-        }
-      }
-      seen.add(record.sha256)
-      expectedPrev = record.sha256
-      checked += 1
-      return record.chain_start === true && checked > 1
-    })
-    if (failure !== undefined) return failure
-    if (firstForkSeq !== undefined) {
-      let forks = 0
-      for (const count of childCount.values()) {
-        if (count > 1) forks += 1
-      }
-      let leaves = 0
-      for (const hash of seen) {
-        if ((childCount.get(hash) ?? 0) === 0) leaves += 1
-      }
-      return {
-        ok: false,
-        status: 'forked',
-        checked,
-        brokenAt: firstForkSeq,
-        forks: Math.max(1, forks),
-        leaves: Math.max(2, leaves),
-      }
-    }
-    return { ok: true, status: 'ok', checked }
+    return verifier.result()
   }
 
   async close(): Promise<void> {
@@ -559,36 +501,51 @@ class FileLedger implements Ledger {
     })
   }
 
-  /** Flush all queued writes while holding the cross-process lock once (async non-blocking wait; 1.27.0). */
+  /** Settle every queued promise even when acquiring the lock or refreshing the tail fails. */
   private async drainPending(): Promise<void> {
     this.flushScheduled = false
     const batch = this.pending.splice(0, this.pending.length)
-    if (batch.length === 0) return
-    if (!this.state.writable) {
+    for (let start = 0; start < batch.length; start += MAX_WRITES_PER_LOCK) {
+      const end = Math.min(start + MAX_WRITES_PER_LOCK, batch.length)
+      let written = start
       try {
-        this.openSink()
+        if (!this.state.writable) mkdirSync(this.options.dir, { recursive: true })
+        await withAppendLockAsync(this.activePath, () => {
+          if (!this.state.writable) this.openSink()
+          else this.syncTailFromDiskLocked()
+          let fd: number | undefined
+          const closeFile = () => {
+            if (fd === undefined) return
+            const active = fd
+            fd = undefined
+            closeSync(active)
+          }
+          try {
+            for (; written < end; written++) {
+              const item = batch[written]!
+              const now = this.now()
+              if (this.limitBytes > 0 && this.currentSize > this.limitBytes) {
+                closeFile()
+                this.rotate(now)
+              }
+              fd ??= openSync(this.activePath, 'a', 0o600)
+              this.writeRecordLocked(fd, item.kind, item.fields, now)
+            }
+          } finally {
+            closeFile()
+          }
+        })
       } catch (error) {
-        for (const item of batch) {
-          item.reject(this.recordFailure('write', error))
-        }
+        // A close failure after the last append leaves the group uncertain.
+        // Never acknowledge it or retry entries which could already be on disk.
+        const complete = written === end ? start : written
+        for (let i = start; i < complete; i++) batch[i]!.resolve()
+        for (let i = complete; i < batch.length; i++) batch[i]!.reject(this.recordFailure('write', error))
         return
       }
+      for (let i = start; i < end; i++) batch[i]!.resolve()
+      if (end < batch.length) await new Promise<void>(resolve => setImmediate(resolve))
     }
-    await withAppendLockAsync(this.activePath, () => {
-      this.syncTailFromDiskLocked()
-      for (const item of batch) {
-        try {
-          if (!this.state.writable) {
-            this.openSink()
-            this.syncTailFromDiskLocked()
-          }
-          this.writeRecordLocked(item.kind, item.fields)
-          item.resolve()
-        } catch (error) {
-          item.reject(this.recordFailure('write', error))
-        }
-      }
-    })
   }
 
   /** Refresh seq/prevSha when another writer appended, rotated, or removed the active file. */
@@ -631,14 +588,12 @@ class FileLedger implements Ledger {
   }
 
   /** The synchronous body of one append; caller holds the cross-process lock. */
-  private writeRecordLocked(kind: AuditKind, fields: AuditFields): void {
-    const now = this.now()
-    if (this.limitBytes > 0 && this.currentSize > this.limitBytes) this.rotate(now)
+  private writeRecordLocked(fd: number, kind: AuditKind, fields: AuditFields, now: number): void {
     const record = this.buildRecord(kind, fields, now)
     const line = `${canonicalJson(record)}\n`
     const sizeBefore = this.currentSize
     try {
-      appendFileSync(this.activePath, line, { encoding: 'utf8', mode: 0o600 })
+      appendFileSync(fd, line, 'utf8')
     } catch (error) {
       this.rollback(sizeBefore)
       throw error
@@ -767,20 +722,28 @@ class FileLedger implements Ledger {
     )
   }
 
+  /** An empty ledger and a ledger we cannot inspect have different operational meanings. */
+  private async openForRead(): Promise<FileHandle | undefined> {
+    try {
+      return await open(this.activePath, 'r')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' && this.currentSize === 0 && this.state.writable) return
+      throw new Error(`safeharness: audit ledger read failed (${describeError(error)})`)
+    }
+  }
+
   /**
    * Scan the active file from the tail, newest line first, in bounded windows.
    * Stops as soon as `visit` returns `true`. Only complete, newline-terminated
    * lines are visited.
    */
-  private async forEachTailLine(visit: (line: string) => boolean): Promise<void> {
-    let handle: FileHandle | undefined
+  private async forEachTailLine(visit: (line: string) => boolean, verify = false): Promise<void> {
+    const handle = await this.openForRead()
+    if (!handle) return
     try {
-      handle = await open(this.activePath, 'r')
-    } catch {
-      return // no ledger yet: nothing to read
-    }
-    try {
-      const { size } = await handle.stat()
+      const stat = await handle.stat()
+      if (!stat.isFile()) throw new Error('safeharness: audit ledger is not a regular file')
+      const { size } = stat
       let position = size
       let carry = Buffer.alloc(0) // bytes of the line whose start is in an earlier window
       const chunk = Buffer.allocUnsafe(CHUNK_BYTES)
@@ -791,10 +754,17 @@ class FileLedger implements Ledger {
         const { bytesRead } = await handle.read(chunk, 0, readSize, position)
         if (bytesRead <= 0) break
         let data = Buffer.concat([chunk.subarray(0, bytesRead), carry])
-        // A torn tail (crash) is not a record: drop the unterminated fragment.
+        // Verification examines an unterminated final line like the forward
+        // reader. Best-effort queries ignore an in-progress write, even if it
+        // spans several read windows.
         if (atEof && data.length > 0 && data[data.length - 1] !== NEWLINE_BYTE) {
-          const newline = data.lastIndexOf(NEWLINE_BYTE)
-          data = newline >= 0 ? data.subarray(0, newline + 1) : Buffer.alloc(0)
+          if (verify) {
+            data = Buffer.concat([data, Buffer.from([NEWLINE_BYTE])])
+          } else {
+            const newline = data.lastIndexOf(NEWLINE_BYTE)
+            if (newline < 0) continue
+            data = data.subarray(0, newline + 1)
+          }
         }
         atEof = false
         if (data.length === 0) continue
@@ -804,7 +774,7 @@ class FileLedger implements Ledger {
         const emitStart = position > 0 ? firstNewline + 1 : 0
         if (position > 0) {
           carry = firstNewline === -1 ? data : data.subarray(0, firstNewline + 1)
-          if (carry.length > MAX_LINE_BYTES) return // absurd line: give up scanning
+          if (carry.length > MAX_LINE_BYTES + 1) throw new Error('safeharness: audit record exceeds read limit')
         } else {
           carry = Buffer.alloc(0)
         }
@@ -817,6 +787,7 @@ class FileLedger implements Ledger {
           let lineStart = lineEnd
           while (lineStart > emitStart && data[lineStart - 1] !== NEWLINE_BYTE) lineStart -= 1
           if (lineStart < lineEnd) {
+            if (lineEnd - lineStart > MAX_LINE_BYTES) throw new Error('safeharness: audit record exceeds read limit')
             const line = data.subarray(lineStart, lineEnd).toString('utf8')
             if (line.length > 0 && visit(line)) return
           }
@@ -830,13 +801,10 @@ class FileLedger implements Ledger {
 
   /** Stream the whole active file forward, oldest line first, without slurping it. */
   private async forEachFileLine(visit: (line: string) => boolean): Promise<void> {
-    let handle: FileHandle | undefined
+    const handle = await this.openForRead()
+    if (!handle) return
     try {
-      handle = await open(this.activePath, 'r')
-    } catch {
-      return
-    }
-    try {
+      if (!(await handle.stat()).isFile()) throw new Error('safeharness: audit ledger is not a regular file')
       const chunk = Buffer.allocUnsafe(CHUNK_BYTES)
       let leftover = Buffer.alloc(0)
       let position = 0
@@ -849,12 +817,13 @@ class FileLedger implements Ledger {
         for (;;) {
           const newline = data.indexOf(NEWLINE_BYTE, start)
           if (newline === -1) break
+          if (newline - start > MAX_LINE_BYTES) throw new Error('safeharness: audit record exceeds read limit')
           const line = data.subarray(start, newline).toString('utf8')
           start = newline + 1
           if (line.length > 0 && visit(line)) return
         }
         leftover = Buffer.from(data.subarray(start))
-        if (leftover.length > MAX_LINE_BYTES) return
+        if (leftover.length > MAX_LINE_BYTES) throw new Error('safeharness: audit record exceeds read limit')
       }
       if (leftover.length > 0) {
         const line = leftover.toString('utf8')

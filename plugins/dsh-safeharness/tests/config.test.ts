@@ -8,6 +8,16 @@ import { describe, expect, it } from 'vitest'
 import { Config, ConfigError, isVolatileConfigPath, MAX_BUFFERED_OUTPUT_CHARS, mergeConfigLayers, resolveConfig } from '../src/config.js'
 
 describe('resolveConfig — host-validated config (R37)', () => {
+  it('uses an explicit startup-only HTTP panel access policy', () => {
+    expect(resolveConfig(Config({}) as never).panelAccess).toBe('local')
+    for (const panelAccess of ['local', 'summary', 'off'] as const) {
+      expect(resolveConfig(Config({ panelAccess }) as never).panelAccess).toBe(panelAccess)
+    }
+    expect(() => resolveConfig({ panelAccess: 'remote' as never })).toThrow(/panelAccess/u)
+    expect(isVolatileConfigPath(['panelAccess'])).toBe(false)
+    expect(isVolatileConfigPath(['output', 'bufferOverflow'])).toBe(true)
+  })
+
   it('does not let schemastery materialize absent arrays (they used to defeat presets)', () => {
     // Regression: a bare `z.array(...)` validates a missing key into `[]`, and the
     // host hands that validated object to apply(); resolveConfig then saw an
@@ -188,6 +198,13 @@ describe('resolveConfig — validation', () => {
     expect(() => resolveConfig({ output: { bufferMaxChars: MAX_BUFFERED_OUTPUT_CHARS + 1 } })).toThrow(
       /output\.bufferMaxChars/u,
     )
+  })
+
+  it('resolves and validates the buffered output limit action separately from the streaming default', () => {
+    expect(resolveConfig({ preset: 'balanced' }).output.bufferOverflow).toBe('warn')
+    expect(resolveConfig({ preset: 'hardened' }).output).toMatchObject({ mode: 'warn', bufferOverflow: 'deny' })
+    expect(resolveConfig({ preset: 'hardened', output: { bufferOverflow: 'warn' } }).output.bufferOverflow).toBe('warn')
+    expect(() => resolveConfig({ output: { bufferOverflow: 'skip' as never } })).toThrow(/output\.bufferOverflow/u)
   })
 
   it('reports every problem at once', () => {

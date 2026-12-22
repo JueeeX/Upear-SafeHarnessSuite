@@ -470,11 +470,11 @@ export class SessionStateStore {
     }
   }
 
-  /** Mark a tool callId as having passed through SafeHarness's tool pipeline (1.27.0). */
-  noteCheckedToolCall(callId: string | undefined): void {
+  /** Hosts may reuse a callId in different sessions. Keep the canary scoped. */
+  noteCheckedToolCall(callId: string | undefined, sessionId?: string): void {
     if (callId === undefined || callId.length === 0) return
-    if (this.checkedToolCalls.has(callId)) return
-    this.checkedToolCalls.add(callId)
+    const key = JSON.stringify([sessionId, callId])
+    this.checkedToolCalls.add(key)
     while (this.checkedToolCalls.size > MAX_CHECKED_TOOL_CALLS) {
       const oldest = this.checkedToolCalls.values().next()
       if (oldest.done === true) break
@@ -486,11 +486,9 @@ export class SessionStateStore {
    * Check and consume whether `callId` was observed by SafeHarness's tool hooks
    * before its `tool/result` session event appeared (1.27.0 bypass Canary).
    */
-  consumeCheckedToolCall(callId: string | undefined): boolean {
+  consumeCheckedToolCall(callId: string | undefined, sessionId?: string): boolean {
     if (callId === undefined || callId.length === 0) return true
-    if (!this.checkedToolCalls.has(callId)) return false
-    this.checkedToolCalls.delete(callId)
-    return true
+    return this.checkedToolCalls.delete(JSON.stringify([sessionId, callId]))
   }
 
   /**

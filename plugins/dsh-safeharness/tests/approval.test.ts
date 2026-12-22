@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import { createFakeHost, readLedger } from './helpers/fake-host.js'
 import { installApprovalHook } from '../src/hooks/approval.js'
+import { installToolHooks } from '../src/hooks/tools.js'
 import type { Runtime } from '../src/runtime.js'
 import type { SafeHarnessConfig } from '../src/config.js'
 
@@ -28,7 +29,8 @@ function setup(
   config: SafeHarnessConfig,
   answer: (request: RequestLike) => ApprovalOutcome | Promise<ApprovalOutcome> = () => 'rejected',
 ): { host: ReturnType<typeof createFakeHost>['host']; runtime: Runtime; answerer: ReturnType<typeof vi.fn> } {
-  const { host, runtime } = createFakeHost({ config })
+  const { host, runtime } = createFakeHost({ config, services: { approval: {} } })
+  installToolHooks(host.ctx as never, runtime)
   const answerer = vi.fn(async (request: RequestLike) => answer(request))
   expect(installApprovalHook(host.ctx as never, runtime)).toBe(true)
   return { host, runtime, answerer }
@@ -84,18 +86,28 @@ describe('approval bridge — delegate mode', () => {
 describe('approval bridge — policy mode', () => {
   const policy = (extra: Partial<SafeHarnessConfig> = {}): SafeHarnessConfig => ({
     preset: 'hardened',
+    tools: { askTools: ['safeharness_*'] },
     approval: { mode: 'policy', allowOnce: ['safeharness_*'] },
     ...extra,
   })
 
+  async function checked(host: ReturnType<typeof setup>['host'], answerer: ReturnType<typeof vi.fn>, name: string, session: string, callId: string) {
+    const agent = { session: { id: session } }
+    const exec = { agent, name, callId, arguments: {} }
+    expect(await host.emit('tools/pre-execute', exec, () => ({ kind: 'allow' }))).toMatchObject({ kind: 'ask' })
+    const outcome = await ask(host, answerer, { toolName: name, agent, callId })
+    if (outcome === 'allowed-once') expect(host.guards[0]!(exec)).toBeUndefined()
+    return outcome
+  }
+
   it('grants a configured tool exactly once per session', async () => {
     const { host, runtime } = setup(policy())
     const answerer = vi.fn(async () => 'rejected' as ApprovalOutcome)
-    const first = await ask(host, answerer, { toolName: 'safeharness_posture', agent: { session: { id: 's1' } } })
+    const first = await checked(host, answerer, 'safeharness_posture', 's1', 'a')
     expect(first).toBe('allowed-once')
     expect(answerer).not.toHaveBeenCalled()
     // Second ask in the same session falls through to the human.
-    const second = await ask(host, answerer, { toolName: 'safeharness_posture', agent: { session: { id: 's1' } } })
+    const second = await checked(host, answerer, 'safeharness_posture', 's1', 'b')
     expect(second).toBe('rejected')
     expect(answerer).toHaveBeenCalledTimes(1)
     const ledger = await records(runtime)
@@ -106,8 +118,8 @@ describe('approval bridge — policy mode', () => {
   it('grants again in a different session', async () => {
     const { host } = setup(policy())
     const answerer = vi.fn(async () => 'rejected' as ApprovalOutcome)
-    expect(await ask(host, answerer, { toolName: 'safeharness_status', agent: { session: { id: 'a' } } })).toBe('allowed-once')
-    expect(await ask(host, answerer, { toolName: 'safeharness_status', agent: { session: { id: 'b' } } })).toBe('allowed-once')
+    expect(await checked(host, answerer, 'safeharness_status', 'a', '1')).toBe('allowed-once')
+    expect(await checked(host, answerer, 'safeharness_status', 'b', '1')).toBe('allowed-once')
     expect(answerer).not.toHaveBeenCalled()
   })
 
@@ -159,9 +171,8 @@ describe('approval bridge — policy mode', () => {
     expect((await records(runtime)).find((record) => record.kind === 'approval_asked')?.tool).toBe('unknown')
   })
 
-  it('delegates instead of granting when the answerer fails', async () => {
+  it('never prompts twice when the host answerer fails', async () => {
     const { host, runtime } = setup(policy())
-    // First call throws, the delegated retry answers.
     let calls = 0
     const fallback = async (): Promise<ApprovalOutcome> => {
       calls += 1
@@ -169,15 +180,14 @@ describe('approval bridge — policy mode', () => {
       return 'rejected'
     }
     const outcome = await host.emit('approval/request', { toolName: 'web_fetch' }, fallback) as ApprovalOutcome
-    expect(outcome).toBe('rejected')
+    expect(outcome).toBe('unavailable')
+    expect(calls).toBe(1)
     expect((await records(runtime)).some((record) => record.reason_code === 'internal_error')).toBe(true)
   })
 
   it('returns unavailable rather than allowing when the delegated answerer also fails', async () => {
     const { host, runtime } = setup(policy())
     const failing = async (): Promise<ApprovalOutcome> => { throw new Error('always broken') }
-    // The listener catches the first failure and retries once; a second failure must
-    // surface as `unavailable` (the tool layer turns that into a deny, never a grant).
     const outcome = await host.emit('approval/request', { toolName: 'web_fetch' }, failing) as ApprovalOutcome
     expect(outcome).toBe('unavailable')
     expect((await records(runtime)).find(r=>r.kind==='approval_decided')).toMatchObject({

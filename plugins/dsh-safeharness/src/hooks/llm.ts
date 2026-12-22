@@ -12,16 +12,16 @@
  *  * `enforce-buffer` — every chunk is held until the answer finishes, then either
  *    replayed or replaced by {@link OUTPUT_BLOCK_TEXT}. Documented cost: no
  *    streaming, first token arrives at the end, bounded by the configured
- *    `bufferTimeoutMs` / `bufferMaxChars`; past either bound the stream *degrades*
- *    to pass-through and says so in the ledger rather than holding the answer.
+ *    `bufferTimeoutMs` / `bufferMaxChars`. The overflow policy either refuses
+ *    the unreviewed reply or continues with streaming redaction and a warning.
  *
  * Recursion guard (decision D6): the judge is a model call, so its own stream must
  * not be reviewed and must not be judged again. `GenerateOptions.purpose` is a
  * closed union (`'compaction' | 'session-title'`, §12 R17), so the judge request
  * carries {@link JUDGE_REQUEST_MARK} — a symbol on the object we hand to
  * `ctx.llm.stream()`, which the host passes to this very waterfall by reference
- * (`dsh-llm/src/index.ts:917-927`, verified). A depth counter is the second line of
- * defence in case a future host re-materializes the request object.
+ * (`dsh-llm/src/index.ts:917-927`, verified). An async context protects only
+ * nested calls if a future host re-materializes the request object.
  * @module
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -34,7 +34,7 @@ import { MAX_BUFFERED_OUTPUT_CHARS } from '../config.js'
 import { contentDigest } from '../util/hash.js'
 import { redactCredentialValues, redactCredentialWindow, scanCredentialLeaks, scanToolDescriptor, type DescriptorFinding } from '../engine/tool.js'
 import { ReasonCode, type Decision } from '../engine/types.js'
-import { createJudge, JUDGE_REQUEST_MARK, judgeLedgerMetrics, type Judge, type JudgeCallOptions, type JudgeCallOptionsForModel, type JudgeResult, type JudgeStatus } from '../judge/client.js'
+import { createJudge, isJudging, JUDGE_REQUEST_MARK, judgeLedgerMetrics, type Judge, type JudgeCallOptions, type JudgeCallOptionsForModel, type JudgeResult, type JudgeStatus } from '../judge/client.js'
 import { formatJudgeRoute } from '../judge/health.js'
 import { createRuleDrafter, DRAFT_REQUEST_MARK, type RuleDrafter } from '../draft/rule.js'
 
@@ -49,6 +49,52 @@ export const MAX_OUTPUT_SCAN_CHARS = MAX_BUFFERED_OUTPUT_CHARS
  * one-off delay of that many characters.
  */
 export const REDACT_TAIL_CHARS = 256
+
+/** A fragmented stream also consumes heap for the chunk objects themselves. */
+const MAX_HELD_CHUNKS = 65_536
+const BUFFER_TIMEOUT = Symbol('buffer-timeout')
+
+/** A strict buffer must be able to stop even when the provider stalls between
+ * chunks. Close the source without waiting on an outstanding next(). */
+async function* untilDeadline(
+  stream: AsyncIterable<StreamChunk>,
+  timeoutMs: number,
+): AsyncGenerator<StreamChunk | typeof BUFFER_TIMEOUT> {
+  const iterator = stream[Symbol.asyncIterator]()
+  const deadline = performance.now() + timeoutMs
+  let done = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    for (;;) {
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) {
+        yield BUFFER_TIMEOUT
+        return
+      }
+      const alarm = new Promise<typeof BUFFER_TIMEOUT>(resolve => {
+        timer = setTimeout(() => resolve(BUFFER_TIMEOUT), Math.min(2_147_483_647, Math.ceil(remaining)))
+      })
+      const step = await Promise.race([iterator.next(), alarm])
+      clearTimeout(timer)
+      if (step === BUFFER_TIMEOUT || performance.now() >= deadline) {
+        yield BUFFER_TIMEOUT
+        return
+      }
+      if (step.done) {
+        done = true
+        return
+      }
+      yield step.value
+    }
+  } finally {
+    clearTimeout(timer)
+    if (!done) {
+      try {
+        void Promise.resolve(iterator.return?.()).catch(() => {})
+      } catch { /* A provider cleanup error must not release a partial reply. */ }
+    }
+  }
+}
 
 /** Per-block redaction state (held tail + what was already handed over). */
 interface RedactState {
@@ -137,7 +183,7 @@ export function outputJudgeLimits(runtime: Runtime): JudgeCallOptions {
  */
 export function installLlmHook(ctx: Context, runtime: Runtime): void {
   const root = runtime
-  const reviews = new WeakMap<Runtime,{judge:Judge;depth:number}>()
+  const reviews = new WeakMap<Runtime, Judge>()
   /** Per-tool-definition descriptor scan cache keyed by ruleset hash (1.27.0). */
   const toolDescriptorCache = new WeakMap<object, { hash: string; finding: DescriptorFinding | null }>()
 
@@ -241,11 +287,12 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       }
     }
 
-    const review = reviews.get(runtime) ?? {judge:createJudgeFor(ctx,runtime),depth:0}
-    reviews.set(runtime,review)
-    const judge = review.judge
-    const mode = runtime.config.output.mode
+    const judge = reviews.get(runtime) ?? createJudgeFor(ctx, runtime)
+    reviews.set(runtime, judge)
+    const output = runtime.config.output
+    const mode = output.mode
     const buffering = mode === 'enforce-buffer'
+    const stopOnLimit = buffering && output.bufferOverflow === 'deny'
     if (mode === 'off') {
       // Review disabled: only the (independent) budget accounting remains. Passing
       // the stream straight through keeps "off" meaning exactly that in the ledger.
@@ -267,6 +314,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
     /** How many credential values were replaced before the user saw them. */
     let redactedCount = 0
     let chars = 0
+    let argumentChars = 0
     let text = ''
     let truncated = false
     let usage: TokenUsage | undefined
@@ -289,11 +337,15 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
 
     /** Accumulate one chunk into the scan state and the budget counters. */
     const observe = (chunk: StreamChunk): void => {
+      if (chunk.type === 'tool-call-delta') {
+        argumentChars += chunk.argumentsDelta.length
+        return
+      }
       if (chunk.type === 'text-delta') {
         chars += chunk.text.length
         if (!truncated) {
           text += chunk.text
-          if (text.length >= MAX_OUTPUT_SCAN_CHARS) {
+          if (text.length > MAX_OUTPUT_SCAN_CHARS) {
             truncated = true
             text = text.slice(0, MAX_OUTPUT_SCAN_CHARS)
           }
@@ -304,7 +356,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         reasoningChars += chunk.text.length
         if (!reasoningTruncated) {
           reasoning += chunk.text
-          if (reasoning.length >= MAX_OUTPUT_SCAN_CHARS) {
+          if (reasoning.length > MAX_OUTPUT_SCAN_CHARS) {
             reasoningTruncated = true
             reasoning = reasoning.slice(0, MAX_OUTPUT_SCAN_CHARS)
           }
@@ -353,9 +405,11 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
      */
     const processStreamingChunk = (
       chunk: StreamChunk,
-      opts: { readonly redactText: boolean; readonly redactReasoning: boolean; readonly tailChars?: number },
+      opts: { readonly redactText: boolean; readonly redactReasoning: boolean },
     ): StreamChunk[] => {
-      const tailChars = opts.tailChars ?? REDACT_TAIL_CHARS
+      // The streaming redaction window is independent of the whole-answer
+      // buffer budget, including during an explicit fallback to streaming.
+      const tailChars = REDACT_TAIL_CHARS
       if (chunk.type === 'block-start') {
         if (
           (chunk.blockType === 'text' && opts.redactText)
@@ -420,13 +474,14 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
     try {
       const streamRedactOpts = {
         redactText: true,
-        redactReasoning: runtime.config.output.reasoningRedact,
+        redactReasoning: output.reasoningRedact,
       }
-      const degradedRedactOpts = {
-        ...streamRedactOpts,
-        tailChars: Math.min(REDACT_TAIL_CHARS, Math.max(0, runtime.config.output.bufferMaxChars)),
-      }
-      for await (const chunk of next()) {
+      const source = next()
+      for await (const chunk of stopOnLimit ? untilDeadline(source, output.bufferTimeoutMs) : source) {
+        if (chunk === BUFFER_TIMEOUT) {
+          degraded = 'timeout'
+          break
+        }
         observe(chunk)
         if (!buffering) {
           for (const outChunk of processStreamingChunk(chunk, streamRedactOpts)) yield outChunk
@@ -436,20 +491,22 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
           // Past a bound the answer is already being handed over: still route
           // through the sliding-window credential redactor so degradation never
           // turns into an unredacted credential leak.
-          for (const outChunk of processStreamingChunk(chunk, degradedRedactOpts)) yield outChunk
+          for (const outChunk of processStreamingChunk(chunk, streamRedactOpts)) yield outChunk
           continue
         }
         held.push(chunk)
         // Use the total character count, not `text.length`: `text` stops growing
         // at the scan cap, so a longer answer would never cross a large cap and
         // `held` would grow without limit.
-        if (chars > runtime.config.output.bufferMaxChars) degraded = 'max_chars'
-        else if (Date.now() - startedAt > runtime.config.output.bufferTimeoutMs) degraded = 'timeout'
+        if (chars + reasoningChars + argumentChars > output.bufferMaxChars) degraded = 'max_chars'
+        else if (held.length > MAX_HELD_CHUNKS) degraded = 'max_chunks'
+        else if (Date.now() - startedAt > output.bufferTimeoutMs) degraded = 'timeout'
         if (degraded !== undefined) {
+          if (stopOnLimit) break
           // Bound exceeded: drain held chunks through the streaming redactor rather
           // than dumping raw unredacted credentials.
           for (const pending of held) {
-            for (const outChunk of processStreamingChunk(pending, degradedRedactOpts)) yield outChunk
+            for (const outChunk of processStreamingChunk(pending, streamRedactOpts)) yield outChunk
           }
           held.length = 0
         }
@@ -460,6 +517,22 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       if (!completed) held.length = 0
     }
     if (!completed) return
+
+    if (stopOnLimit && degraded !== undefined) {
+      held.length = 0
+      runtime.audit('output_reviewed', {
+        ...runtime.sessionFields(sessionId),
+        decision: 'deny', reason_code: ReasonCode.OutputBufferLimit,
+        labels: { buffer: degraded, buffer_action: 'deny' },
+        metrics: {
+          chars, duration_ms: Date.now() - startedAt, buffer_chars: chars + reasoningChars + argumentChars,
+          ...(usage ? { usage_input: usage.inputTokens, usage_output: usage.outputTokens } : {}),
+        },
+      })
+      runtime.count('deny', sessionId)
+      yield* refusalChunks(usage)
+      return
+    }
 
     // Text still held when the provider ended without a `block-end` (streaming or
     // degraded enforce-buffer): hand it over redacted before reviewing.
@@ -479,9 +552,9 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         failed: finishKind === 'error' || finishKind === 'aborted',
         ...(finishKind === undefined ? {} : { finish: finishKind }),
         ...(sessionId === undefined ? {} : { sessionId }),
-        judgeAllowed: review.depth === 0,
-        onJudgeStart: () => { review.depth += 1; judgeMs = Date.now() },
-        onJudgeEnd: () => { review.depth -= 1; judgeMs = Date.now() - (judgeMs ?? Date.now()) },
+        judgeAllowed: !isJudging(),
+        onJudgeStart: () => { judgeMs = Date.now() },
+        onJudgeEnd: () => { judgeMs = Date.now() - (judgeMs ?? Date.now()) },
       }, judge)
     } catch (error) {
       runtime.internalError('llm/stream', error)
@@ -509,7 +582,12 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       metrics.usage_output = usage.outputTokens
     }
     if (judgeMs !== undefined) metrics.judge_ms = judgeMs
-    if (degraded !== undefined) metrics.buffer_chars = chars
+    if (degraded !== undefined) {
+      metrics.buffer_chars = chars + reasoningChars + argumentChars
+      if (outcome.decision === 'allow') {
+        outcome = { ...outcome, decision: 'warn', reasonCode: ReasonCode.OutputBufferLimit }
+      }
+    }
     if (redactedCount > 0) metrics.redacted_count = redactedCount
 
     // Non-degraded enforce-buffer replay: if reasoning carries credentials and
@@ -519,7 +597,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
     if (
       canReplace
       && !outcome.blocked
-      && runtime.config.output.reasoningRedact
+      && output.reasoningRedact
       && reasoningChars > 0
       && scanCredentialLeaks(reasoning).ruleIds.length > 0
     ) {
@@ -563,10 +641,9 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         metrics.reasoning_redacted_count = reasoningRedacted
       }
       reasoningLabels.reasoning_mode = reasoningMode
-      if (reasoningMode === 'judge' && review.depth === 0) {
+      if (reasoningMode === 'judge' && !isJudging()) {
         // The operator asked for this explicitly: the reasoning goes to the judge like
         // the answer does. Same cap, same timeout, same recursion guard.
-        review.depth += 1
         const startedJudge = Date.now()
         try {
           const judged = await judge.review(reasoning, outputJudgeLimits(runtime))
@@ -581,7 +658,6 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
           // its structural verdict rather than losing the whole audit row.
           reasoningLabels.reasoning_judge = 'unavailable'
         } finally {
-          review.depth -= 1
           judgeMs = Date.now() - startedJudge
         }
       }
@@ -617,7 +693,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         ...(redactedCount > 0 ? { redacted: 'credential', redacted_count: String(redactedCount) } : {}),
         // Why a configured buffer did not hold: `timeout` or `max_chars`. Recorded
         // so "enforce-buffer was supposed to block this" stays answerable.
-        ...(degraded === undefined ? {} : { buffer: degraded }),
+        ...(degraded === undefined ? {} : { buffer: degraded, buffer_action: 'warn' }),
       },
       metrics: { ...metrics, ...judgeLedgerMetrics(outcome.metrics) },
     })
@@ -641,7 +717,7 @@ interface ReviewHooks {
   readonly finish?: string
   /** Session id for deduplicated judge-degradation notices (1.26.0). */
   readonly sessionId?: string
-  /** False while another judge call is in flight (recursion protection). */
+  /** False inside the current judge's own call chain (recursion protection). */
   readonly judgeAllowed: boolean
   onJudgeStart(): void
   onJudgeEnd(): void
@@ -684,7 +760,7 @@ async function reviewOutput(
       hooks.onJudgeEnd()
     }
   } else if (judgeWanted) {
-    // Another judge call is in flight: skip rather than nest (D6).
+    // An adapter dropped the request marker inside this judge's call chain (D6).
     labels.judge_status = 'skipped_recursion'
   }
 
@@ -718,15 +794,15 @@ async function reviewOutput(
         metrics.would_block = true
       }
       labels.judge_fail_closed = 'true'
-      labels.judge_degraded = 'true'
+      if (judgeResult.status !== 'withheld') labels.judge_degraded = 'true'
       labels.judge_failover = 'strict_fail_closed'
-      if (runtime.judgeHealth?.shouldNotifyDegraded(hooks.sessionId)) {
+      if (judgeResult.status !== 'withheld' && runtime.judgeHealth?.shouldNotifyDegraded(hooks.sessionId)) {
         labels.judge_degraded_notice = 'true'
       }
     } else {
-      labels.judge_degraded = 'true'
+      if (judgeResult.status !== 'withheld') labels.judge_degraded = 'true'
       labels.judge_failover = ruleHit ? 'high_risk_retained' : 'low_risk_degraded'
-      if (runtime.judgeHealth?.shouldNotifyDegraded(hooks.sessionId)) {
+      if (judgeResult.status !== 'withheld' && runtime.judgeHealth?.shouldNotifyDegraded(hooks.sessionId)) {
         labels.judge_degraded_notice = 'true'
       }
       if (!ruleHit) {
@@ -804,6 +880,22 @@ export function createDrafterFor(ctx: Context, runtime: Runtime): RuleDrafter {
   })
 }
 
+/** Only the plugin's fixed instruction belongs in the trusted system role.
+ * Both auxiliary prompt builders insert this boundary before any user data. */
+function auxiliaryMessages(prompt: string) {
+  const separator = '\n---\n'
+  const boundary = prompt.indexOf(separator)
+  if (boundary <= 0) throw new Error('missing auxiliary prompt boundary')
+  return {
+    system: prompt.slice(0, boundary),
+    messages: [createUserMessage({
+      content: [{ type: 'text', text: prompt.slice(boundary + separator.length) }],
+      // The host accepts plugin provenance, omitted in the old SDK types.
+      source: { kind: 'plugin', plugin: '@upear/dsh-safeharness' } as never,
+    })],
+  }
+}
+
 /** Read optional `ctx.agentDefaultModel` current selection defensively as fallback route. */
 function defaultModelSelection(ctx: Context): { readonly provider: string; readonly model: string } | undefined {
   try {
@@ -846,13 +938,7 @@ function draftCallOf(
     const request = {
       ...(provider.length > 0 ? { provider } : {}),
       ...(model.length > 0 ? { model } : {}),
-      system: prompt,
-      messages: [createUserMessage({
-        content: [{ type: 'text', text: prompt }],
-        // Same cast as the judge (the published type surface omits `plugin`); the
-        // running host accepts it and the provenance is worth keeping.
-        source: { kind: 'plugin', plugin: '@upear/dsh-safeharness' } as never,
-      })],
+      ...auxiliaryMessages(prompt),
       maxTokens: options.maxTokens,
       ...(effort.length > 0 ? { reasoningEffort: effort as never } : {}),
       signal: options.signal,
@@ -894,11 +980,7 @@ export function judgeCallForRoute(
     const request = {
       provider: route.provider,
       model: route.model,
-      system: prompt,
-      messages: [createUserMessage({
-        content: [{ type: 'text', text: prompt }],
-        source: { kind: 'plugin', plugin: '@upear/dsh-safeharness' } as never,
-      })],
+      ...auxiliaryMessages(prompt),
       maxTokens: options.maxTokens,
       ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort as never }),
       signal: options.signal,
@@ -917,15 +999,7 @@ export function judgeCallOf(ctx: Context, runtime: Runtime): ((prompt: string, o
     const request = {
       provider: cfg.provider,
       model: cfg.model,
-      system: prompt,
-      messages: [createUserMessage({
-        content: [{ type: 'text', text: prompt }],
-        // The published 0.2.2-rc.1 type surface omits `plugin` from the message
-        // source union, while the running host accepts it (verified: judge calls
-        // stream normally on the real host). The cast keeps the runtime provenance
-        // without pinning the build to one revision of those types.
-        source: { kind: 'plugin', plugin: '@upear/dsh-safeharness' } as never,
-      })],
+      ...auxiliaryMessages(prompt),
       maxTokens: options.maxTokens,
       // 1.21.0. Sent only when configured: the host refuses an effort id the route
       // does not advertise (UNSUPPORTED_REASONING_EFFORT) before any provider I/O, and

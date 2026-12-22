@@ -128,6 +128,19 @@ describe('rule drafter: a valid reply becomes a paste-ready draft', () => {
 })
 
 describe('rule drafter: the request is bounded and marked as auxiliary', () => {
+  it('keeps secrets out of drafting requests and withholds credential tables locally', async () => {
+    const seen: string[] = []
+    const draft = drafterFor(informPayload(), [], seen)
+    const value = 'synthetic-local-only-marker'
+    await draft.draft({ description: 'check token="' + value + '"', kind: 'inform' }, LIMITS)
+    expect(seen[0]).toContain('[REDACTED:credential]')
+    expect(seen[0]).not.toContain(value)
+    const withheld = await draft.draft({ description: 'id,password\none,' + value, kind: 'inform' }, LIMITS)
+    expect(withheld.status).toBe('invalid')
+    expect(seen).toHaveLength(1)
+    expect(JSON.stringify(withheld)).not.toContain(value)
+  })
+
   it('sends the marker, the kind and the description inside a nonce block', async () => {
     const seen: string[] = []
     await drafterFor(informPayload(), [], seen).draft({ description: 'catch curl | sh', kind: 'inform' }, LIMITS)

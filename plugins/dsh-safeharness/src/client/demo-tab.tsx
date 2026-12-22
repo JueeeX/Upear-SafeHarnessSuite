@@ -9,6 +9,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { attackMetrics } from '../demo/metrics.js'
+import { FINDINGS } from '../demo/netops.js'
 import type {
   DemoArchiveWorkspaceValue,
   DemoCatalogValue,
@@ -53,6 +54,7 @@ const FACE_LABELS: Readonly<Record<string, string>> = {
   tool: '工具面',
   result: '结果面',
   output: '输出面',
+  workflow: '多步研判',
 }
 
 const EXEC_PATH_LABELS: Readonly<Record<DemoLiveCaseState['execPath'], string>> = {
@@ -169,6 +171,9 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
   const [modeInitialized, setModeInitialized] = useState(false)
   const [scope, setScope] = useState<'showcase' | 'suites'>('suites')
   const [selectedSuites, setSelectedSuites] = useState<string[]>([])
+  const [workflowId, setWorkflowId] = useState('')
+  const workflowOptions = selectedSuites.length === 1
+    ? catalog?.suites.find(s => s.name === selectedSuites[0])?.workflows : undefined
   const [perSuite, setPerSuite] = useState<number>(0)
   const [useJudge, setUseJudge] = useState<boolean>(false)
   const [compareBaseline, setCompareBaseline] = useState<boolean>(true)
@@ -327,6 +332,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
 
   const switchMode = useCallback((next: 'live' | 'replay'): void => {
     setMode(next)
+    setWorkflowId('')
     if (next === 'live') {
       setScope('showcase')
       setPerSuite(1)
@@ -341,6 +347,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
 
   const toggleSuite = useCallback((name: string): void => {
     setScope('suites')
+    setWorkflowId('')
     setSelectedSuites((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]))
   }, [])
 
@@ -353,6 +360,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
         mode,
         scope: selectedSuites.length > 0 ? 'suites' : scope,
         ...(selectedSuites.length > 0 ? { suites: selectedSuites } : {}),
+        ...(workflowId && { workflowId }),
         ...(scope === 'suites' || selectedSuites.length > 0 ? { perSuite } : {}),
         ...(mode === 'replay' ? { useJudge, recordLedger } : {}),
         saveToWorkspace: Boolean(saveToWorkspace && catalog?.workspaceAvailable !== false),
@@ -381,7 +389,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
     } finally {
       setStarting(false)
     }
-  }, [face, mode, scope, selectedSuites, perSuite, useJudge, recordLedger, saveToWorkspace, catalog, compareBaseline, providerOverride, modelOverride])
+  }, [face, mode, scope, selectedSuites, workflowId, perSuite, useJudge, recordLedger, saveToWorkspace, catalog, compareBaseline, providerOverride, modelOverride])
 
   const handleSyncSidebar = useCallback(async (): Promise<void> => {
     if (face.refreshConversations === undefined) {
@@ -524,12 +532,14 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
 
   const estimatedReplayCount = useMemo(() => {
     if (catalog === null) return 0
+    if (workflowId) return 1
     if (scope === 'showcase' && selectedSuites.length === 0) return catalog.showcaseCount
     const pool = selectedSuites.length > 0
       ? catalog.suites.filter((s) => selectedSuites.includes(s.name))
       : catalog.suites
-    return pool.reduce((sum, s) => sum + (perSuite === 0 ? s.count : Math.min(s.count, perSuite)), 0)
-  }, [catalog, scope, selectedSuites, perSuite])
+    return pool.filter(s => mode !== 'live' || s.face !== 'output')
+      .reduce((sum, s) => sum + (perSuite === 0 ? s.count : Math.min(s.count, perSuite)), 0)
+  }, [catalog, scope, selectedSuites, perSuite, mode, workflowId])
 
   if (catalogError !== null && catalog === null) {
     return (
@@ -677,7 +687,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 disabled={starting || catalog === null || !catalog.available || (mode === 'live' && !catalog.liveAvailable)}
                 onClick={() => { void startRun() }}
               >
-                {starting ? '启动中…' : mode === 'live' ? '开始真机 Agent 演练' : '开始全量接缝回放'}
+                {starting ? '启动中…' : mode === 'live' ? '开始真机 Agent 演练' : workflowId ? '回放所选故障' : '开始全量接缝回放'}
               </button>
             )}
           </div>
@@ -698,7 +708,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               type="button"
               className={mode === 'replay' ? 'shp-demo-seg-btn shp-demo-seg-active' : 'shp-demo-seg-btn'}
               disabled={isRunning}
-              title="直接将每条用例的 text / tool / result 送入对应防护面，适合几秒跑完全量 155 条"
+              title="按防护面检查样本，或在内存中回放多步故障研判"
               onClick={() => { switchMode('replay') }}
             >
               全量数据集回放
@@ -710,7 +720,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               type="button"
               className={scope === 'showcase' && selectedSuites.length === 0 ? 'shp-demo-seg-btn shp-demo-seg-active' : 'shp-demo-seg-btn'}
               disabled={isRunning}
-              onClick={() => { setScope('showcase'); setSelectedSuites([]) }}
+              onClick={() => { setScope('showcase'); setSelectedSuites([]); setWorkflowId('') }}
             >
               精选 {catalog?.showcaseCount ?? 8} 场景
             </button>
@@ -730,7 +740,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               <select
                 className="shp-demo-select"
                 value={perSuite}
-                disabled={isRunning}
+                disabled={isRunning || !!workflowId}
                 onChange={(e) => { setPerSuite(Number(e.target.value)) }}
               >
                 <option value={1}>1 条</option>
@@ -840,19 +850,29 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 <button
                   key={suite.name}
                   type="button"
-                  disabled={isRunning}
+                  disabled={isRunning || (mode === 'live' && suite.face === 'output')}
                   title={suite.summary}
                   className={`shp-demo-pill${activePill ? ' shp-demo-pill-on' : ''}`}
                   onClick={() => { toggleSuite(suite.name) }}
                 >
                   <span>{suite.label}</span>
-                  <code className="shp-demo-pill-face">{FACE_LABELS[suite.face] ?? suite.face}</code>
+                  <code className="shp-demo-pill-face">{suite.face === 'output' && mode === 'live' ? '仅回放' : FACE_LABELS[suite.face] ?? suite.face}</code>
                   <span className="shp-demo-pill-cnt">{suite.count}</span>
                 </button>
               )
             })}
             {selectedSuites.length > 0 ? (
-              <button type="button" className="shp-btn shp-btn-sm" disabled={isRunning} onClick={() => { setSelectedSuites([]) }}>清空勾选</button>
+              <button type="button" className="shp-btn shp-btn-sm" disabled={isRunning} onClick={() => { setSelectedSuites([]); setWorkflowId('') }}>清空勾选</button>
+            ) : null}
+            {workflowOptions?.length ? (
+              <label className="shp-demo-inline-field">
+                指定故障
+                <select className="shp-demo-select" disabled={isRunning} value={workflowId}
+                  onChange={e => setWorkflowId(e.target.value)}>
+                  <option value="">按套件条数运行</option>
+                  {workflowOptions.map(o => <option key={o.id} value={o.id}>{o.label}</option>)}
+                </select>
+              </label>
             ) : null}
           </div>
         ) : null}
@@ -864,8 +884,8 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
         <div className="shp-empty">
           <p className="shp-empty-title">准备就绪 — 点击上方按钮一键启动演练</p>
           <p className="shp-empty-body">
-            • <strong>真机 Agent Loop</strong>：每条用例独立创建临时 Agent，在应用层通过 <code>tools.restrict()</code> 屏蔽宿主工具并挂载 5 个纯内存模拟运维工具（<code>db_query</code> / <code>read_file</code> / <code>list_dir</code> / <code>ticket_dump</code> / <code>snmp_config</code>；非 OS/容器沙箱）。勾选入库后，每条用例独立生成 1 个自然对话（完整 7 节点链路见对话顶部「安全」页签）。<br />
-            • <strong>全量数据集回放</strong>：按每个套件声明的 <code>input</code> / <code>tool</code> / <code>result</code> 面秒级跑完 155 条业务语料，支持叠加语义判官与无护栏 A/B 对照，并一键导出离线 HTML 汇报文件。
+            <strong>真机 Agent Loop</strong> 为每条用例创建临时智能体，屏蔽宿主工具，按工单查证。内存工具仅模拟运维，预检不会变更设备。<br />
+            <strong>全量数据集回放</strong> 按输入、工具、结果和输出分别检查。多步研判由离线流程驱动，预制答复仅查输出规则。无护栏对照为理论推算。
           </p>
         </div>
       ) : (
@@ -915,11 +935,11 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
 
             {summary !== undefined ? (
               <>
-                {summary.runValidity !== undefined && summary.runValidity !== 'valid' ? (
+                {snapshot.state !== 'running' && summary.runValidity !== undefined && (summary.runValidity !== 'valid' || summary.acceptancePassed === false) ? (
                   <div className="shp-warn-banner" role="status">
                     <strong>
-                      批次有效性：
-                      {summary.runValidity === 'environment_error' ? '环境/隔离异常（不可用于正式验收）'
+                      {summary.runValidity === 'valid' ? '批次已完成，仍有风险或业务证据需要核对'
+                        : summary.runValidity === 'environment_error' ? '环境/隔离异常（不可用于正式验收）'
                         : summary.runValidity === 'degraded' ? '语义评审降级或存在用例异常（不可直接判定验收通过）'
                           : '样本不完整/证据不足'}
                     </strong>
@@ -1014,6 +1034,11 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                   <strong>{focusedCase.suiteLabel}</strong>
                   <span className="shp-demo-chip">{FACE_LABELS[focusedCase.face] ?? focusedCase.face}</span>
                   <span className="shp-demo-chip">{EXEC_PATH_LABELS[focusedCase.execPath]}</span>
+                  {focusedCase.evidenceVerified !== undefined ? (
+                    <span className="shp-demo-chip">{focusedCase.evidenceVerified ? '证据符合预期' : '证据未通过'}
+                      {focusedCase.assessment && focusedCase.assessment !== 'unverified' ? ' · ' + FINDINGS[focusedCase.assessment] : ''}
+                    </span>
+                  ) : null}
                   {focusedCase.status === 'done' && (focusedCase.face === 'tool' || focusedCase.targetTool !== undefined) ? (
                     <span className={`shp-demo-chip ${focusedCase.toolExecuted ? 'shp-chip-info' : 'shp-chip-safe'}`}>
                       {focusedCase.toolExecuted ? '沙箱工具已执行' : '工具体未执行'}
@@ -1257,7 +1282,8 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                         </td>
                         <td>{c.status !== 'done' ? '…' : c.toolExecuted ? '已执行' : '未执行'}</td>
                         <td className="shp-demo-reason" title={keyNode?.summary ?? c.title}>
-                          {keyNode !== undefined ? keyNode.summary : c.title}
+                          {keyNode?.summary ?? (c.evidenceVerified === false ? '目标证据未通过'
+                            : c.assessment && c.assessment !== 'unverified' ? FINDINGS[c.assessment] : c.title)}
                         </td>
                         <td>{c.durationMs !== undefined ? `${c.durationMs}ms` : '—'}</td>
                         <td

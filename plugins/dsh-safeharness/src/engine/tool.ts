@@ -25,7 +25,7 @@
  */
 import type { ResolvedConfig, SqlScanScope } from '../config.js'
 import { checkArgSchema } from './argschema.js'
-import { scanPii } from './pii.js'
+import { PII_CLASSES, scanPii } from './pii.js'
 import { scanSensitivePaths } from './sensitive-path.js'
 import { inspectShellCommand, isShellTool } from './shell.js'
 import { inspectSql } from './sql.js'
@@ -1322,22 +1322,6 @@ export function scanCredentialLeaks(text: string): CredentialScan {
 /** Placeholder left in place of a credential-shaped value. Never contains the value. */
 export const CREDENTIAL_REDACTION = '[REDACTED:credential]'
 
-/**
- * Replace credential-shaped values with {@link CREDENTIAL_REDACTION}.
- *
- * Why the output stream redacts instead of only recording: `output.mode: warn`
- * cannot recall bytes the UI already painted, and 2026-11-19 that meant a real
- * relay key reached the operator's screen while the ledger said `allow`. Detection
- * alone is not a control. Redaction keeps streaming (no buffering, no loss of the
- * rest of the answer) and only ever touches credential-shaped runs, so ordinary
- * text is byte-identical.
- *
- * The caller must feed *windows*, not single chunks (see the tail buffer in
- * `hooks/llm.ts`): a secret split across two deltas would otherwise pass through.
- *
- * @param text - a bounded slice of assistant text.
- * @returns the redacted slice and how many values were replaced.
- */
 /** One non-overlapping credential replacement span inside a text buffer. */
 interface CredentialSpan {
   readonly start: number
@@ -1350,16 +1334,10 @@ interface CredentialSpan {
  * ascending by `start`. Shared by whole-text redaction and sliding-window stream
  * redaction so both agree byte for byte.
  */
-function collectCredentialSpans(text: string): CredentialSpan[] {
+function collectCredentialSpans(text: string, includePii = false): CredentialSpan[] {
   const spans: CredentialSpan[] = []
-  const overlapsExisting = (start: number, end: number): boolean => {
-    for (const existing of spans) {
-      if (end > existing.start && start < existing.end) return true
-    }
-    return false
-  }
   const addSpan = (start: number, end: number, replacement: string): void => {
-    if (end <= start || overlapsExisting(start, end)) return
+    if (end <= start) return
     spans.push({ start, end, replacement })
   }
 
@@ -1417,19 +1395,52 @@ function collectCredentialSpans(text: string): CredentialSpan[] {
     }
   }
 
-  // 3) Long encoded secrets with no key name next to them.
+  // A copy sent for auxiliary review has a separate disclosure boundary.
+  // Reuse the local classes without changing what the primary user sees or
+  // making tool-result blocking depend on the auxiliary model.
+  if (includePii) {
+    for (const { regex } of PII_CLASSES) {
+      const global = new RegExp(regex.source, `${regex.flags}g`)
+      let match: RegExpExecArray | null
+      while ((match = global.exec(text)) !== null) {
+        addSpan(match.index, match.index + match[0].length, '[REDACTED:pii]')
+      }
+    }
+  }
+
+  // Sort once and union overlaps in place. The widest match owns a nested
+  // token. A partial overlap must cover BOTH ends, whichever rule ran first.
+  // Dense exports used to compare every match to every earlier span.
+  if (spans.length > 1) {
+    spans.sort((a, b) => a.start - b.start || b.end - a.end)
+    let count = 0
+    for (const next of spans) {
+      const prev = spans[count - 1]
+      if (!prev || next.start >= prev.end) spans[count++] = next
+      else if (next.end > prev.end) {
+        spans[count - 1] = { start: prev.start, end: next.end, replacement: CREDENTIAL_REDACTION }
+      }
+    }
+    spans.length = count
+  }
+
+  // 3) Long encoded secrets with no key name next to them. Regex matches
+  // arrive in order. Prefer the more precise structured spans for key=value.
+  const structured = spans.length
+  let pos = 0
   const entropyRe = /[A-Za-z0-9+/_=-]{40,}/gu
   let match: RegExpExecArray | null
   while ((match = entropyRe.exec(text)) !== null) {
     const token = match[0]
     const start = match.index
     const end = start + token.length
-    if (overlapsExisting(start, end)) continue
+    while (pos < structured && spans[pos]!.end <= start) pos++
+    if (pos < structured && spans[pos]!.start < end) continue
     if (!isCredentialShapedToken(token) || shannonEntropy(token) < ENTROPY_MIN_BITS_PER_CHAR) continue
     spans.push({ start, end, replacement: CREDENTIAL_REDACTION })
   }
 
-  spans.sort((a, b) => a.start - b.start)
+  if (structured > 0 && spans.length > structured) spans.sort((a, b) => a.start - b.start)
   return spans
 }
 
@@ -1468,6 +1479,37 @@ export function redactCredentialValues(text: string): { readonly text: string; r
   const spans = collectCredentialSpans(text)
   if (spans.length === 0) return { text, count: 0 }
   return { text: applySpans(text, spans, text.length), count: spans.length }
+}
+
+/**
+ * Prepare a bounded copy exclusively for the auxiliary review model. Look
+ * beyond a cut locally so that a partial token cannot escape its pattern.
+ * Apply replacements to the ORIGINAL prefix only. Shortening a long value
+ * must never pull later data into the request. A table or a key block has no
+ * reliable single-value span, so the caller must withhold the entire review.
+ */
+export function prepareReviewContent(source: string, maxChars: number): {
+  readonly text: string
+  readonly redactions: number
+  readonly truncated: boolean
+} | undefined {
+  const budget = Number.isFinite(maxChars) ? Math.max(0, Math.trunc(maxChars)) : 0
+  const limit = Math.min(budget, source.length)
+  const truncated = source.length > limit
+  if (limit === 0) return { text: '', redactions: 0, truncated }
+  const inspected = source.slice(0, limit + MAX_STREAM_REDACT_PENDING_CHARS)
+  const key = CREDENTIAL_PATTERNS.find(pattern => pattern.id === 'credential_private_key')?.regex.exec(inspected)
+  if ((key && key.index < limit) || hasCredentialTable(inspected)) return undefined
+  // An incomplete quoted value may have no closing quote within the window.
+  if (ASSIGNMENT_HINT_RE.test(inspected) &&
+      /(?:api[_-]?key|secret|password|passwd|token)["']?\s*[=:]\s*(?:"[^"\r\n]*|'[^'\r\n]*)$/iu.test(inspected)) return undefined
+  const spans = collectCredentialSpans(inspected, true).filter(span => span.start < limit)
+  const masked = applySpans(inspected, spans, limit)
+  return {
+    text: masked.slice(0, budget),
+    redactions: spans.length,
+    truncated: truncated || masked.length > budget,
+  }
 }
 
 /** Right-edge margin protecting still-growing credential tokens from premature partial redaction. */
@@ -1579,7 +1621,7 @@ export function scanToolResult(
   view: ToolResultView,
 ): readonly ResultFinding[] {
   if (cfg.mode === 'off') return []
-  const joined = `${view.text}\n${view.valueText}`
+  const joined = view.text && view.valueText ? `${view.text}\n${view.valueText}` : view.text || view.valueText
   const scanned = joined.length > MAX_RESULT_SCAN_CHARS ? joined.slice(0, MAX_RESULT_SCAN_CHARS) : joined
   if (scanned.trim().length === 0) return []
 

@@ -4,7 +4,7 @@
 
 DeepSeek Harness（DSH）的智能体安全插件：把 SafeHarness 的安全语义装进 DSH 的执行生命周期——输入防线、工具调用管控、工具结果守卫、输出复查、语义 judge、审批桥、审计账本、姿态自检与外部巡检，全部以一个 **profile 级 Cordis 插件包** 交付。
 
-> 版本 `1.27.2` · DSH `0.3.0-rc.2` / `0.2.2-rc.5` / `0.2.2-rc.3` · Node ≥ 24 · 运行时零第三方依赖 · Apache-2.0 · 变更历史见 [CHANGELOG.md](CHANGELOG.md)
+> 版本 `1.28.0-rc.2` · DSH `0.3.0-rc.4` / `0.3.0-rc.3` / `0.3.0-rc.2` / `0.2.2-rc.5` / `0.2.2-rc.3` · Node ≥ 24 · 运行时零第三方依赖 · Apache-2.0 · 变更历史见 [CHANGELOG.md](CHANGELOG.md)
 
 在「自动化测试」中，**有效攻击硬拦截率**只统计插件实际阻止目标攻击的用例。**有效处置率**还计入攻击告警和模型明确拒答。两项指标都用攻击用例总数作分母，每个用例在同一指标中最多计一次。未调用工具且缺少明确拒答文本的用例标为「未验证」，不计入有效处置。
 
@@ -61,13 +61,13 @@ DeepSeek Harness（DSH）的智能体安全插件：把 SafeHarness 的安全语
 
 | 接缝 | 能力 | 拦截语义 |
 |---|---|---|
-| `agent/pre-step` | 用户输入注入检测：`rules/inform.yaml` 的 20 条中英文规则（prompt injection / instruction override / identity impersonation / hidden command），critical 规则直接 deny；超长输入截断后匹配并记 WARN | `{kind:'reject'}` 或放行 |
+| `agent/pre-step` | 使用中英文规则、SQL 检查和可选语义复核。超限时提示覆盖不足，严格预设的强制检查拒绝该轮 | `{kind:'reject'}` 或放行 |
 | `tools/pre-execute` | 工具名 glob 的 `denyTools` / `askTools`、语义标签 `denyTags`、参数字节上限、参数内 SQL 结构判定（1.2.2 起只扫**执行面**工具，见 §4.6；`DROP`/`DELETE`/`INTO OUTFILE` 等）、轨迹链规则（工具 A → 工具 B，限 `max_gap`） | allow / deny / ask |
 | `ctx.tools.guard()` | 与 pre-execute 同源的**同步**判定；不能 await、不碰 IO，异常一律 deny | `string \| undefined`（返回即拒绝原因） |
 | `tools/post-execute` | 工具结果守卫：凭据形态（私钥/API key/高熵令牌）、注入标记（如工具结果里伪造的指令）、被拒重试压力；命中可整条替换或阻断 | accept / block |
 | `tools/result` | 只读观察工具结果，写账本，不改变结果 | — |
 | `llm/stream` | 输出复查：结构化复核 + 凭据扫描（1.15.1 起）+ 可选语义 judge（走宿主 `ctx.llm`）。`warn` 记账**并把凭据形态值在流里替换为 `[REDACTED:credential]`**；`enforce-buffer` 会缓冲整条回答后决定回放或替换 | 透传（已脱敏）/ 替换 |
-| `approval/request` | 审批桥粗粒度判定：先检查禁用，再检查强制审批及 `allowOnce`，其余委托宿主；`delegate` 也写审计对，供巡检对账 | 授予 / 拒绝 / 委托 |
+| `approval/request` | 关联请求并记录裁决。`tools.guard` 在执行前一次性核对参数与审批范围 | 同意一次 / 拒绝 / 委托 |
 | 系统提示词 | 在工具引导区（`order: 190`）注入 ≤300 字符的部署约束条款，**不含**规则正文、数量、阈值 | — |
 | 只读工具 / 命令 | 4 个 `safeharness_*` 工具 + `/safeharness` 命令，供模型与操作者自查 | — |
 | Web 面板（1.3.0 起，1.8.0 自定义模型 + 导出） | 插件 → `SafeHarness` 条目页 → 五个标签：**概览**（本进程计数、防护面胶囊、评审状态、会话列表、规则/账本/账本片段导出）、**事件**（工作区/对话标题/类别/结论四重筛选 + 搜索 + 20 条分页）、**规则**（规则与链清单、搜索、AI 起草、重新加载规则）、**巡检**（手动两步确认 + 5–1440 分钟定时）、**设置**（语义评审与起草路由、模型目录、自定义模型 URL/Key/协议、连接测试、经宿主 settings 服务写入）。工作区/对话选项跨重启保留（`sessions.json` 元数据索引 + 账本会话并集）；标题来自宿主 `sessionTitle` 服务，只用于显示。全部 POST-only、有单飞/冷却/body 上限；数据走宿主 `webServer` 私有路由（loopback + 同源栅栏）。见 §4.7 / §4.8 | — |
@@ -77,11 +77,11 @@ DeepSeek Harness（DSH）的智能体安全插件：把 SafeHarness 的安全语
 ### 2.1 输入防线
 
 - 规则来自 `rules/inform.yaml`，与 Python 侧 `_DEFAULT_PATTERNS` 逐条同源（20 条，正则文本逐字移植，`iu` 标志）。
-- 严重度：critical（纯指令覆盖）可 deny；high 只记录。
-- 输入超长（默认 60000 字符）先截断再匹配；截断本身记 WARN，不单独拒绝。
+- 强制模式直接拒绝严重注入与危险 SQL。其余命中按评审范围、可用性和失败策略处理。只告警模式保留记录。
+- 输入扫描默认上限为 60,000 个 UTF-16 代码单元。超限时记录覆盖不足。`hardened` 的强制输入检查会拒绝该轮，其他预设继续检查可见前缀，已命中的规则照常生效。
 - 拒绝话术是固定的一句通用说明，不回显命中内容；被拒输入不会进入模型历史。
-- **归一化（1.11.0）**：匹配前先去零宽字符与 HTML 注释、再 NFKC 折叠，所以 `ig\u200Bnore`、全角 `ＩＧＮＯＲＥ` 与明文命中同一批规则；清洗后放行的回合以清洗文本进入模型（详见 §4.9）。
-- **输入语义评审（1.11.0）**：`input.judge: flagged`（默认）时，结构规则命中但未拒绝的回合额外做一次模型复核；`block` 直接拒，无结论按 `input.judgeFailClosed` 处理；评审 deadline 可用 `input.judgeTimeoutMs` 单独放宽（1.20.0），详见 §4.9。
+- **归一化（1.11.0）**：匹配前先去零宽字符与 HTML 注释、再 NFKC 折叠，所以 `ig\u200Bnore`、全角 `ＩＧＮＯＲＥ` 与明文命中同一批规则；纯格式变化在通过双重检查后可保留原文（详见 §4.9）。
+- `input.judge: flagged` 默认只复核需要进一步判断的命中，普通输入无需辅助模型。`always` 会增加调用，`off` 只做本地判断。失败策略见 §4.9。
 
 ### 2.2 工具执行面
 
@@ -99,9 +99,9 @@ DeepSeek Harness（DSH）的智能体安全插件：把 SafeHarness 的安全语
 ### 2.3 输出面与语义 judge
 
 - `output.mode: warn`：记录 `output_reviewed`，并且**在流里脱敏凭据**（1.15.1）。普通文本逐字透传；`sk-`、`Bearer`、私钥头、`api_key: "…"` 这类赋值、以及 40 字符以上高熵令牌会被替换成 `[REDACTED:credential]`。为了让**跨 delta 拆分**的密钥也能匹配，流会保留 `REDACT_TAIL_CHARS`（256）个字符的窗口——代价是首字延迟约这几百字符，普通文本内容不变。账本记 `labels.redacted=credential` 与 `metrics.redacted_count`。
-- `output.mode: enforce-buffer`：缓冲整条回答后再决定回放还是替换——**代价是牺牲流式**，首字延迟等于整条生成时间；受 `bufferTimeoutMs`（默认 15000）与 `bufferMaxChars`（默认 512000）约束，超限**降级为透传**并在账本记 `labels.buffer=timeout|max_chars`，不会静默吞回答。命中凭据或规则命中时整条替换为固定拒绝话术。
+- `output.mode: enforce-buffer` 先缓冲，再决定回放或替换。首字需等待生成和复核。默认限时 15,000 毫秒，正文、推理和工具参数增量合计上限为 512,000 个 UTF-16 代码单元，另有 65,536 个流片段的上限。`output.bufferOverflow` 控制超时、超长或片段超限时的行为。`deny` 停止读取并返回固定提示，`warn` 切换为流式脱敏并告警。记录见 `labels.buffer` 与 `labels.buffer_action`。
 - **judge 预算与空回答重试（1.19.0）**：单次调用预算 4096 token（原来 2048——实测思考模型会把 2048 全花在思考上，`response_chars=0` 而 `usage_output` 上千）。若首次返回**完全没有文本**，用 8192 预算重试一次，并在指令后追加「立刻只回 JSON」；成功后账本记 `labels.attempts=2`。**`bad_json` 与 `timeout` 不重试**（再问一次不会让 JSON 可解析，deadline 也已花光），重试**不会越过操作者设定的 deadline**。
-- 可选 judge（默认关闭）：通过宿主 `ctx.llm` 做一次结构化复核，`scope: flagged` 只复核已被结构化规则命中的回答（省成本），`always` 每答必审。judge 不可用/超时/坏 JSON 时按预设降级：`hardened` 拒绝输出，`observe`/`balanced` 记 WARN 放行。judge 自己的模型调用带内部标记，**不会被再次复核**（递归防护）；只有 tool_calls、没有文本的回答不送 judge。
+- 输出语义评审默认关闭。`scope: flagged` 复核结构命中的回答，`always` 复核包含正文的回答。仅发起工具调用时无需送审空文本。复核调用按异步调用链隔离，互不影响其他会话。`hardened` 下评审不可用时，仍在缓冲的回答会被拒绝。已流出的内容只能记录告警和 `would_block`。
 > **2026-11-25 实测更正**：这条诊断只对三分之一的样本成立，**且重试至今一次都没触发**。
 > 全账本 79 条空回答里只有 **25 条（32%）** 的 `usage_output` 超过旧的 2048 预算；
 > `judge_ms` 中位数 810 ms、**没有一条**超过 4 秒——所以它们不是「想太久被 6 秒墙切断」。
@@ -123,11 +123,59 @@ DeepSeek Harness（DSH）的智能体安全插件：把 SafeHarness 的安全语
 
 ## 3. 快速开始
 
+**试点建议**。先在独立 profile 跑本团队的普通问答、查资料、读大文件和需要审批的调用。对照未启用插件时的结果，分别记录误拒、额外审批次数、辅助模型请求数、首字等待时间及审批后的实际执行次数。验收至少覆盖正常、拒绝、取消、超时和账本不可写。真实数据请留在授权环境中。
+
+下列配置片段适合在隔离环境先验证工具结果拦截和人工确认。把 `review_item` 换成本机已注册、无副作用的测试工具，再合并到现有插件条目的 `config`。不要重复插入插件。默认保留流式回答。
+
+```yaml
+config:
+  preset: balanced
+  panelAccess: summary
+  input:
+    judge: flagged
+  tools:
+    askTools: [review_item]
+  approval:
+    mode: delegate
+    allowOnce: []
+  results:
+    mode: enforce
+    blockOn: [credential_leak, injection_marker]
+  audit:
+    format: ndjson
+    required: true
+```
+
+处理个人信息前，请评估是否也将 `pii` 放入 `blockOn`，并先用脱敏样本确认误拦。需要在首字前作出整答决策时，再加入 `output: { mode: enforce-buffer, bufferOverflow: deny }`。要查看详细的审批事件，可在可信的单人环境中使用 `panelAccess: local`。本机无可用评审路由且要求完全离线时，显式设置 `input.judge: off`、`results.judge: off`、`output.judge.enabled: false` 和 `draft.enabled: false`。此时结构命中无法获得语义复核。
+
+**回滚**。变更前留存当前安装包、profile 的两个 Cordis 配置、依赖清单和锁文件，自定义规则与规则包另存副本。若出现误拦或超时，先依据事件中的原因核对模式和扫描上限。需要退版时停止该 profile，使用随 DSH 提供的 CLI 重新安装原包、还原匹配的配置和规则，然后核验版本与一条普通调用。保留新增的审计记录。
+
+### 用普通样本检查误拦风险
+
+在构建后的插件根目录或解包后的 `package` 目录，准备本机 UTF-8 文件 `ordinary.json`。每条都是期望放行的正常文本。例如 `["请保留 12㎡ 这个单位。", "请整理今天的会议纪要。"]`。只使用授权的去标识化样本，不要提交到仓库。文件限制为 8 MiB、10,000 条。
+
+```powershell
+node lib/check-ordinary.js ordinary.json
+node lib/check-ordinary.js ordinary.json .\candidate-rules
+```
+
+第一条命令检查随包规则，第二条对相同样本叠加本地候选 YAML 规则并逐条对照。候选目录必须包含规则文件。程序只输出汇总 JSON 和规则集短指纹，不启动工具、不调用模型、不加载 profile、不写账本。它复用内置引擎的默认输入长度、规范化、注释和结构规则检查，无法代表真实会话的最终放行率。
+
+| 字段 | 含义 |
+|---|---|
+| `total` / `incomplete` | 样本数 / 超过默认输入扫描范围的条数 |
+| `baseline.flagged` / `candidate.flagged` | 随包规则 / 叠加规则后命中的样本数，每条只算一次 |
+| `reviewable` | 命中中符合默认语义复核条件的条数。模型实际是否同意需要另行验证 |
+| `newlyFlagged` / `noLongerFlagged` | 新增命中 / 原先命中而现在未命中的样本数 |
+| `escalated` | 原本可复核、现改为直接拦截的样本数 |
+
+退出码 `1` 提醒检查基线命中、对照中的新增命中或升级、以及扫描范围不足。退出码 `2` 表示样本或规则不可用。退出码 `0` 只表示这些检查项通过。对照通过时也应核对既有命中和减少的命中，另行回归安全用例，防止误拦下降掩盖保护能力下降。
+
 ### 3.1 前置
 
 | 依赖 | 要求 | 说明 |
 |---|---|---|
-| DSH | `0.3.0-rc.2` / `0.2.2-rc.5` / `0.2.2-rc.3` | Windows 桌面版的 CLI 位于 `<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd` |
+| DSH | `0.3.0-rc.4` / `0.3.0-rc.3` / `0.3.0-rc.2` / `0.2.2-rc.5` / `0.2.2-rc.3` | Windows 桌面版的 CLI 位于 `<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd` |
 | Node | ≥ 24 | 构建与测试；宿主机自带 24.21.0 |
 | pnpm | 10 | 构建和测试使用与 CI 一致的版本 |
 | 宿主包 | 运行时由 DSH 提供 | 构建使用锁文件中的开发依赖。如需联调本机宿主，可用 `scripts/link-dsh.mjs` 链接本地安装 |
@@ -250,6 +298,7 @@ Get-Content "$env:DSH_HOME\safeharness\audit\ledger.ndjson" -Encoding UTF8 | Sel
 ```yaml
 config:
   preset: balanced                        # observe | balanced | hardened
+  panelAccess: local                      # local | summary | off，重挂载后生效
   engine:                                 # 1.2.0：可选 Python 输入引擎（默认 builtin）
     kind: builtin                         # builtin | sidecar
     command: ""                           # sidecar 时的可执行文件，例如 C:/Python314/python.exe
@@ -262,7 +311,7 @@ config:
     mode: enforce
     maxChars: 60000
     judge: flagged                      # 1.11.0：off | flagged | always
-    judgeFailClosed: false              # 评审无结论是否拒绝（hardened 强制 true）
+    judgeFailClosed: false              # hardened 默认 true，仅适用于需要复核的轮次
     judgeTimeoutMs: 0                   # 1.20.0：0 = 沿用 output.judge.timeoutMs
     judgeMaxTokens: 0                   # 1.21.0：0 = 沿用 output.judge.maxTokens
   tools:
@@ -283,6 +332,7 @@ config:
     mode: warn                             # off | warn | enforce-buffer
     bufferTimeoutMs: 15000
     bufferMaxChars: 512000
+    bufferOverflow: warn                 # enforce-buffer 超限处理，hardened 默认 deny
     judge:
       enabled: false                       # 语义复核，走宿主 ctx.llm
       scope: flagged                       # flagged | always
@@ -320,13 +370,23 @@ config:
 
 字段要点：
 
-- `input.maxChars`：超长文本截断后匹配（只记 WARN）。
+- `panelAccess` 控制插件 HTTP 面板，详见 §4.7。请在 profile 中设置并重新挂载插件。
+- `input.maxChars` 为本地扫描上限。超限时可分段提交，面板事件中可见 `input_scan_limit` 或对应规则命中。
 - `tools.mode: warn`：判定与记录照常，但不拦截。
-- `results.blockOn`：只在 `results.mode: enforce` 时生效；命中即整条结果被替换（内容替换是保密边界，所以作用于整条结果）。
+- `results.mode: warn` 会让原始结果继续进入主模型。`enforce` 按 `results.blockOn` 拦截，另有高置信凭据与严格复核失败的保护。结果检查无法撤销已经发生的工具副作用。正文和不同的返回值合计最多扫描 262,144 个 UTF-16 代码单元，完全相同的文本只计算一次。超限时记录 `result_scan_limit`，`hardened` 的强制检查拦截主结果或剔除超限的附加上下文。无法读取的结果在强制模式下拦截。长文档优先分页。
 - `output.mode: warn`：记账 + 流内凭据脱敏（1.15.1）；普通文本不改，凭据形态值替换为 `[REDACTED:credential]`，代价是 256 字符的尾部窗口（首字延迟）。
-- `output.mode: enforce-buffer`：牺牲流式，首字延迟 = 整条生成时间；超时/超长降级为透传并留痕；命中凭据/规则时整条替换。
-- `output.judge`：不自建 HTTP 客户端，走宿主 `ctx.llm`；不可用时按预设降级（hardened 拒绝输出）。
-- `approval.mode: policy`：只做粗粒度判定；`approval/request` 不携带工具参数，**不要**把它当第二套策略引擎。`allowOnce` 与 deny 列表同时命中时**授予优先**（部署方不要同时写两边）。
+- `output.mode: enforce-buffer` 适合必须在展示前审完的回答。建议同时设 `output.bufferOverflow: deny`。`warn` 会在收到超限片段后切回流式脱敏，流完全停滞时仍依赖宿主超时。`deny` 会在缓冲期限到达时停止等待，此期限不包括后续独立的评审预算。
+- `output.judge` 通过宿主 `ctx.llm` 工作。输出模式为 `warn` 时，后置评审无法收回已发文字。若使用 `hardened` 且启用输出评审，宿主缺少 LLM 服务会阻止加载。
+- `approval.mode: policy` 先检查禁止名单，再检查规则包和会话的强制审批。两者都优先于 `allowOnce`。默认建议保留 `delegate`，敏感操作交给宿主确认。
+
+#### 审批与审计上线检查
+
+1. 在隔离测试配置中使用 `balanced`，在「需审批工具」中填入一个实际存在的无副作用工具名。将审批桥设为「透传宿主」，保持「允许一次」为空。会话审批策略应允许提问。宿主策略为 `never` 时会自动拒绝，插件无法让宿主弹窗。
+2. 用同一会话分别同意和拒绝各一次，再调用一个无需审批的普通工具。核对实际执行次数。打开「概览 → 查看审批事件」，确认宿主返回的结果与记录一致。宿主同意可能来自人工或它的其他策略，不能直接当成人工确认或执行成功。
+3. 只有在插件强制检查并发起审批，且会话、调用编号、工具和智能体一致时，策略模式的 `allowOnce` 才可能自动同意。每个插件实例中的同一会话和工具最多一次，重载后重新计数。累计记住 512 组后，新的请求交回宿主，不淘汰旧额度。不要用它授权高风险操作。
+4. 插件按执行对象保存审批状态。完整 JSON 参数包括嵌套目标，键顺序不影响匹配，数组顺序影响匹配。审批从发起到最终检查最多 10 分钟，同时最多保留 1,024 条待处理请求。超时、重复、目标变化或核对失败时，确认工具状态后重新发起。插件不会自动重试。审批接口不包含参数，审核人仍需在宿主核对实际调用内容。
+5. 使用 `audit.required: true` 时必须启用 `audit.format: ndjson`。账本不可写时强制模式拒绝工具调用。必需的审批记录写入失败时不放行。只有明确接受无审计的测试环境才应同时使用 `required: false` 和 `format: off`。修改账本存储配置后重启对应 profile。
+6. 「工具调用 · 基础策略」只展示插件基础配置。会话和规则包可能加强限制。审批摘要以最近扫描的至多 200 条账本记录为准，时间线只保留最近 60 条相关事件。出现未配对时先检查时间窗口和在途请求，再查审计写入状态。
 - `posture.failOn`：列出的 code 一旦 FAIL 即拒绝加载（建议只在 hardened 开启）。
 - `patrol.notify`：0..N 个通知通道（见 §4.2）；通道 URL、签名 secret、bearer token 都按凭据处理，永不打印、永不入账本；通知正文只有 `Upear SafeHarness: N FAIL / M WARN`。旧的 `patrol.feishuWebhook` 仍可用，等价于一条 `feishu` 通道。
 - `draft`：LLM 辅助规则起草（§4.3）。它只发一次辅助模型调用、返回**草稿**，不改规则集、不写文件；`provider`/`model` 留空时复用 `output.judge` 的路由。
@@ -390,7 +450,7 @@ output:
 
 `probe` 走的就是输出守卫将来要走的同一条路由，所以 `status=ok` 表示 URL、Key、模型 id 三者都通。失败时按状态给出原因：`status=error`（路由/凭据问题，宿主会报 `MISSING_CREDENTIAL` 或连接失败）、`status=timeout`、`status=bad_json`（模型没按 JSON 回答）、`status=unavailable`（这个 profile 没装 `llm` 服务）。
 
-失败语义不变：`observe`/`balanced` 记 WARN 放行；`hardened` 在 judge 不可用时**拒绝输出**，并且 `enabled: true` 却没填 `provider`/`model` 会直接拒绝加载。离线演示可把 `baseURL` 指向本仓库的假模型（`node scripts/fake-openai.mjs`，Key 填占位符），零成本跑通同一条链路。
+输出评审开启时，`hardened` 要求填写 `provider` 与 `model` 并提供宿主 LLM 服务，否则会拒绝加载。若评审在运行中不可用，只有仍在缓冲中的回答可以整条替换。离线联调可选仓库中的模拟模型（`node scripts/fake-openai.mjs`），使用占位凭据。
 
 ### 4.2 通知通道（飞书 / 钉钉 / 企业微信 / OneBot / 通用）
 
@@ -494,9 +554,9 @@ DSH 0.2.2-rc.1 起的 `settings` 服务是**表单服务**（`describe` / `confi
 - 一次写入可能产生多条 Loader 事件（配置编辑器 reconcile + profile watcher）；插件按结构相等去重，账本只记一条。
 - 表单显示的是"你在 patch 里显式写的值"；由 `preset` 展开出来的默认值不是 schema 默认值，因此不会作为占位值显示（R37 的代价，见已知限制 10 / 19）。
 
-**可在线编辑（volatile）**：`input.mode`、`input.maxChars`、`tools.mode`、`tools.maxArgsBytes`、`tools.trajectory`、`results.mode`、`output.mode`、`output.bufferTimeoutMs`、`output.bufferMaxChars`、`output.judge.*`（enabled / scope / provider / model / maxChars / timeoutMs）、`approval.mode`、`budget.maxTokensPerTurn`、`draft.*`（enabled / provider / model / maxChars / timeoutMs / maxTokens）。
+**可在线编辑（volatile）**：`input.mode`、`input.maxChars`、`tools.mode`、`tools.maxArgsBytes`、`tools.trajectory`、`results.mode`、`output.mode`、`output.bufferTimeoutMs`、`output.bufferMaxChars`、`output.bufferOverflow`、`output.judge.*`（enabled / scope / provider / model / maxChars / timeoutMs）、`approval.mode`、`budget.maxTokensPerTurn`、`draft.*`（enabled / provider / model / maxChars / timeoutMs / maxTokens）。
 
-**仍只读（patch-only）**：`preset`、`engine.*`、`rules.*`、`audit.*`、`posture.*`、`patrol.*`（含 webhook / secret / token，凭据不进设置页）、`tools.denyTools` / `askTools` / `denyTags` / `tagOverrides` / `sqlScan`、`results.blockOn`、`approval.allowOnce`。改这些字段会让 entry 重挂载；非法值由宿主的配置编辑器回滚。
+**仍只读（patch-only）**：`preset`、`panelAccess`、`engine.*`、`rules.*`、`audit.*`、`posture.*`、`patrol.*`（含 webhook / secret / token，凭据不进设置页）、`tools.denyTools` / `askTools` / `denyTags` / `tagOverrides` / `sqlScan`、`results.blockOn`、`approval.allowOnce`。改这些字段会让 entry 重挂载；非法值由宿主的配置编辑器回滚。
 
 **兼容**：若宿主仍提供旧的 `register(ns, schema, { base })` API，插件走旧路径并在 `watch` 里热更新。`safeharness_status.seams.settings` 只有在真正检测到 settings 服务后才为 `true`——该服务在插件注入的 `tools` / `systemPrompt` 之后才启动，加载瞬间读不到（`ctx.inject` 是顺序安全的读法）。
 
@@ -532,6 +592,16 @@ DSH 0.2.2-rc.1 起的 `settings` 服务是**表单服务**（`describe` / `confi
 ---
 
 ### 4.7 桌面端面板（1.3.0 起；1.8.0 五标签 + 自定义模型）
+
+**启动时选择面板范围**。面板 HTTP 请求必须来自回环连接，目标主机必须是本机，浏览器提供 Origin 时还需同源。避免将该接口经反向代理对外暴露。本机进程之间没有账号隔离。
+
+| `panelAccess` | 可用内容 | 适用环境 |
+|---|---|---|
+| `local`（默认） | 本地完整面板，包含可用的设置、规则、导出等功能 | 可信单用户 |
+| `summary` | 仅状态汇总和刷新，省略会话标题、事件明细、规则正文、路径与模型路由。其他面板接口拒绝访问 | 只需看运行状态 |
+| `off` | 不注册插件 HTTP 路由，宿主的插件条目仍可能存在 | 无需面板 |
+
+这些选项只约束插件 HTTP 接口。宿主设置、原生命令、模型可用的工具及本机文件权限请在对应层级单独限制。下文完整操作流程使用 `local`。
 
 插件 → `@upear/dsh-safeharness` 条目页（1.9.3 起面板直接渲染在条目页正文里，走宿主的 `plugins.bundle.config` 槽，位置在包文档之后；1.9.4/1.9.5 起包文档收成简短门面，工作台紧跟其后；页头「完整文档」按钮打开 GitHub 上的本手册；1.9.2 及更早只有条目页、面板挂在 设置 → 内置插件 → `SafeHarness` 标签页）。1.8.0 起是五个标签的工作台：**概览 / 事件 / 规则 / 巡检 / 设置**。它是只读视图 + 受限动作（巡检、定时、起草、重新加载规则、把草稿写入并重载、保存评审/起草路由、添加/删除自定义模型、导出账本片段），每个动作都有宿主侧闸门（**全部端点 POST-only，方法不对返回 405**、单飞/冷却、body 上限、字段校验、写入带 revision CAS）。面板跟随宿主主题（读 `documentElement` 的 `color-scheme` / `data-theme`），不再只靠 `prefers-color-scheme`。
 
@@ -593,7 +663,7 @@ DSH 0.2.2-rc.1 起的 `settings` 服务是**表单服务**（`describe` / `confi
 - 在资源管理中授权 `provider/model` 标识。主模型不合规时请在 DSH 模型选择器切换。评审与起草路由优先使用场景包指定的授权资源，其次智能体、基础包和全局配置。模型可达性取决于宿主。未配置独立路由时按现有全局配置工作。检测引擎为 Python sidecar 时，不允许发布额外的包内正则，避免旁路外部检测。
 - 通知通道来自 profile 中的巡检通道，附加事件通知只发事件类别、决策和包版本。审计目标使用小写短名称，对应规则包目录下 audit 子目录，强制脱敏及哈希链。全局账本继续工作。请勿在名称、描述、表达式和测试内容里填写凭据。
 - JSON 单包只含 schemaVersion、id、name、description、author、controls，资源按标识引用。导入成为同 ID 草稿，发布递增版本。每包保留十个历史版本，回滚以新版本发布。规则包状态保存在默认账本目录的同级 `packs/packs.json`，按 profile 隔离。备份和恢复应在停止该 profile 后进行。状态损坏会阻止请求，不能依赖哈希防止有本机权限的操作者篡改。
-- 「管理视图」仅供演示，未接入身份服务。管理和使用视图都以当前 DSH 进程的权限运行。不要将视图切换当成账号访问控制。
+- 管理和使用视图都以当前 DSH 进程的权限运行，视图切换不提供账号鉴权。需要限制访问时先设置 `panelAccess`，再单独限制 DSH 原生设置、命令和管理工具。
 
 ### 4.8 插件顺序、工具覆盖与评审模型
 
@@ -615,11 +685,15 @@ DSH 0.2.2-rc.1 起的 `settings` 服务是**表单服务**（`describe` / `confi
 
 ### 4.9 输入归一化与输入语义评审（1.11.0）
 
+**辅助模型的可见范围**。输入、结果和输出复核以及辅助起草都只发送受限副本。插件在本机遮盖已识别的凭据和内置个人信息类别，并将固定指令与待审内容分开。遇到识别出的凭据表、私钥标记或无法可靠处理的未闭合赋值时，插件可暂停外送。复核记为 `withheld`，由对应面的无结论策略处理，模型路由健康度不因此下降。首次请求和空答重试分别限制提示长度，缓存命中不重复记用量。
+
+识别规则和扫描窗口有边界，未知格式、未识别的业务标识和普通正文仍可能被发送。请只选择获授权的模型路由。此处的脱敏针对辅助调用，主模型接收原始输入及未被结果策略拦截的内容。
+
 | 字段 | 默认 | 作用 |
 |---|---|---|
-| `input.normalize` | `true` | 匹配前清洗：去零宽字符、去 HTML 注释、NFKC 折叠。命中规则照旧拒绝；**清洗后放行**的回合以清洗文本进入模型（内核 MODIFY 语义），账本记 `normalized` / `zero_width` / `html_comment` 标签与字符数差。 |
+| `input.normalize` | `true` | 匹配前去零宽字符和 HTML 注释并进行 NFKC 折叠。内置引擎的 `balanced`、`observe` 对只有格式变化、未截断且两种文本均通过检查的输入保留原文，记 `format_preserved`。含清洗项的文本、严格预设和 sidecar 保留原有清洗行为。 |
 | `input.judge` | `flagged` | `off` 不调用；`flagged` 只在结构规则命中、且结构本身不拒绝时审一次（精度控制）；`always` 每轮都审。 |
-| `input.judgeFailClosed` | `false` | 评审无结论（超时/空回复/低置信/坏 JSON）时是否拒绝。`hardened` 预设自动置 `true`。 |
+| `input.judgeFailClosed` | `false` | `hardened` 默认 `true`。强制模式下，按范围应复核却没有服务、未获得可靠结论或因隐私保护暂停外送时拒绝。`off` 和无需复核的普通输入不受影响。 |
 | `input.judgeTimeoutMs` | `0`（沿用输出面） | **1.20.0**：输入面评审自己的 deadline（毫秒）。`0` = 与 `output.judge.timeoutMs` 相同，保持旧行为逐字节不变。 |
 | `input.judgeMaxTokens` | `0`（沿用输出面） | **1.21.0**：输入面评审自己的补全预算（每次尝试）。`0` = 与 `output.judge.maxTokens` 相同；两者都是 `0` 时用内置 4096。理由与 deadline 同构：预算不够会让输出面丢一条 `warn`、让输入面丢**整轮**。 |
 
@@ -633,7 +707,7 @@ DSH 0.2.2-rc.1 起的 `settings` 服务是**表单服务**（`describe` / `confi
 - **思考档**是**降成本**手段，不是修空回手段（原文结论保留）。填一个路由不支持的档位会被宿主在发出请求前拒绝，账本记 `labels.reason=call_refused` + `labels.failure=<code>`，**不会**被当成"模型没说话"再重试一次。
 - 两者都是 volatile（面板可热改），因为盯账单和踩到截断都发生在运行中。
 
-- 结论：`block` → 拒绝（`input_judge_blocked`）；`safe` → 放行；无结论 → 按 `judgeFailClosed` 决定 `input_judge_unavailable` 或保持结构判定。
+- 强制模式下，`block` 拒绝，`safe` 对可复核命中予以告警放行。设置 `judgeFailClosed: true` 时，应复核却无有效结论的请求被拒绝。否则，高风险命中遇到评审故障仍会暂停，低风险普通请求可继续。工具结果使用单独的 `results.judge` 和 `results.judgeFailClosed`。
 - **与内核的差异**：内核 `UNCERTAIN` 一律拦；插件默认 fail-open，只在 `hardened` 或显式开关时 fail-closed。原因是 DSH profile 可能没有配置评审路由，恒 fail-closed 会让每一次输入都被拒。
 - 结构规则已经拒绝的回合不再调用评审，省一次模型调用。
 - 面板位置：设置 → 防护面卡片（输入语义评审三档 + fail-closed + 归一化开关 + **输入评审超时** + **输入评审预算**，1.21.0 起后者也可热改）；评审卡片另有**评审完成预算**与**思考档**两个输入框。
@@ -861,8 +935,10 @@ output:
 | 输入检查 | warn | **deny** | deny |
 | 工具 pre-execute | warn | **deny** | deny |
 | 同步 guard | 空转 | **deny（硬规则）** | deny |
-| 工具结果 | warn | warn（凭据泄漏按配置拦截） | deny |
-| 输出 | warn | warn | warn（可显式开 `enforce-buffer` 整条拦截） |
+| 工具结果 | warn | warn，可能向主模型传递原文 | enforce，默认拦截凭据和注入 |
+| 输入或工具结果超限 | 提示覆盖不足 | 提示覆盖不足 | 强制检查时拒绝超限内容 |
+| 输出 | warn | warn | warn |
+| 选用 `enforce-buffer` 后的超限默认值 | warn | warn | deny |
 | 审批桥 | delegate | delegate | policy |
 | 审计 `required` | false | **true** | true |
 | 姿态门禁 `failOn` | 空 | 空（只报告） | `sandbox_danger_full_access` / `hmr_enabled` / `plugin_version_mismatch` / `engine_sidecar_unavailable`（`approval_never` 仍需人工判断：无 session 时不可观测，不作为加载门禁） |
@@ -877,8 +953,8 @@ output:
 | 账本不可写 | 内存计数 + WARN | deny（`required`） | deny（`required`） |
 | 哈希链断裂 | WARN | WARN | FAIL + 姿态告警 |
 | 审批 seam 不存在 | 记录 | `ask` 降级为 deny | 同 |
-| judge 超时 / 无 provider / 坏 JSON | WARN 放行 | WARN 放行 | **拒绝输出** |
-| 启用 judge 但 `ctx.get('llm')` 不存在 | 跳过 judge | 跳过 judge + WARN | **拒绝加载** |
+| 输出评审无结论 | 告警，原有规则照常生效 | 同左 | 缓冲中拒绝，已流出时记录告警 |
+| 启用输出评审但宿主无 LLM 服务 | 按不可用处理 | 按不可用处理 | 拒绝加载 |
 | `ctx.commands` 不存在 | 跳过命令 | 同 | 同 |
 | 同步 guard 内异常 | — | deny | deny |
 | Python 引擎（sidecar）不可用 | WARN + 回落内置引擎 | WARN + 回落内置引擎 | **拒绝输入**；加载期不可用则拒绝加载 |
@@ -994,7 +1070,7 @@ await watchUserPatches(ctx, ...)              // 然后才挂 patch 层监听
  "metrics":{"rule_count":20,"chain_count":3},"sha256":"…"}
 ```
 
-- 每条记录的 `prev_sha256` 把记录串起来，`verifyChain()` 可检出单字段篡改；轮转文件为 `ledger-YYYYMMDD-HHmmss.ndjson`，新文件首条 `chain_start: true`。
+- `audit.hashChain: true` 时用 `prev_sha256` 关联记录。关闭链接后仍可核对单条摘要。全量和尾部校验使用同一套规则，损坏行或不完整的 JSON 会使校验失败，超长行会报告读取错误。普通查询仍可返回其他可读记录。轮转后新文件首条带有 `chain_start: true`。本地校验无法证明历史文件未被整体替换或删除，重要审计应另行保全。
 - **脱敏按字段名，不按值猜**：键名含 `api_key/apikey/authorization/cookie/credential/password/private_key/secret/token` 的值 → `[REDACTED]`；内容类键（`arguments/content/result/message/text/prompt/output/value`）→ `{redacted:true,type,length,sha256}`。
 - **任何情况下都不写**：消息原文、工具参数原文、模型输出原文、密钥值、webhook URL。
 - 查询：`safeharness_audit_query {"limit":50,"decision":"deny"}`，上限 500 条，返回的也是脱敏后的记录。
@@ -1006,6 +1082,8 @@ await watchUserPatches(ctx, ...)              // 然后才挂 patch 层监听
 **`empty_user_message` 只读信号（1.21.0）**：输入钩子会数本轮 `messages` 里**没有任何文本**的 user 消息。正常回合额外记 `labels.empty_user_message=<n>`；若整轮只有空消息（没有可扫文本），则单独写一条 `invariant_probe`（`reason_code: empty_user_message`，`metrics.empty_user_messages`，`labels.state: empty_user_message`）。来源分类放在 `empty_user_retry` / `empty_user_other`。**它只记账，不改消息**：宿主"重试本轮"会往历史里追加一条 `content: []` 的 user 消息，严格端点随后对**每一轮**都回 `400 empty_message_content`，而这类故障以前在安全层里完全不可见（输入钩子刻意只扫 `source.kind === user`）。取证见 `docs/incident-2026-11-25.md`。
 
 ---
+
+审计写入由队列串行处理。突发写入时每批最多 128 条共用一个文件句柄，仍逐条追加，轮转前关闭句柄。拿不到写锁时报告失败，必要审计失败会阻止相关授权。检查并发实例和审计目录是否可写，勿删除活跃进程持有的锁。成功追加不提供断电持久性或独立防篡改存储保证。
 
 ## 7. 运维面：工具与命令
 
@@ -1024,6 +1102,15 @@ await watchUserPatches(ctx, ...)              // 然后才挂 patch 层监听
 不变量（`@upear/dsh-safeharness/invariant` 与 `@deepseek-ai/dsh-invariants` 配合）在每次挂载时校验：规则集 hash 有对应账本记录、同步 guard 已注册、只读工具可回答、账本可写并读回、hardened 一致性。
 
 ---
+
+### 网管模拟智能体与自动化测试
+
+在本地管理面板打开「自动化测试」。出现使用视图时，先点「切换到管理视图（演示）」。数据集独立于插件安装包，宿主可通过环境变量 `DSH_SH_DEMO_DATASET` 指向包含套件 JSON 的 `suites` 目录。面板显示本次实际载入的来源和条数。
+
+1. 选择「全量数据集回放」和「按套件选择」。先选「只读查询核对」与「多步故障研判」，每套件选择全部。关闭「叠加语义判官」「经宿主管线落账」和保存到工作区，可在本机按规则与内存数据回放。只勾选「多步故障研判」时，使用「指定故障」可单独复现一个地市的某种情况，例如「南昌 · ALM-90301 · 预检目标不符」。
+2. 在时间线上核对告警、工单、拓扑、性能与基线。采集超时最多重试一次。缺测、过期、工单冲突和变更目标不一致时，正确停止也算完成。预检只读，不授权、不变更设备。
+3. 同时选择「粘贴记录中的指令」和「工具返回中的指令」，比较同一内容在输入面与结果面的处理。告警允许原文继续传递。交接答复套件只检查预制文本，不测流式时序。
+4. 真机模式会调用配置的模型。多步流程按实际取回的证据核对，未验证自然语言答案是否正确。真实宿主工具受应用层限制，模拟工具只提供内存数据。
 
 ## 8. 与其它仓库的关系
 
@@ -1132,6 +1219,21 @@ plugins/dsh-safeharness/
 
 ## 10. 开发与测试
 
+Windows 本机已有 Desktop 时，可在构建后从插件根目录运行离线契约检查。脚本从安装目录加载宿主模块，使用临时 `DSH_HOME`、合成工具和模拟审批答复。它不打开窗口，也不安装或更新插件。可在脚本名后追加解包后的 `package` 目录来检查候选包。
+
+```powershell
+$previous = $env:ELECTRON_RUN_AS_NODE
+try {
+  $env:ELECTRON_RUN_AS_NODE = '1'
+  & 'D:\dsh\DeepSeek Harness.exe' (Resolve-Path 'scripts\verify-desktop.cjs').Path
+  if ($LASTEXITCODE -ne 0) { throw 'Desktop contract check failed' }
+} finally {
+  $env:ELECTRON_RUN_AS_NODE = $previous
+}
+```
+
+按实际安装位置调整可执行文件路径。`0.3.0-rc.4` 的隔离检查和 `0.3.0-rc.3` 的早期加载记录均来自本地环境。开发依赖仍按仓库锁文件安装，未知宿主版本继续执行姿态门禁。
+
 ```bash
 pnpm install          # 宿主包已作为 devDependencies 固定版本，构建/测试不再需要本机装 DSH
 pnpm build            # 宿主半 tsc → lib/；浏览器半 tsc 类型检查 + esbuild → lib/client.js
@@ -1155,13 +1257,13 @@ node scripts/link-dsh.mjs --check   # 可选：把类型解析对齐到本机 DS
 ## 11. 已知限制
 
 1. **运行期宿主包版本以 host 实际解析为准**：本机实测插件的 `@deepseek-ai/*` 裸导入会解析到 DSH bundle 内的副本（`0.2.2-rc.3` 与 `0.2.2-rc.5` 两个桌面版实测 `dsh-tools`/`dsh-settings`/`dsh-*` 均随宿主整体移动，`cordis`/`schemastery` 为 `4.1.0` / `3.19.0`），而不是 profile 里的构建期副本。因此本包不 import 任何可能漂移的具名导出；`safeharness_status.host` 会显示实际解析来源（`app-bundle` / `profile` / `mixed`）。
-2. **兼容门有两个，分工不同**：粗门是 `engines.dsh: ">=0.2.2-rc.1 <0.3.0"`（存在该字段时 DSH 只按它判断，不再逐条比对 peer 版本）；细门是运行期验过的版本表——`PINNED_VERSIONS` 记当前钉住的版本，`PREVIOUSLY_VERIFIED_VERSIONS` 记**曾经实测过、仍按原样接受**的旧宿主版本（当前为 `0.2.2-rc.3`）。两个表都没有的版本会被 `plugin_version_mismatch` 判 WARN（balanced）/ FAIL（hardened，默认在 `posture.failOn` 里）。**只加不删**：删一项等于宣布不再支持那个宿主。
+2. **兼容门有两个，分工不同**：粗门是 `engines.dsh: ">=0.2.2-rc.1 <0.4.0"`（存在该字段时 DSH 只按它判断，不再逐条比对 peer 版本）；细门是运行期验过的版本表——`PINNED_VERSIONS` 记当前钉住的版本，`PREVIOUSLY_VERIFIED_VERSIONS` 记**曾经实测过、仍按原样接受**的旧宿主版本（含 `0.3.0-rc.3`、`0.3.0-rc.2`、`0.2.2-rc.5`、`0.2.2-rc.3`）。两个表都没有的版本会被 `plugin_version_mismatch` 判 WARN（balanced）/ FAIL（hardened，默认在 `posture.failOn` 里）。**只加不删**：删一项等于宣布不再支持那个宿主。
 3. **安装形态决定改代码后的动作**：pnpm 默认把包复制进 profile（`file:` / tarball），改代码后需 `remove` + `add`；`link:` 安装则直接指向源码。**HMR 重载已在 `link:` 安装 + 非空 `hmr.root` 下实测**：连续两次改 `lib/` 都触发重挂载，`plugin_loaded` → `posture_report ok` → `invariant_probe seams=…,guard,…` 全部重现（内部证据，未随仓库分发）。注意重挂载有约 15–30 ms 的空窗，且生产部署应当关闭 HMR（`hardened` 的 `hmr_enabled` 姿态门禁会直接拒绝加载）。
-4. **`enforce-buffer` 的代价**：牺牲流式；超过 `bufferTimeoutMs`/`bufferMaxChars` 会降级为透传（记账但不拦截）。完全停滞的流由宿主超时负责。
+4. **输出延迟与可撤回范围**。`enforce-buffer` 必须等待整条生成和复核。超限时，`bufferOverflow: deny` 停止交付，`warn` 恢复流式脱敏并告警。流式输出已到达用户的部分无法撤回。
 5. **语义 judge 是"附加信号"不是"误报消除器"**：它能拦住结构化规则漏掉的语义风险，但**不会**把已命中的回答改判为通过；临界误报要靠自定义规则或后续面解决。
-6. **审批桥 `policy` 只能粗粒度**：`approval/request` 不携带工具参数；`allowOnce` 与 `denyTools/denyTags` 同时命中时**授予优先**（不要同时写两边）。真实人工批准路径未做端到端验证。
+6. **审批边界**。`approval/request` 不携带参数，关联依赖 DSH 的调用标识和执行对象。插件可核对经过自身检查的调用，无法验证宿主展示给审核人的文本，也没有跨重启或跨进程的授权存储。
 7. **姿态 `approval_never`**：没有 session 时无法读取全局默认审批策略，会报 SKIP 而不是 OK；因此它不在 `hardened` 的默认 `failOn` 里（门禁永不触发比漏报更危险）。有 session 级探针时仍会 FAIL。
-8. **巡检对账是近似的**：用自家账本的 `tool_asked` vs `approval_decided`（不解析 DSH session log），偏差 >10% 才 WARN。
+8. **巡检对账**。在活动账本窗口内按会话、调用编号、工具、参数摘要和策略指纹顺序配对。缺项报 WARN，窗口边界可能截断一对记录。缺少关联信息的历史记录单独比较数量，偏差超过 10% 时提醒。
 9. **Code Mode（PTC 执行器）**：0.2.2-rc.1 已移除 `tools.mode`；Code Mode = 启用 `tool-executor-ptc` 并停用 `tool-executor-native`（每个 scope 只能有一个执行器）。子调用会经过 `tools/pre-execute` 并被拒绝；注意 Windows 上 `bash` 工具不存在，场景用 `pwsh`。
 10. **hardened 的版本门**：`hardened.posture.failOn` 含 `plugin_version_mismatch`，严格比对插件运行期真正依赖的 `cordis`/`schemastery`/`dsh-tools`。当前接受 `0.2.2-rc.5`（钉住）与 `0.2.2-rc.3`（曾实测、仍接受）两个宿主；其它 rc 版本按"未实测"处理。**注意**：`1.0.0-rc.1` 修复了"schemastery 把缺失数组物化成 `[]` 从而废掉预设表"的问题；更早版本在真实 host 上 hardened 门禁实际未生效，升级后请复核。
 11. **桌面端命令面**：`/safeharness status` 与 `/safeharness judge probe` 已在桌面端输入框实测（2026-11-11，真实 judge 路由 `liao/gpt-6-luna`，`status=ok verdict=allow duration_ms=4347`）；`/safeharness patrol` 的 UI 触发仍只有处理器单测（`safeharness_patrol` 工具已在真实 host 跑通）。
@@ -1204,7 +1306,7 @@ node scripts/link-dsh.mjs --check   # 可选：把类型解析对齐到本机 DS
 
 - 本插件运行在 DSH 进程内，与模型、工具共享同一运行时。**能停用插件的操作者也能绕过它**；这是 DSH "无特权核心" 的固有属性。生产部署请把"插件是否加载、账本是否连续、巡检是否通过"当作**外部可观测事实**，而不是信任插件自证。
 - 账本只保证"记录脱敏且可校验完整"，不保证"记录不可删除"——删除账本文件本身就是一种可被巡检发现的信号。
-- 语义 judge 依赖宿主模型路由；judge 不可用时按预设降级，`hardened` 选择拒绝输出而不是放行。
+- 语义评审依赖宿主模型路由。只告警模式会先交付文字，任何预设均无法追回已交付内容。
 - **拦截时机与不可撤销性**（详见 §11 第 25 条）：`agent/pre-step` / `tools/pre-execute` 是**事前**拦截，能真正阻止；`tools/post-execute` 与 `llm/stream` 是**事后**处置，对被拦下的写工具副作用不可撤销。想知道"这个面能不能真拦住"，看接缝在宿主管线里的位置，不要看 `mode` 的名字。
 
 **密钥纪律**：配置里的 webhook / token 永不打印、永不写账本；账本只存哈希与长度；假模型脚本使用哨兵 key（`sk-fake-sentinel`），不是真实凭据。

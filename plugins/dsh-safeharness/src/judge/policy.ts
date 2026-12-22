@@ -116,7 +116,7 @@ export function resolveInputDecision(input: {
     ...(category === undefined ? {} : { category }),
     judgeBlocked,
     judgeUncertain,
-    judgeDegraded: judgeFault,
+    judgeDegraded: judgeFault && verdict?.status !== 'withheld',
     ...(failoverAction === undefined ? {} : { failoverAction }),
   }
 }
@@ -126,12 +126,13 @@ export function shouldSkipInputJudge(input: {
   readonly mode: ResolvedConfig['input']['mode']
   readonly judgeMode: ResolvedConfig['input']['judge']
   readonly judgeAvailable: boolean
+  readonly judgeFailClosed?: boolean
   readonly decision: Decision
   readonly hit: boolean
   readonly engineBlocked: boolean
 }): boolean {
   const { mode, judgeMode, judgeAvailable, decision, hit, engineBlocked } = input
-  if (!judgeAvailable || judgeMode === 'off') return true
+  if (judgeMode === 'off' || (!judgeAvailable && !input.judgeFailClosed)) return true
   const structuralImmediate = hit && (
     engineBlocked
     || decision.severity === 'critical'
@@ -225,6 +226,7 @@ export function resolveResultDecision(input: {
   const blocking = cfg.mode === 'enforce' && (
     blockOnHit
     || highConfCred
+    || failoverAction === 'strict_fail_closed'
     || failoverAction === 'high_risk_blocked'
   )
 
@@ -237,7 +239,7 @@ export function resolveResultDecision(input: {
     highConfidenceCredentialBlocked: cfg.mode === 'enforce' && highConfCred,
     judgeBlocked,
     judgeUncertain,
-    judgeDegraded: judgeFault,
+    judgeDegraded: judgeFault && verdict?.status !== 'withheld',
     ...(failoverAction === undefined ? {} : { failoverAction }),
   }
 }

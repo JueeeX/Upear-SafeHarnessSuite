@@ -21,6 +21,7 @@ import z from '@deepseek-ai/schemastery'
 import type { NotifyChannel, NotifyChannelType } from './notify/channels.js'
 import { POSTURE_CODES } from './posture/checks.js'
 import { PII_CLASS_NAMES } from './engine/pii.js'
+import { DEFAULT_INPUT_MAX_CHARS } from './engine/input.js'
 import { compileArgSchemas, type ArgSchemaDeclaration } from './engine/argschema.js'
 import type { CompiledArgSchema } from './engine/argschema.js'
 import {
@@ -137,6 +138,8 @@ export interface NotifyChannelConfig {
 /** Raw (operator-supplied) config: every field optional, presets fill the rest. */
 export interface SafeHarnessConfig {
   preset?: PresetId
+  /** Startup policy for the local HTTP panel. It cannot grant itself more access. */
+  panelAccess?: 'local' | 'summary' | 'off'
   /**
    * Optional Python input engine. Absent means `builtin`, i.e. the behaviour of
    * every release before 1.2.0 is unchanged.
@@ -168,8 +171,7 @@ export interface SafeHarnessConfig {
     maxChars?: number
     /**
      * Normalize before matching: NFKC, zero-width removal, HTML-comment removal.
-     * When the text changed and the step is allowed, the message is rewritten with
-     * the cleaned text (MODIFY), mirroring the Python `InformPolicy`.
+     * Clean formatting can be preserved after both forms pass the built-in rules.
      */
     normalize?: boolean
     /**
@@ -274,10 +276,12 @@ export interface SafeHarnessConfig {
   }
   output?: {
     mode?: OutputMode
-    /** Wall-clock cap on buffering in `enforce-buffer`; past it the stream degrades. */
+    /** Wall-clock cap on buffering in `enforce-buffer`. */
     bufferTimeoutMs?: number
-    /** Character cap on buffered text; past it the stream degrades to pass-through. */
+    /** Character cap across text, reasoning and tool argument deltas. */
     bufferMaxChars?: number
+    /** On a buffer limit, withhold the answer or switch to streaming with redaction. */
+    bufferOverflow?: 'warn' | 'deny'
     judge?: {
       enabled?: boolean
       /**
@@ -431,6 +435,8 @@ export function unwrapVolatile(value: unknown): unknown {
 export const Config = z.object({
   preset: z.union(['observe', 'balanced', 'hardened'] as const)
     .description('Deployment posture preset: observe / balanced / hardened.'),
+  panelAccess: z.union(['local', 'summary', 'off'] as const)
+    .description('Local HTTP panel: manage, show aggregate status only, or disable the route. Requires reload.'),
   engine: z.object({
     kind: z.union(['builtin', 'sidecar'] as const)
       .description('Input engine: built-in TypeScript (default) or the optional Python sidecar.'),
@@ -450,7 +456,7 @@ export const Config = z.object({
     mode: z.union(['off', 'warn', 'enforce'] as const).volatile().description('Input guard mode.'),
     maxChars: z.number().min(1).volatile().description('Truncate user text beyond this many characters.'),
     normalize: z.boolean().volatile()
-      .description('Normalize before matching (NFKC, zero-width, HTML comments) and rewrite changed messages.'),
+      .description('Scan normalized input and remove invisible controls and HTML comments.'),
     judge: z.union(['off', 'flagged', 'always'] as const).volatile()
       .description('Input semantic judge: off, only when a structural rule hit, or every user turn.'),
     judgeFailClosed: z.boolean().volatile()
@@ -517,7 +523,7 @@ export const Config = z.object({
     judge: z.union(['off', 'flagged', 'always'] as const).volatile()
       .description('Optional result-surface semantic judge for indirect injection: off (default), flagged, or always.'),
     judgeFailClosed: z.boolean().volatile()
-      .description('Flag tool results when the result semantic judge returns no usable verdict.'),
+      .description('Block in enforce mode when required semantic review yields no usable verdict, even if blockOn is empty.'),
     judgeTimeoutMs: z.number().min(0).step(1).volatile()
       .description('Result judge deadline in ms; 0 reuses output.judge.timeoutMs.'),
   }).description('Tool result guard (post-execute).'),
@@ -525,7 +531,9 @@ export const Config = z.object({
   output: z.object({
     mode: z.union(['off', 'warn', 'enforce-buffer'] as const).volatile().description('Output review mode.'),
     bufferTimeoutMs: z.number().min(1).volatile().description('Wall-clock cap on buffering in enforce-buffer mode.'),
-    bufferMaxChars: z.number().min(1).volatile().description('Character cap on buffered output before degrading to warn.'),
+    bufferMaxChars: z.number().min(1).volatile().description('Character cap on buffered output.'),
+    bufferOverflow: z.union(['warn', 'deny'] as const).volatile()
+      .description('When buffering exceeds a limit, stream with redaction or withhold the answer.'),
     judge: z.object({
       enabled: z.boolean().volatile().description('Enable the optional semantic judge.'),
       scope: z.union(['flagged', 'always'] as const).volatile().description('Judge only structurally flagged output, or all output.'),
@@ -631,6 +639,7 @@ export const DEFAULT_DENIED_SQL_TABLES: readonly string[] = [
 /** Fully resolved config: every field present, deep-frozen, safe to share. */
 export interface ResolvedConfig {
   readonly preset: PresetId
+  readonly panelAccess: 'local' | 'summary' | 'off'
   readonly engine: {
     readonly kind: EngineKind
     readonly command: string
@@ -722,6 +731,7 @@ export interface ResolvedConfig {
     readonly mode: OutputMode
     readonly bufferTimeoutMs: number
     readonly bufferMaxChars: number
+    readonly bufferOverflow: 'warn' | 'deny'
     readonly judge: {
       readonly enabled: boolean
       readonly scope: JudgeScope
@@ -838,7 +848,7 @@ const PRESET_OVERRIDES: Record<PresetId, DeepPartial<SafeHarnessConfig>> = {
     input: { mode: 'enforce', judgeFailClosed: true },
     tools: { mode: 'enforce', shellScan: 'enforce', askTools: ['cordis_run'] },
     results: { mode: 'enforce', blockOn: ['credential_leak', 'injection_marker'] },
-    output: { mode: 'warn' },
+    output: { mode: 'warn', bufferOverflow: 'deny' },
     approval: { mode: 'policy' },
     audit: { required: true },
     // The failure matrix requires a hardened deployment to REFUSE the load on a host
@@ -867,13 +877,14 @@ const PRESET_OVERRIDES: Record<PresetId, DeepPartial<SafeHarnessConfig>> = {
  */
 const BASE_DEFAULTS: SafeHarnessConfig & Record<string, unknown> = {
   preset: 'balanced',
+  panelAccess: 'local',
   // 1.2.0 keeps `builtin` as the factory default: enabling the sidecar is an
   // explicit operator choice that adds a Python dependency.
   engine: { kind: 'builtin', command: '', args: [], cwd: '', timeoutMs: 1500, startTimeoutMs: 10000 },
   rules: { dir: '', watch: true, inline: [] },
   input: {
     mode: 'enforce',
-    maxChars: 60000,
+    maxChars: DEFAULT_INPUT_MAX_CHARS,
     normalize: true,
     judge: 'flagged',
     judgeFailClosed: false,
@@ -927,6 +938,7 @@ const BASE_DEFAULTS: SafeHarnessConfig & Record<string, unknown> = {
     mode: 'warn',
     bufferTimeoutMs: 15000,
     bufferMaxChars: 512000,
+    bufferOverflow: 'warn',
     judge: {
       enabled: false,
       scope: 'flagged',
@@ -1264,6 +1276,7 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
 
   const resolved: ResolvedConfig = {
     preset,
+    panelAccess: oneOf(merged.panelAccess, ['local', 'summary', 'off'] as const, 'panelAccess', problems),
     engine: {
       kind: engineKind,
       command: engineCommand,
@@ -1279,7 +1292,7 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
     },
     input: {
       mode: oneOf(input.mode, ['off', 'warn', 'enforce'] as const, 'input.mode', problems),
-      maxChars: positive(input.maxChars, 'input.maxChars', problems, 60000),
+      maxChars: positive(input.maxChars, 'input.maxChars', problems, DEFAULT_INPUT_MAX_CHARS),
       normalize: typeof input.normalize === 'boolean' ? input.normalize : true,
       judge: oneOf(input.judge ?? 'flagged', ['off', 'flagged', 'always'] as const, 'input.judge', problems),
       judgeFailClosed: typeof input.judgeFailClosed === 'boolean' ? input.judgeFailClosed : false,
@@ -1348,6 +1361,7 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
       mode: oneOf(output.mode, ['off', 'warn', 'enforce-buffer'] as const, 'output.mode', problems),
       bufferTimeoutMs: positive(output.bufferTimeoutMs, 'output.bufferTimeoutMs', problems, 15000),
       bufferMaxChars: boundedBufferChars(output.bufferMaxChars, problems),
+      bufferOverflow: oneOf(output.bufferOverflow, ['warn', 'deny'] as const, 'output.bufferOverflow', problems),
       judge: {
         enabled: typeof judge.enabled === 'boolean' ? judge.enabled : false,
         scope: oneOf(judge.scope, ['flagged', 'always'] as const, 'output.judge.scope', problems),
@@ -1404,6 +1418,9 @@ export function resolveConfig(raw: SafeHarnessConfig = {}): ResolvedConfig {
     argSchemaDeclarations: Array.isArray(tools.argSchemas) ? tools.argSchemas : [],
   }
 
+  if (resolved.audit.required && resolved.audit.format === 'off') {
+    problems.push('audit.required=true requires audit.format=ndjson. To disable the ledger explicitly set audit.required=false.')
+  }
   if (resolved.output.judge.enabled && (resolved.output.judge.provider === '' || resolved.output.judge.model === '')) {
     // Not fatal on its own: the posture check reports `judge_unavailable` and the
     // output hook degrades by preset (see the failure matrix). Hardened refuses to load on it.

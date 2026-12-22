@@ -243,7 +243,8 @@ export class JudgeHealthTracker {
    */
   recordResult(route: string, result: JudgeResult): JudgeHealthSnapshot {
     const normalized = route.trim()
-    if (normalized.length === 0 || normalized !== this.route) {
+    if (normalized.length === 0 || normalized !== this.route ||
+        result.status === 'withheld' || result.labels['cached'] === 'true') {
       return this.snapshot()
     }
     this.llmAvailable = result.status !== 'unavailable' || result.labels['reason'] !== 'no_judge_call'

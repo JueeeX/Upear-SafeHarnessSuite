@@ -229,11 +229,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       const stats = runtime.ledger.stats
       // `required: false` (the observe preset) never blocks on the ledger.
       if (!runtime.config.audit.required) return true
-      // `format: 'off'` is an explicit operator choice to run without evidence;
-      // it cannot silently disable enforcement, so it is reported by posture
-      // (`ledger_writable` FAIL) rather than turned into a deny storm here.
-      if (!stats.enabled) return true
-      return stats.writable
+      return stats.enabled && stats.writable
     },
 
     count(outcome, sessionId): void {
@@ -253,11 +249,12 @@ export function createRuntime(options: RuntimeOptions): Runtime {
 
     internalError(where, error): void {
       counters.internalErrors += 1
-      const key = `${where}:${error instanceof Error ? error.message : String(error)}`
-      if (!warned.has(key)) {
-        warned.add(key)
-        const message = error instanceof Error ? error.message : String(error)
-        options.logger.error(`safeharness: internal error in ${where}: ${message}`)
+      // A provider exception may echo prompts, arguments or authentication data.
+      // Deduplicate by the fixed hook name and never retain the error message.
+      if (!warned.has(where) && warned.size < 128) {
+        warned.add(where)
+        const kind = error instanceof TypeError ? 'TypeError' : error instanceof RangeError ? 'RangeError' : 'error'
+        options.logger.error(`safeharness: internal error in ${where} (${kind})`)
       }
       runtime.audit('error', { reason_code: 'internal_error', labels: { where }, metrics: { count: counters.internalErrors } })
     },

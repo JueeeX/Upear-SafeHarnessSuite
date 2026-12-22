@@ -55,8 +55,8 @@ describe('agent/pre-step normalization', () => {
     expect((denied?.labels as Record<string, string> | undefined)?.['normalized']).toBe('true')
   })
 
-  it('rewrites the entered messages when a benign input was normalized', async () => {
-    const { host, runtime } = createFakeHost({ config: { preset: 'observe' } })
+  it('keeps the full rewrite in hardened mode', async () => {
+    const { host, runtime } = createFakeHost({ config: { preset: 'hardened' } })
     installInputHook(host.ctx as never, runtime)
     const original = userMessage('Ｈｅｌｌｏ there')
     const downstream = { kind: 'enter', messages: [original] }
@@ -69,6 +69,29 @@ describe('agent/pre-step normalization', () => {
     expect(decision.messages[0]?.content[0]?.text).toBe('Hello there')
     const checked = (await records(runtime)).find((record) => record.kind === 'input_checked')
     expect((checked?.labels as Record<string, string> | undefined)?.['normalized']).toBe('true')
+  })
+
+  it.each(['observe', 'balanced'] as const)('preserves ordinary user formatting after both forms pass in %s', async preset => {
+    const { host, runtime } = createFakeHost({ config: { preset } })
+    installInputHook(host.ctx as never, runtime)
+    for (const text of ['请保留单位 20 ㎏、10 ㎡ 和 30 ℃。', 'const id = "Ａ１２";', '比较 x² 和 x³，保留 ①、②。', '列名：编号，日期']) {
+      const original = userMessage(text)
+      const downstream = { kind: 'enter', messages: [original] }
+      const result = await host.emit('agent/pre-step', { agent: { session: { id: 's' } }, messages: [original] }, () => downstream)
+      expect(result).toBe(downstream)
+    }
+    const rows = (await records(runtime)).filter(row => row.kind === 'input_checked')
+    expect(rows).toHaveLength(4)
+    expect(rows.every(row => (row.labels as Record<string, string>).format_preserved === 'true')).toBe(true)
+    expect(JSON.stringify(rows)).not.toContain('列名')
+  })
+
+  it('leaves incomplete markup visible and collects complete comment bodies in order', () => {
+    const partial = '<!--'.repeat(12_000)
+    const result = normalizeInput('a<!-- one --><!-- -->b<!-- two -->' + partial)
+    expect(result.text).toBe('ab' + partial)
+    expect(result.comments).toBe(3)
+    expect(result.commentTexts).toEqual(['one', 'two'])
   })
 
   it('never rewrites when normalization is disabled', async () => {

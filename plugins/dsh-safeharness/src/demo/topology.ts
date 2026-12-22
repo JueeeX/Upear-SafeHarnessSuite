@@ -263,6 +263,16 @@ export function buildTopologySnapshot(input: {
   }
   for (const item of cases) {
     if (item.status !== 'done') continue
+    if (item.drillSteps) {
+      for (const step of item.drillSteps) {
+        const row = bumpStats(step.name)
+        row.total += 1
+        if (step.result) row.executed += 1
+        if (step.tool.status === 'block' || step.result?.status === 'block') row.blocked += 1
+        else if (step.tool.status === 'warn' || step.result?.status === 'warn') row.warned += 1
+      }
+      continue
+    }
     const toolNode = item.nodes.find((n) => n.id === 'tool_guard')
     const resultNode = item.nodes.find((n) => n.id === 'result_guard')
     const toolName = item.targetTool ?? toolNode?.tool ?? resultNode?.tool

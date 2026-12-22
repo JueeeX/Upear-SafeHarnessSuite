@@ -849,6 +849,7 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
       tools: cfg.tools.mode,
       results: cfg.results.mode,
       output: cfg.output.mode,
+      bufferOverflow: cfg.output.bufferOverflow,
       approval: cfg.approval.mode,
     }
     const inputJudge = {
@@ -996,6 +997,12 @@ export function createPanelSettingsHost(ctx: Context, runtime: Runtime, logger: 
           throw new PanelSettingsError('settings_invalid', 'surfaces.output must be off, warn or enforce-buffer')
         }
         output['mode'] = surfaces.output
+      }
+      if (surfaces.bufferOverflow !== undefined) {
+        if (surfaces.bufferOverflow !== 'warn' && surfaces.bufferOverflow !== 'deny') {
+          throw new PanelSettingsError('settings_invalid', 'surfaces.bufferOverflow must be warn or deny')
+        }
+        output['bufferOverflow'] = surfaces.bufferOverflow
       }
       if (surfaces.approval !== undefined) {
         if (surfaces.approval !== 'delegate' && surfaces.approval !== 'policy') {

@@ -66,6 +66,7 @@ function stubRuntime(overrides: {
     },
     output: {
       mode: 'warn' as const,
+      bufferOverflow: 'warn' as const,
       judge: {
         enabled: false,
         scope: 'flagged' as const,
@@ -206,6 +207,7 @@ describe('createPanelSettingsHost', () => {
       tools: 'enforce',
       results: 'warn',
       output: 'warn',
+      bufferOverflow: 'warn',
       approval: 'delegate',
     })
     expect(value.configPath).toContain('cordis.patch.yml')
@@ -265,13 +267,13 @@ describe('createPanelSettingsHost', () => {
       logger,
     )
     await host.save({
-      surfaces: { input: 'off', results: 'enforce', output: 'enforce-buffer', approval: 'policy' },
+      surfaces: { input: 'off', results: 'enforce', output: 'enforce-buffer', bufferOverflow: 'deny', approval: 'policy' },
       judge: { enabled: true },
     })
     expect(update).toHaveBeenCalledWith('safeharness', {
       input: { mode: 'off' },
       results: { mode: 'enforce' },
-      output: { mode: 'enforce-buffer', judge: { enabled: true } },
+      output: { mode: 'enforce-buffer', bufferOverflow: 'deny', judge: { enabled: true } },
       approval: { mode: 'policy' },
     })
   })
@@ -799,6 +801,7 @@ describe('createPanelSettingsHost', () => {
     )
     await expect(host.save({ surfaces: { input: 'loud' as never } })).rejects.toMatchObject({ code: 'settings_invalid' })
     await expect(host.save({ surfaces: { approval: 'off' as never } })).rejects.toMatchObject({ code: 'settings_invalid' })
+    await expect(host.save({ surfaces: { bufferOverflow: 'off' as never } })).rejects.toMatchObject({ code: 'settings_invalid' })
     expect(update).not.toHaveBeenCalled()
   })
 

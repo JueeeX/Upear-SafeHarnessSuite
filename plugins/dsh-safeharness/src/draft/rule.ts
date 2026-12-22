@@ -21,6 +21,7 @@
  * @module
  */
 import { NESTED_QUANTIFIER, compileChain, compileRule } from '../engine/rules.js'
+import { prepareReviewContent } from '../engine/tool.js'
 import { RuleLoadError } from '../engine/types.js'
 import type { RawChainRule, RawRule, Severity } from '../engine/types.js'
 
@@ -213,9 +214,11 @@ const SEPARATOR = '\n---\n'
  * token is unguessable), and it is clamped to `maxChars` before it enters the
  * prompt — an operator pasting a wall of text cannot blow up the request.
  */
-function buildPrompt(request: DraftRequest, maxChars: number, nonce: string): { prompt: string; chars: number } {
+function buildPrompt(request: DraftRequest, maxChars: number, nonce: string): { prompt: string; chars: number } | undefined {
   const cap = Math.min(Math.max(1, Math.trunc(maxChars)), MAX_DESCRIPTION_CHARS)
-  const description = request.description.slice(0, cap)
+  const safe = prepareReviewContent(request.description, cap)
+  if (safe === undefined) return undefined
+  const description = safe.text
   const shape = request.kind === 'chain' ? 'chain' : 'inform'
   const body = `<request kind="${shape}" nonce="${nonce}">\n${description}\n</request nonce="${nonce}">`
   return { prompt: `${INSTRUCTION}${SEPARATOR}${body}`, chars: INSTRUCTION.length + SEPARATOR.length + body.length }
@@ -510,6 +513,10 @@ export function createRuleDrafter(call: DraftCall | undefined, deps: DraftDeps):
       const startedAt = Date.now()
       const kind: DraftKind = request.kind === 'chain' ? 'chain' : 'inform'
       const built = buildPrompt({ description: request.description, kind }, limits.maxChars, nonceFor(startedAt))
+      if (built === undefined) {
+        return { status: 'invalid', reason: 'Remove sensitive data before drafting a rule.',
+          metrics: { durationMs: 0, promptChars: 0, replyChars: 0 } }
+      }
       const base: DraftMetrics = { durationMs: 0, promptChars: built.chars, replyChars: 0 }
       if (call === undefined) {
         return { status: 'unavailable', reason: 'this profile composes no llm service', metrics: base }

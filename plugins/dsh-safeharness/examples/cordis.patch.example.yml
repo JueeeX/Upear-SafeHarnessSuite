@@ -16,9 +16,13 @@
       config:
         # observe  = record only (evaluation / shadow mode)
         # balanced = input + tool enforcement, output warns (default)
-        # hardened = deny everywhere; refuses to load on a failed posture gate
+        # hardened = enforce input, tools and selected results. Output still streams by default.
         preset: balanced
+        # local for a trusted single user, summary for aggregates, off for no panel API
+        panelAccess: local
         audit:
+          format: ndjson
+          required: true
           # empty = $DSH_HOME/safeharness/audit/ledger.ndjson
           dir: ""
         tools:
@@ -26,10 +30,15 @@
           denyTools: ["bash", "pwsh"]
           # askTools: ["mcp_*"]        # needs an approval answerer
           # denyTags: ["shell"]         # semantic tags; see the README config section
-        # Output guard: `warn` records; `enforce-buffer` can replace a whole answer
+        # Default result mode warns and can pass original content to the primary model.
+        # results:
+        #   mode: enforce
+        #   blockOn: [credential_leak, injection_marker]
+        # Output guard: `warn` streams. `enforce-buffer` can replace a whole answer
         # (cost: no streaming, bounded by bufferTimeoutMs / bufferMaxChars).
         # output:
         #   mode: enforce-buffer
+        #   bufferOverflow: deny         # stop instead of resuming the stream on overflow
         #   judge:
         #     enabled: true             # semantic review through the host's ctx.llm
         #     scope: flagged            # flagged (default) | always

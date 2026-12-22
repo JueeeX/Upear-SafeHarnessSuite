@@ -10,6 +10,8 @@ const css = `
 .sh-pack .sp-row{display:flex;align-items:center;flex-wrap:wrap;gap:9px}
 .sh-pack .sp-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(212px,100%),1fr));gap:12px;align-items:start}
 .sh-pack .sp-four{grid-template-columns:repeat(auto-fit,minmax(min(182px,100%),1fr));align-items:stretch}
+.sh-pack .sp-summary{grid-template-columns:repeat(auto-fit,minmax(min(138px,100%),1fr))}
+.sh-pack .sp-summary .sp-cell{padding:10px 12px}
 .sh-pack .sp-four .sp-cell:has(button){grid-template-rows:auto 1fr auto}
 .sh-pack .sp-cell:has(input[type=radio]){cursor:pointer;border:1px solid transparent}
 .sh-pack .sp-cell:has(input[type=radio]:checked){background:var(--shp-accent-soft,#628cf21a);border-color:var(--shp-accent,#2563eb)}
@@ -131,7 +133,7 @@ function Summary({ v }: { v: PackView }) {
           <div className="sp-info">
             {names.length ? names.map((name) => <div key={name}>{name}</div>) : '沿用当前 DSH 配置，未叠加规则包'}
           </div>
-          <div className="sp-grid sp-four">
+          <div className="sp-grid sp-summary">
             {[
               ['用户输入', p.input],
               ['工具调用', p.tools],
@@ -144,6 +146,11 @@ function Summary({ v }: { v: PackView }) {
               </div>
             ))}
           </div>
+          {p.results !== 'enforce' && (
+            <div className="sp-muted">
+              {p.results === 'warn' ? '工具结果仅告警' : '工具结果检查已关闭'}，原始结果仍可能传给主模型。
+            </div>
+          )}
           <div>主对话模型　{p.models.length ? list(p.models) : '沿用宿主可用范围'}</div>
           {p.models.length > 0 && (
             <div className="sp-muted">当前模型不在列表中时，请在 DSH 对话的模型选择器切换后重试。</div>
@@ -163,7 +170,7 @@ function Summary({ v }: { v: PackView }) {
             <div>需审批工具　{list(p.askTools)}</div>
             <div>禁用工具　{list(p.denyTools)}</div>
             <div>允许查询　{p.allowedTables.length ? list(p.allowedTables) : '未限定表清单'}</div>
-            <div>结果拦截　{p.results === 'enforce' ? list(p.blockOn) : '未强制拦截'}</div>
+            <div>结果拦截　{p.results === 'enforce' ? ['高置信凭据', ...p.blockOn].join('、') : '未强制拦截'}</div>
             <div>
               每轮预算　
               {p.maxTokens

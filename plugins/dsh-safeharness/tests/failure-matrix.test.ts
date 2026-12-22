@@ -505,7 +505,7 @@ describe('§7 failure-semantics matrix', () => {
     expect(hardenedFindings.find((item) => item.code === 'judge_unavailable')?.severity).toBe('FAIL')
   })
 
-  it('§7 row 6 approval seam: askTools without an approval service degrades to deny; with one it stays ask (approval policy mode is not implemented)', async () => {
+  it('§7 row 6 rejects missing approval services and defers the actual decision to the bridge', async () => {
     // No approval service: `ask` cannot be answered, so it is denied at pre-execute.
     const withoutSeam = createFakeHost({ config: { preset: 'balanced', tools: { askTools: ['mcp_*'] } } })
     installToolHooks(withoutSeam.host.ctx as never, withoutSeam.runtime)
@@ -533,8 +533,7 @@ describe('§7 failure-semantics matrix', () => {
     const askedRecord = (await recordsOf(withSeam.runtime)).find((record) => record.kind === 'tool_asked')
     expect(askedRecord?.decision).toBe('ask')
 
-    // Documented degradation: `approval.mode: 'policy'` is a config value only —
-    // the bridge still delegates (ask survives) because no approval hook exists.
+    // Policy decisions run on approval/request after this initial ask.
     const hardened = createFakeHost({
       config: { preset: 'hardened', tools: { askTools: ['mcp_*'] } },
       services: { approval: { on: () => () => undefined } },

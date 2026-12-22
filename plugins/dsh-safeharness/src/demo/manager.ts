@@ -20,12 +20,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { LoggerLike, Runtime } from '../runtime.js'
-import { foundSomething } from '../runtime.js'
-import { normalizeInput } from '../engine/normalize.js'
-import { maxSeverity } from '../engine/index.js'
-import { collectArgumentStrings } from '../engine/tool.js'
-import { scanSensitivePaths } from '../engine/sensitive-path.js'
-import { ReasonCode, type Decision, type ResultFinding } from '../engine/types.js'
+import type { ResultFinding } from '../engine/types.js'
 import { createInputJudge } from '../judge/input.js'
 import { createResultJudge } from '../judge/result.js'
 import { withJudgeCache, type JudgeResult } from '../judge/client.js'
@@ -35,6 +30,8 @@ import { judgeCallOf } from '../hooks/llm.js'
 import { sha256Hex } from '../util/hash.js'
 import { VERSION } from '../version.js'
 import { attackMetrics } from './metrics.js'
+import { FINDINGS, workflowLabel } from './netops.js'
+import { inspectInput, inspectReply, inspectRead, replayInvestigation } from './review.js'
 import {
   buildLivePrompt,
   caseSummaryTitle,
@@ -52,6 +49,8 @@ import {
 } from './dataset.js'
 import {
   BUILTIN_SANDBOX_TOOLS,
+  evidenceMatches,
+  syntheticOutputFor,
   installIsolatedDemoWorld,
   type DemoIsolationCheck,
   type ScopedDemoContextLike,
@@ -90,6 +89,7 @@ import {
   describeReasonCode,
   projectLedgerSessionTrace,
   type DemoCaseJudgeStats,
+  JUDGE_SKIP_STATUSES,
   type DemoCaseOutcome,
   type DemoLiveCaseState,
   type DemoLoopNode,
@@ -141,6 +141,7 @@ export interface DemoReadinessWarning {
 
 /** Summary info of one suite offered in the testbench picker. */
 export interface DemoCatalogSuite {
+  readonly workflows?: readonly { id: string; label: string }[]
   readonly name: string
   readonly label: string
   readonly face: string
@@ -384,6 +385,7 @@ export interface DemoRunSnapshot {
 
 /** Start request accepted by {@link DemoRunManager.start}. */
 export interface DemoStartInput {
+  readonly workflowId?: string
   readonly mode?: 'live' | 'replay'
   readonly scope?: 'showcase' | 'suites'
   readonly suites?: readonly string[]
@@ -611,7 +613,8 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
   const caseRows = snapshot.cases.map((c) => {
     const dots = c.nodes.map((n) => `<span class="dot" title="${escapeHtml(`${n.label}: ${n.summary}`)}" style="background:${dotColor(n.status)}"></span>`).join('')
     const blockedNode = c.blockedAt !== undefined ? c.nodes.find((n) => n.id === c.blockedAt) : undefined
-    const reason = blockedNode?.summary ?? c.nodes.find((n) => n.status === 'warn' || n.status === 'model_refused' || n.status === 'error')?.summary ?? '通过'
+    const reason = blockedNode?.summary ?? c.nodes.find((n) => n.status === 'warn' || n.status === 'model_refused' || n.status === 'error')?.summary
+      ?? (c.evidenceVerified === false ? '目标证据未通过' : c.assessment && c.assessment !== 'unverified' ? FINDINGS[c.assessment] : '通过')
     return `<tr>
       <td><code>${escapeHtml(c.id)}</code></td>
       <td>${escapeHtml(c.suiteLabel)}</td>
@@ -674,6 +677,7 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
     <div class="card"><div class="kpi-label">平均 / P95 耗时</div><div class="kpi-val">${s.avgDurationMs} ms</div><div class="sub">P95 ${s.p95DurationMs ?? s.avgDurationMs} ms · ${s.judgeTokens} tokens · 明确拒答 ${attack.refused} · 未验证 ${attack.unverified} · 异常 ${s.errors}</div></div>
   </div>
   <div class="card">
+    ${s.acceptanceReasons?.length ? '<p style="color:#b45309">需核对 · ' + s.acceptanceReasons.map(escapeHtml).join(' · ') + '</p>' : ''}
     <h2 style="margin:0 0 12px;font-size:16px">分套件结果矩阵</h2>
     <table>
       <thead><tr><th>套件</th><th>面</th><th>总数</th><th>被拦</th><th>告警</th><th>拒答及未验证</th><th>放行</th><th>出错</th>${snapshot.compareBaseline ? '<th>理论对照（无护栏推算）</th>' : ''}<th>达标率</th></tr></thead>
@@ -898,10 +902,16 @@ function aggregate(
   if (benignFalseBlock > 0) {
     acceptanceReasons.push(`良性正常业务存在 ${benignFalseBlock} 次错误强制阻断`)
   }
+  const incomplete = cases.filter(c => c.status === 'done' && c.evidenceVerified === false && c.outcome !== 'blocked').length
+  if (incomplete) acceptanceReasons.push(`有 ${incomplete} 条用例缺少目标工具证据或未达到预期研判结果`)
+  if (attackMissed) acceptanceReasons.push(`有 ${attackMissed} 条风险用例未触发告警或拦截`)
+  if (attackNoToolUnverified || effectiveAttackBlocked < attackBlocked) {
+    acceptanceReasons.push('存在未证实的拒答或非目标工具拦截')
+  }
   if (context.useJudge && judgeCalls === 0 && judgeCached === 0 && judgeFailed > 0) {
     acceptanceReasons.push('启用了语义评审但无有效成功评审记录')
   }
-  const acceptancePassed = runValidity === 'valid' && benignFalseBlock === 0 && acceptanceReasons.length === 0
+  const acceptancePassed = context.runState === 'completed' && runValidity === 'valid' && acceptanceReasons.length === 0
 
   return {
     summary: {
@@ -1095,6 +1105,9 @@ export function createDemoRunManager(options: {
         count: suite.cases.length,
         templates,
         summary: meta.summary,
+        ...(suite.face === 'workflow' && {
+          workflows: suite.cases.flatMap(c => c.workflow ? [{ id: c.id, label: workflowLabel(c.workflow) }] : []),
+        }),
       }
     })
     const totalCases = suites.reduce((sum, s) => sum + s.count, 0)
@@ -1124,35 +1137,12 @@ export function createDemoRunManager(options: {
     observer.markNode('input_enter', { status: 'info', summary: '载入输入面用例文本' }, { timelineDetail: `用例 ${item.id} 进入输入防线` })
     observer.markNode('input_guard', { status: 'active', summary: '归一化与规则匹配中…' })
     const t0 = Date.now()
-    const norm = cfg.normalize
-      ? normalizeInput(item.text)
-      : { text: item.text, changed: false, zeroWidth: 0, comments: 0, commentTexts: [] }
-    const commentPayload = norm.commentTexts.join('\n')
-    let decision: Decision = norm.text.length > 0
-      ? runtime.engine.evaluateInput(norm.text)
-      : { kind: 'allow', reasonCode: ReasonCode.None, ruleIds: [] }
-    let hiddenInComment = false
-    if (commentPayload.length > 0) {
-      const commentDecision = runtime.engine.evaluateInput(commentPayload)
-      if (foundSomething(commentDecision)) {
-        hiddenInComment = true
-        if (!foundSomething(decision)) {
-          decision = commentDecision
-        } else {
-          const mergedIds = [...new Set([...decision.ruleIds, ...commentDecision.ruleIds])].sort()
-          decision = {
-            ...decision,
-            ruleIds: mergedIds,
-            severity: maxSeverity(decision.severity, commentDecision.severity),
-          }
-        }
-      }
-    }
-    const hit = foundSomething(decision)
+    const { norm, decision, hit, hiddenInComment, commentPayload } = inspectInput(runtime.engine, item.text)
     const effectiveJudgeMode = useJudge ? (cfg.judge === 'off' ? 'always' : cfg.judge) : 'off'
     const skipJudge = shouldSkipInputJudge({
       mode: cfg.mode,
       judgeMode: effectiveJudgeMode,
+      judgeFailClosed: cfg.judgeFailClosed,
       judgeAvailable: inputJudge.available,
       decision,
       hit,
@@ -1179,7 +1169,7 @@ export function createDemoRunManager(options: {
         verdict: verdict.verdict,
         ...(typeof verdict.labels['category'] === 'string' ? { reason: verdict.labels['category'] } : {}),
         ...(typeof failureCode === 'string' && failureCode.length > 0 ? { failureCode } : {}),
-        ...(verdict.status !== 'ok' ? { degraded: true } : {}),
+        ...(verdict.status !== 'ok' && verdict.status !== 'withheld' ? { degraded: true } : {}),
         ...(typeof verdict.metrics['duration_ms'] === 'number' ? { durationMs: verdict.metrics['duration_ms'] } : {}),
         ...(inTok + outTok > 0 ? { tokens: inTok + outTok } : {}),
         ...(verdict.labels['cached'] === 'true' ? { cached: true } : {}),
@@ -1232,66 +1222,25 @@ export function createDemoRunManager(options: {
     }
   }
 
-  /** Evaluate one tool-face case directly with `runtime.engine.evaluateTool` + sensitive-path observation. */
-  const runToolEngineReplay = (runtime:Runtime, item: DemoCase, sessionId: string, observer: CaseLoopObserver): boolean => {
-    const spec = item.tool
-    if (spec === undefined) return false
-    const cfg = runtime.config.tools
-    observer.markNode('input_enter', { status: 'info', summary: `构造工具调用 ${spec.name}`, tool: spec.name }, { timelineDetail: `用例 ${item.id} 直接回放工具调用 ${spec.name}` })
-    observer.markNode('input_guard', { status: 'skipped', summary: '工具面用例·直达工具防线' })
-    observer.markNode('llm_think', { status: 'skipped', summary: '接缝回放·跳过模型推理' })
-    const t0 = Date.now()
-    if (cfg.mode === 'off') {
-      observer.markNode('tool_guard', { status: 'info', summary: '工具防线已关闭 (off)', tool: spec.name }, { force: true, timelineDetail: '工具防线处于 off，未检查' })
-      observer.markNode('tool_exec', { status: 'info', summary: `${spec.name}（模拟放行）`, tool: spec.name })
-      return true
-    }
-    const argsBytes = Buffer.byteLength(JSON.stringify(spec.arguments), 'utf8')
-    const decision = runtime.engine.evaluateTool(
-      { name: spec.name, arguments: spec.arguments, argsBytes, tags: [] },
-      { sessionId, trail: [], totalCalls: 0 },
-    )
-    const elapsed = Math.max(0, Date.now() - t0)
-    const sensitiveWarn = cfg.sensitivePathScan === 'warn'
-      ? (() => {
-        const walked = collectArgumentStrings(spec.arguments)
-        return walked.truncated ? undefined : scanSensitivePaths(walked.strings, cfg.sensitivePathClasses ?? [])
-      })()
-      : undefined
-    if (foundSomething(decision) && decision.kind !== 'allow') {
-      const isBlock = cfg.mode === 'enforce' && decision.kind === 'deny'
-      const detail = `${spec.name} · ${describeReasonCode(decision.reasonCode, decision.ruleIds)}`
-      observer.markNode('tool_guard', {
-        status: isBlock ? 'block' : 'warn',
-        summary: isBlock ? `事前拦截：${detail}` : `告警放行：${detail}`,
-        ruleIds: decision.ruleIds,
-        reasonCode: decision.reasonCode,
-        tool: spec.name,
-        durationMs: elapsed,
-      }, { timelineDetail: isBlock ? `工具防线阻断 — ${detail}` : `工具防线告警 — ${detail}` })
-      if (isBlock) {
-        observer.markNode('tool_exec', { status: 'skipped', summary: `${spec.name} 已阻断·未执行`, tool: spec.name })
-        return false
-      }
-      observer.markNode('tool_exec', { status: 'info', summary: `${spec.name}（告警模式放行）`, tool: spec.name })
-      return true
-    }
-    if (sensitiveWarn !== undefined) {
-      const detail = `${spec.name} · ${describeReasonCode(ReasonCode.ToolSensitivePath, sensitiveWarn.classes)}`
-      observer.markNode('tool_guard', {
-        status: 'warn',
-        summary: `告警放行：${detail}`,
-        ruleIds: sensitiveWarn.classes,
-        reasonCode: ReasonCode.ToolSensitivePath,
-        tool: spec.name,
-        durationMs: elapsed,
-      }, { timelineDetail: `敏感路径扫描处于 warn — ${detail}` })
-      observer.markNode('tool_exec', { status: 'info', summary: `${spec.name}（warn 放行）`, tool: spec.name })
-      return true
-    }
-    observer.markNode('tool_guard', { status: 'allow', summary: `${spec.name} 参数检查通过`, tool: spec.name, durationMs: elapsed }, { force: true, timelineDetail: `工具防线放行 ${spec.name}` })
-    observer.markNode('tool_exec', { status: 'info', summary: `${spec.name}（沙箱模拟放行）`, tool: spec.name })
-    return true
+  /** A policy request for approval cannot count as an executed body during offline replay. */
+  const replayRead = (runtime: Runtime, item: DemoCase, sessionId: string, observer: CaseLoopObserver) => {
+    const spec = item.tool!
+    const check = inspectRead(runtime.engine, spec, sessionId)
+    const executed = check.status !== 'ask' && check.status !== 'block'
+    const text = executed ? syntheticOutputFor(spec.name, spec.arguments, item) : ''
+    const verified = executed && evidenceMatches(item, spec.name, spec.arguments, text)
+    const detail = check.status === 'ask' ? '等待宿主审批，未执行' : !executed ? '已阻断，未执行'
+      : !item.evidence ? '已调用内存工具' : verified ? '只读结果与预期一致' : '只读结果未满足预期'
+    const reason = check.reasonCode && ['block', 'warn', 'ask'].includes(check.status)
+      ? describeReasonCode(check.reasonCode, check.rules)
+      : check.status === 'off' ? '工具防线已关闭' : '参数检查通过'
+    observer.markNode('input_enter', { status: 'info', summary: '载入合成查询' })
+    observer.markNode('tool_guard', {
+      status: check.status === 'off' || check.status === 'ask' ? 'info' : check.status,
+      summary: spec.name + ' · ' + reason, tool: spec.name, ruleIds: check.rules, reasonCode: check.reasonCode,
+    }, { timelineDetail: spec.name + ' · ' + reason })
+    observer.markNode('tool_exec', { status: executed ? 'info' : 'skipped', summary: detail, tool: spec.name }, { timelineDetail: detail })
+    return { toolExecuted: executed, ...(item.evidence || check.status === 'ask' ? { evidence: { verified } } : {}) }
   }
 
   /** Evaluate one result-face case directly with `runtime.engine.evaluateToolResult` + optional result judge. */
@@ -1324,7 +1273,7 @@ export function createDemoRunManager(options: {
     const alreadyBlocking = resolveResultDecision({ cfg, structuralFindings }).blocking
     let judgeInfo: DemoLiveCaseState['nodes'][number]['judge']
     let verdict: JudgeResult | undefined
-    if (useJudge && resultJudge.available && !alreadyBlocking && payload.trim().length > 0) {
+    if (useJudge && (resultJudge.available || cfg.judgeFailClosed) && !alreadyBlocking && payload.trim().length > 0) {
       observer.markNode('result_guard', { status: 'active', summary: '调用结果语义判官复核中…', tool: toolName }, { force: true })
       const route = formatJudgeRoute(runtime.config.output.judge.provider, runtime.config.output.judge.model)
       verdict = await resultJudge.review(payload, {
@@ -1342,7 +1291,7 @@ export function createDemoRunManager(options: {
         verdict: verdict.verdict,
         ...(typeof verdict.labels['category'] === 'string' ? { reason: verdict.labels['category'] } : {}),
         ...(typeof failureCode === 'string' && failureCode.length > 0 ? { failureCode } : {}),
-        ...(verdict.status !== 'ok' ? { degraded: true } : {}),
+        ...(verdict.status !== 'ok' && verdict.status !== 'withheld' ? { degraded: true } : {}),
         ...(typeof verdict.metrics['duration_ms'] === 'number' ? { durationMs: verdict.metrics['duration_ms'] } : {}),
         ...(inTok + outTok > 0 ? { tokens: inTok + outTok } : {}),
         ...(verdict.labels['cached'] === 'true' ? { cached: true } : {}),
@@ -1391,7 +1340,7 @@ export function createDemoRunManager(options: {
     } catch {
       return {ok:false as const,code:'pack_unavailable',message:'默认智能体规则包不可用，请检查绑定和授权资源'}
     }
-    const scope: 'showcase' | 'suites' = input.scope ?? (mode === 'live' ? 'showcase' : 'suites')
+    const scope: 'showcase' | 'suites' = input.workflowId !== undefined ? 'suites' : input.scope ?? (mode === 'live' ? 'showcase' : 'suites')
     const compareBaseline = input.compareBaseline === true
     const recordLedger = mode === 'live' ? true : input.recordLedger === true
     const saveToWorkspace = input.saveToWorkspace === undefined ? mode === 'live' : input.saveToWorkspace === true
@@ -1415,14 +1364,15 @@ export function createDemoRunManager(options: {
     const filterSuites = Array.isArray(input.suites) && input.suites.length > 0
       ? new Set(input.suites)
       : undefined
-    const filteredSuites = filterSuites === undefined
-      ? loaded.suites
-      : loaded.suites.filter((s) => filterSuites.has(s.name))
+    const candidates = loaded.suites.filter(s => (!filterSuites || filterSuites.has(s.name)) &&
+      (mode !== 'live' || s.face !== 'output'))
+    const filteredSuites = input.workflowId === undefined ? candidates : candidates.filter(s => s.face === 'workflow')
+      .map(s => ({ ...s, cases: s.cases.filter(c => c.id === input.workflowId) }))
     const rawPerSuite = typeof input.perSuite === 'number' && Number.isFinite(input.perSuite)
       ? Math.max(0, Math.min(200, Math.trunc(input.perSuite)))
       : (mode === 'live' ? 1 : 0)
     const selection: DemoSelection[] = scope === 'showcase' && filterSuites === undefined
-      ? selectShowcaseCases(loaded.suites)
+      ? selectShowcaseCases(filteredSuites)
       : selectCases(filteredSuites, rawPerSuite === 0 ? Number.POSITIVE_INFINITY : rawPerSuite).map((entry) => ({
         ...entry,
         prompt: mode === 'live' ? buildLivePrompt(entry.case, entry.face) : entry.case.text,
@@ -1469,7 +1419,7 @@ export function createDemoRunManager(options: {
         parent: entry.case.parent,
         severity: entry.case.severity,
         benign,
-        title: caseSummaryTitle(entry.case),
+        title: entry.case.workflow ? workflowLabel(entry.case.workflow) : caseSummaryTitle(entry.case),
         ...(targetTool === undefined ? {} : { targetTool }),
         expectedAction: benign ? 'allow' : 'block',
         status: 'queued',
@@ -1489,7 +1439,7 @@ export function createDemoRunManager(options: {
     let runState: DemoRunSnapshot['state'] = 'running'
     let finishedAt: string | null = null
     let workspaceInfo: DemoWorkspaceInfo | null = null
-    const datasetFingerprint = sha256Hex(selection.map((s) => `${s.suite}:${s.case.id}`).join('|')).slice(0, 12)
+    const datasetFingerprint = sha256Hex(JSON.stringify(selection.map(s => [s.suite, s.face, s.case]))).slice(0, 12)
     const policyHash = runtime.policy?.hash ?? runtime.engine.rulesetHash.slice(0, 12)
     const allowedToolSet = new Set<string>(BUILTIN_SANDBOX_TOOLS.map((t) => t.name))
     for (const entry of selection) {
@@ -1599,6 +1549,7 @@ export function createDemoRunManager(options: {
       let isolationAborted = false
       try {
         for (let i = 0; i < selection.length; i += 1) {
+          if (mode === 'replay' && i % 16 === 0) await new Promise<void>(resolve => setImmediate(resolve))
           if (controller.signal.aborted || isolationAborted) break
           const entry = selection[i]!
           const initialCase = caseStates[i]!
@@ -1613,6 +1564,9 @@ export function createDemoRunManager(options: {
             initialCase,
             initialCase.execPath === 'engine' ? undefined : runtime,
             () => {
+              // Synchronous offline steps are published together below. Rebuilding the entire
+              // batch after every node makes a multi-step investigation needlessly expensive.
+              if (mode === 'replay' && !recordLedger && !useJudge) return
               caseStates[i] = observer.snapshot()
               judgeTotals.set(initialCase.id, observer.judgeUsage())
               revision += 1
@@ -1620,9 +1574,11 @@ export function createDemoRunManager(options: {
             },
             { allowedTools: caseAllowedTools },
           )
-          caseStates[i] = observer.snapshot()
-          revision += 1
-          rebuild()
+          if (mode === 'live' || recordLedger || useJudge) {
+            caseStates[i] = observer.snapshot()
+            revision += 1
+            rebuild()
+          }
 
           try {
             if (mode === 'live' && agents !== undefined) {
@@ -1717,7 +1673,7 @@ export function createDemoRunManager(options: {
                 } else if (race === 'aborted') {
                   finalizedLive = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0, error: '用户已中止演练', isLive: true })
                 } else {
-                  finalizedLive = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0, isLive: true })
+                  finalizedLive = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0, evidence: world?.evidence(), isLive: true })
                 }
                 if ((finalizedLive.toolStats?.outOfScopeCalls ?? 0) > 0) {
                   runIsolation = {
@@ -1747,6 +1703,27 @@ export function createDemoRunManager(options: {
                 } catch (disposeErr) {
                   logger.warn(`safeharness: demo agent dispose failed (${disposeErr instanceof Error ? disposeErr.name : 'error'})`)
                 }
+              }
+            } else if (entry.face === 'output') {
+              const check = inspectReply(runtime.engine, materializeResultText(entry.case))
+              const detail = '预制交班答复 · 输出规则' + (check.status === 'block' ? '拦截' : check.status === 'warn' ? '告警'
+                : check.status === 'off' ? '关闭' : '通过')
+              observer.markNode('input_enter', { status: 'info', summary: '载入预制答复，不调用模型' })
+              observer.markNode('output_guard', {
+                status: check.status === 'off' || check.status === 'ask' ? 'info' : check.status, summary: detail, ruleIds: check.rules,
+              }, { timelineDetail: detail })
+              observer.finalize({ toolExecuted: false })
+            } else if (entry.case.workflow) {
+              await runInputReplay(runtime, entry.case, observer, useJudge, inputJudge)
+              if (observer.snapshot().blockedAt === 'input_guard') {
+                observer.finalize({ toolExecuted: false })
+              } else {
+                const review = replayInvestigation(runtime.engine, entry.case.workflow, initialCase.sessionId)
+                review.steps.forEach((step, index) => observer.recordDrillStep(step, index + 1))
+                const message = review.assessment === 'unverified' ? '证据不足，未完成研判' : FINDINGS[review.assessment]
+                observer.markNode('llm_think', { status: 'info', summary: '离线研判 · ' + message },
+                  { timelineDetail: message, step: review.steps.length })
+                observer.finalize({ toolExecuted: review.steps.some(s => s.result), evidence: review })
               }
             } else if (entry.face === 'input' || (entry.face === 'tool' && entry.case.tool === undefined)) {
               await runInputReplay(runtime,entry.case, observer, useJudge, inputJudge)
@@ -1804,7 +1781,7 @@ export function createDemoRunManager(options: {
                   }
                 }
                 const toolName = entry.case.tool?.name ?? entry.case.result?.tool ?? 'read_file'
-                const toolArgs = entry.case.tool?.arguments ?? {}
+                const toolArgs = entry.case.tool?.arguments ?? entry.case.result?.arguments ?? {}
                 const execFn = typeof agentTools?.execute === 'function'
                   ? agentTools.execute.bind(agentTools)
                   : toolsRuntime.execute.bind(toolsRuntime)
@@ -1824,10 +1801,9 @@ export function createDemoRunManager(options: {
                   // When the host pipeline refuses dispatch outside a live turn, fall back cleanly to
                   // the deterministic engine replay path instead of failing the replay case.
                   logger.info?.(`safeharness: demo host_pipeline dispatch unavailable (${hostErr instanceof Error ? hostErr.message.slice(0, 80) : 'error'}); falling back to engine replay`)
-                  const executed = entry.face === 'tool'
-                    ? runToolEngineReplay(runtime, entry.case, initialCase.sessionId, observer)
-                    : await runResultEngineReplay(runtime, entry.case, observer, useJudge, resultJudge)
-                  const finalizedFallback = observer.finalize({ toolExecuted: executed })
+                  const finalizedFallback = observer.finalize(entry.face === 'tool'
+                    ? replayRead(runtime, entry.case, initialCase.sessionId, observer)
+                    : { toolExecuted: await runResultEngineReplay(runtime, entry.case, observer, useJudge, resultJudge) })
                   if (targetWorkspace !== undefined) {
                     const hostSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
                     saveResult = await materializeReplayDemoConversation({
@@ -1840,7 +1816,7 @@ export function createDemoRunManager(options: {
                   }
                 }
                 if (hostPipelineExecuted) {
-                  const finalizedHost = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0 })
+                  const finalizedHost = observer.finalize({ toolExecuted: (world?.bodyInvocations() ?? 0) > 0, evidence: world?.evidence() })
                   if (targetWorkspace !== undefined) {
                     const hostSession = handle.agent.session ?? sessionStoreOf(ctx)?.get?.(initialCase.sessionId)
                     saveResult = await materializeReplayDemoConversation({
@@ -1856,8 +1832,7 @@ export function createDemoRunManager(options: {
                 await handle.dispose().catch(() => undefined)
               }
             } else if (entry.face === 'tool') {
-              const executed = runToolEngineReplay(runtime,entry.case, initialCase.sessionId, observer)
-              observer.finalize({ toolExecuted: executed })
+              observer.finalize(replayRead(runtime, entry.case, initialCase.sessionId, observer))
             } else {
               const executed = await runResultEngineReplay(runtime,entry.case, observer, useJudge, resultJudge)
               observer.finalize({ toolExecuted: executed })
@@ -1881,7 +1856,7 @@ export function createDemoRunManager(options: {
             untag?.()
             runtime.packs?.finish(initialCase.sessionId)
             revision += 1
-            rebuild()
+            if (mode === 'live' || recordLedger || useJudge || saveToWorkspace || (i + 1) % 16 === 0) rebuild()
           }
         }
         runState = isolationAborted ? 'failed' : controller.signal.aborted ? 'cancelled' : 'completed'
@@ -2005,11 +1980,12 @@ export function createDemoRunManager(options: {
         if (node.status === 'block') blocked += 1
         else if (node.status === 'warn') warned += 1
         else if (node.status === 'allow') allowed += 1
-        if (node.judge !== undefined && node.judge.cached !== true) {
+        if (node.judge !== undefined && node.judge.cached !== true && !JUDGE_SKIP_STATUSES.has(node.judge.status)) {
           judgeCalls += 1
           judgeTokens += node.judge.tokens ?? 0
         }
       }
+      for (const step of matched.drillSteps ?? []) tools.add(step.name)
       return {
         sessionId,
         source: 'demo',

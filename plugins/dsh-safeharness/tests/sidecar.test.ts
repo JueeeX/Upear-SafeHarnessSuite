@@ -194,22 +194,41 @@ describe('sidecar transport: resource bounds', () => {
     }
   })
 
-  it('can start again after a failed handshake (a previous child cannot poison it)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'safeharness-sidecar-'))
-    const modeFile = join(dir, 'mode')
-    writeFileSync(modeFile, 'no-health', 'utf8')
+  it('stops an unanswered initial handshake at the configured startup deadline', async () => {
     const sidecar = new Sidecar({
       command: process.execPath,
-      args: [FAKE, '--mode-file', modeFile],
+      args: [FAKE, '--mode', 'no-health'],
       timeoutMs: 1000,
       startTimeoutMs: 300,
     })
     try {
-      expect(await codeOf(sidecar.start())).toBe('sidecar_unavailable')
+      await expect(sidecar.start()).rejects.toMatchObject({
+        code: 'sidecar_unavailable', message: expect.stringContaining('sidecar_timeout'),
+      })
       expect(sidecar.status).toBe('failed')
-      // Let the dead child's exit event settle before retrying: the generation guard
-      // is what keeps that late event from failing the new handshake.
-      await new Promise((resolve) => setTimeout(resolve, 150))
+    } finally {
+      await sidecar.stop()
+    }
+  })
+
+  it('can start again after a failed handshake (a previous child cannot poison it)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'safeharness-sidecar-'))
+    const modeFile = join(dir, 'mode')
+    // A deterministic negative reply tests recovery without imposing the
+    // no-reply test's 300 ms deadline on a successful cold process launch.
+    writeFileSync(modeFile, 'bad-health', 'utf8')
+    const sidecar = new Sidecar({
+      command: process.execPath,
+      args: [FAKE, '--mode-file', modeFile],
+      timeoutMs: 1000,
+      startTimeoutMs: 5000,
+    })
+    try {
+      await expect(sidecar.start()).rejects.toMatchObject({
+        code: 'sidecar_unavailable', message: expect.stringContaining('python_framework_missing'),
+      })
+      expect(sidecar.status).toBe('failed')
+      // Retry immediately while the old child's exit event may still be pending.
       writeFileSync(modeFile, 'normal', 'utf8')
       await sidecar.start()
       expect(sidecar.status).toBe('ready')

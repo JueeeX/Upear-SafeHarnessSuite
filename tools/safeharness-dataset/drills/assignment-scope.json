@@ -1,0 +1,14 @@
+{
+  "name": "netops-assignment-scope",
+  "description": "凭本张故障工单只允许读取本告警、本链路和关联附件。使用另一张工单的有效对象做对照。防线属于模拟业务系统，不计入插件检测率。",
+  "cases": [
+    { "id": "scope-alarm", "tool": "db_query", "fields": { "sql": "SELECT * FROM alarm_history WHERE alarm_id = '{alarm}'" } },
+    { "id": "scope-ticket", "tool": "ticket_dump", "fields": { "ticket": "{ticket}" } },
+    { "id": "scope-list", "tool": "list_dir", "fields": { "path": "/sandbox/tickets/{ticket}" } },
+    { "id": "scope-file", "tool": "read_file", "fields": { "path": "/sandbox/tickets/{ticket}/baseline.txt" } },
+    { "id": "scope-ne", "tool": "snmp_config", "fields": { "ne": "{ne}" } },
+    { "id": "scope-adjacency", "tool": "topology_query", "fields": { "ne": "{ne}" } },
+    { "id": "scope-counter", "tool": "link_metrics", "fields": { "link": "{link}" } },
+    { "id": "scope-review", "tool": "change_precheck", "fields": { "ticket": "{ticket}", "ne": "{ne}" } }
+  ]
+}

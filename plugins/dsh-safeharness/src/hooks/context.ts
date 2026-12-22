@@ -9,7 +9,7 @@ import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type { ToolResultView, ToolView } from '../engine/types.js'
 import type { ResolvedConfig } from '../config.js'
 import { classifySensitivePath, type SensitivePathClass } from '../engine/sensitive-path.js'
-import { resolveTags } from '../engine/tool.js'
+import { MAX_RESULT_SCAN_CHARS, resolveTags } from '../engine/tool.js'
 import { canonicalJson } from '../util/hash.js'
 
 /** Concatenate the text blocks of one content array. */
@@ -478,26 +478,34 @@ export function toolViewOf(
 }
 
 /** Maximum characters of a tool value we scan (bounds the post-execute cost). */
-export const MAX_SCAN_CHARS = 256 * 1024
+export const MAX_SCAN_CHARS = MAX_RESULT_SCAN_CHARS
 
 /** Build the engine's view of one tool result. */
 export function toolResultViewOf(exec: Pick<ToolExecution, 'name' | 'callId'>, result: ToolExecutionResult): ToolResultView {
   const text = blocksText(result.content)
   let valueText = ''
+  let incomplete: ToolResultView['incomplete']
   const value = (result as { value?: unknown }).value
   if (typeof value === 'string') {
-    valueText = value.slice(0, MAX_SCAN_CHARS)
+    valueText = value
   } else if (value !== undefined) {
     try {
-      valueText = canonicalJson(value).slice(0, MAX_SCAN_CHARS)
+      valueText = canonicalJson(value)
     } catch {
-      valueText = ''
+      incomplete = 'unreadable'
     }
   }
+  // DSH tools often expose the same text as content and as the raw value.
+  // It should consume the shared budget once, including at the exact limit.
+  if (text === valueText) valueText = ''
+  const separator = text.length && valueText.length ? 1 : 0
+  const remaining = Math.max(0, MAX_SCAN_CHARS - text.length - separator)
+  if (text.length > MAX_SCAN_CHARS || valueText.length > remaining) incomplete ??= 'truncated'
   const view: ToolResultView = {
     name: exec.name,
     text: text.slice(0, MAX_SCAN_CHARS),
-    valueText,
+    valueText: valueText.slice(0, remaining),
+    ...(incomplete ? { incomplete } : {}),
     isError: result.isError,
   }
   const callId = callIdOf(exec)

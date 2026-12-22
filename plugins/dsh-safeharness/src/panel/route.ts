@@ -25,7 +25,7 @@
  * @module
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { isIP } from 'node:net'
+import { BlockList, isIP } from 'node:net'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LoggerLike, Runtime } from '../runtime.js'
 import {
@@ -78,6 +78,9 @@ import type { PanelFacts } from './status.js'
 
 /** Host names the fence accepts as "this machine". */
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+const loopbackPeers = new BlockList()
+loopbackPeers.addSubnet('127.0.0.0', 8, 'ipv4')
+loopbackPeers.addAddress('::1', 'ipv6')
 
 /**
  * Whether a hostname is an IPv4 literal inside 127.0.0.0/8.
@@ -113,12 +116,16 @@ export const PANEL_EXPORT_MAX_RECORDS = 500
  * @returns true when the request is same-origin loopback.
  */
 export function isTrustedPanelRequest(req: IncomingMessage): boolean {
+  // Host and Origin describe the browser's destination. Also require the
+  // actual TCP peer to be local, independently of proxy-provided headers.
+  const peer = req.socket?.remoteAddress
+  if (!peer || !isIP(peer) || !loopbackPeers.check(peer, isIP(peer) === 6 ? 'ipv6' : 'ipv4')) return false
   const host = req.headers.host
-  if (host === undefined) return false
+  if (!host || /[\s@/\\?#]/u.test(host)) return false
+  const protocol = (req.socket as { encrypted?: boolean }).encrypted ? 'https:' : 'http:'
   let hostUrl: URL
   try {
-    // `http:` is a WHATWG special scheme: parsing yields a non-empty hostname.
-    hostUrl = new URL(`http://${host}`)
+    hostUrl = new URL(`${protocol}//${host}`)
   } catch {
     return false
   }
@@ -128,7 +135,7 @@ export function isTrustedPanelRequest(req: IncomingMessage): boolean {
   const origin = req.headers.origin
   if (origin === undefined) return true
   try {
-    return new URL(origin).host === hostUrl.host
+    return new URL(origin).origin === hostUrl.origin && origin.toLowerCase() === hostUrl.origin
   } catch {
     return false
   }
@@ -514,7 +521,7 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
   return async (req, res) => {
     // The fence runs before the method gate: an untrusted Host gets `403` and learns
     // nothing about which endpoints exist or how they are called.
-    if (!isTrustedPanelRequest(req)) {
+    if (runtime.config.panelAccess === 'off' || !isTrustedPanelRequest(req)) {
       res.writeHead(403)
       res.end('forbidden')
       return
@@ -529,8 +536,13 @@ export function createPanelHandler(options: PanelRouteOptions): (req: IncomingMe
       res.end()
       return
     }
-    const pathname = new URL(req.url ?? '/', 'http://x').pathname
-    const endpoint = pathname.slice(PANEL_CHANNEL.length).replace(/^\//u, '')
+    const pathname = (req.url ?? '/').split('?', 1)[0] ?? ''
+    const endpoint = pathname.startsWith(PANEL_CHANNEL + '/') ? pathname.slice(PANEL_CHANNEL.length + 1) : ''
+    if (runtime.config.panelAccess === 'summary' && endpoint !== PANEL_STATUS_ENDPOINT) {
+      res.writeHead(403, { 'cache-control': 'no-store' })
+      res.end('forbidden')
+      return
+    }
 
     const packs = runtime.packs
     if (packs && endpoint !== PANEL_STATUS_ENDPOINT && endpoint !== 'packs' && !packs.identity.canManage()) {
@@ -689,7 +701,11 @@ async function demoEnvelope(manager: DemoRunManager | undefined, body: Record<st
     if (body.workspaceTitle !== undefined && !isValidWorkspaceTitle(body.workspaceTitle)) {
       return { ok: false, error: { code: 'invalid_body', message: 'workspaceTitle must be a 1-64 char string without control characters' } }
     }
+    if (body.workflowId !== undefined && (typeof body.workflowId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/u.test(body.workflowId))) {
+      return { ok: false, error: { code: 'invalid_body', message: 'invalid workflow ID' } }
+    }
     const input: DemoStartInput = {
+      ...(typeof body.workflowId === 'string' && { workflowId: body.workflowId }),
       ...(mode === undefined ? {} : { mode }),
       ...(scope === undefined ? {} : { scope }),
       ...(suites === undefined ? {} : { suites }),
@@ -749,6 +765,10 @@ export function registerPanelRoute(ctx: Context, options: PanelRouteOptions): vo
     } catch {
       // Evidence must never be the reason the load fails.
     }
+  }
+  if (runtime.config.panelAccess === 'off') {
+    probe('disabled')
+    return
   }
   ctx.inject(['webServer'], (webCtx) => {
     let webServer: WebServerLike | undefined

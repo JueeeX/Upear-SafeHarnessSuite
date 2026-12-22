@@ -59,6 +59,7 @@ export const ReasonCode = {
   OutputRule: 'output_rule_hit',
   OutputJudgeBlocked: 'output_judge_blocked',
   OutputJudgeUnavailable: 'output_judge_unavailable',
+  OutputBufferLimit: 'output_buffer_limit',
   // generic
   None: 'none',
 } as const
@@ -251,8 +252,10 @@ export interface ToolResultView {
   readonly name: string
   /** Rendered content blocks joined as text, for pattern scanning. */
   readonly text: string
-  /** Canonical value rendered as text when it is a string (else empty). */
+  /** Distinct string or JSON representation sharing the text scan budget. */
   readonly valueText: string
+  /** A bounded or failed projection is not evidence of a complete scan. */
+  readonly incomplete?: 'truncated' | 'unreadable'
   readonly isError: boolean
   readonly callId?: string
 }

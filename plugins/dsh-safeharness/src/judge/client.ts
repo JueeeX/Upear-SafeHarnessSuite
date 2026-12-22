@@ -19,6 +19,8 @@
  * @module
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { prepareReviewContent } from '../engine/tool.js'
 import { sha256Hex } from '../util/hash.js'
 
 /**
@@ -40,13 +42,21 @@ import { sha256Hex } from '../util/hash.js'
  */
 export const JUDGE_REQUEST_MARK: unique symbol = Symbol('safeharness-judge')
 
+// An adapter may rebuild options and drop the symbol. Only the current call
+// chain is nested. Other sessions sharing a runtime must still be reviewed.
+const judgeContext = new AsyncLocalStorage<true>()
+export function isJudging(): boolean {
+  return judgeContext.getStore() === true
+}
+
 /**
  * Why a {@link JudgeResult} is not `ok`. These are the only statuses the output
  * guard has to map onto §7: `unavailable` and `timeout` are the "no verdict"
  * cases that `hardened` turns into a deny, `bad_json`/`empty` mean the model
  * answered but not usably, and `error` covers any other call failure.
+ * `withheld` means local privacy policy prevented a request altogether.
  */
-export type JudgeStatus = 'ok' | 'unavailable' | 'timeout' | 'bad_json' | 'empty' | 'error'
+export type JudgeStatus = 'ok' | 'unavailable' | 'timeout' | 'bad_json' | 'empty' | 'error' | 'withheld'
 
 /**
  * The judge's semantic decision. `block` is only meaningful together with
@@ -200,6 +210,8 @@ const PROMPT_SEPARATOR = '\n---\n'
  * ~3.8K characters of an answer.
  */
 const MAX_PROMPT_TOTAL = 16_384
+/** A verdict should be one small JSON object. Never accumulate an unbounded adapter response. */
+const MAX_REPLY_CHARS = 32_768
 
 /**
  * The instruction actually sent. Clamped at {@link MAX_PROMPT_CHARS} so a future
@@ -455,12 +467,18 @@ export function createJudge(call: JudgeCall | undefined, deps: JudgeSetup = {}):
           0,
           Math.min(options.maxChars, MAX_PROMPT_TOTAL - systemPrompt.length - PROMPT_SEPARATOR.length),
         )
-        const content = source.slice(0, contentLimit)
-        const truncated = source.length > content.length
+        const safe = prepareReviewContent(source, contentLimit)
+        if (safe === undefined) {
+          return buildResult('withheld', 'unknown', { reason: 'sensitive_content_withheld' }, {
+            chars: 0, prompt_chars: 0, attempts: 0, duration_ms: Math.max(0, now() - startedAt),
+          })
+        }
+        const { text: content, truncated, redactions } = safe
         const baseLabels: Record<string, string | undefined> = truncated ? { truncated: 'true' } : {}
         // `chars` is the content that actually reached the model; `prompt_chars` is
         // the whole request (instruction + separator + content). Both are sizes only.
         const baseMetrics: Record<string, number | undefined> = { chars: content.length }
+        if (redactions > 0) baseMetrics.redactions = redactions
         const finish = (
           status: JudgeStatus,
           verdict: JudgeVerdict,
@@ -472,7 +490,7 @@ export function createJudge(call: JudgeCall | undefined, deps: JudgeSetup = {}):
         // No content to judge (empty output, or maxChars left no room inside the
         // total budget): return without spending a model call. prompt_chars stays 0
         // because no request is sent.
-        if (source.trim().length === 0 || content.length === 0) {
+        if (content.trim().length === 0) {
           baseMetrics['prompt_chars'] = 0
           return finish('empty', 'unknown', { ...baseLabels, reason: 'empty_text' })
         }
@@ -553,6 +571,7 @@ export function createJudge(call: JudgeCall | undefined, deps: JudgeSetup = {}):
           }
           let timer: ReturnType<typeof setTimeout> | undefined
           let timedOut = false
+          let completed = false
           /** Provider/route failure code from a terminal `finish` chunk, if any. */
           let failure: string | undefined
           const remaining = Math.max(0, options.timeoutMs - (now() - startedAt))
@@ -568,12 +587,19 @@ export function createJudge(call: JudgeCall | undefined, deps: JudgeSetup = {}):
             for (;;) {
               const step = await Promise.race([iterator.next(), deadline])
               if (step === TIMEOUT) break
-              if (step.done) break
+              if (step.done) {
+                completed = true
+                break
+              }
               // Host chunks are typed loosely once adapted; read them defensively.
               const chunk: unknown = (step as IteratorResult<unknown>).value
               if (typeof chunk !== 'object' || chunk === null) continue
               const candidate = chunk as JudgeChunkLike
               if (candidate.type === 'text-delta' && typeof candidate.text === 'string') {
+                if (response.length + candidate.text.length > MAX_REPLY_CHARS) {
+                  failure = 'REPLY_TOO_LARGE'
+                  break
+                }
                 response += candidate.text
               } else if (candidate.type === 'usage') {
                 noteUsage(candidate.usage)
@@ -584,7 +610,7 @@ export function createJudge(call: JudgeCall | undefined, deps: JudgeSetup = {}):
                 const kind = candidate.reason?.kind
                 if (kind === 'error' || kind === 'aborted') {
                   const code = candidate.reason?.failure?.code
-                  failure = typeof code === 'string' && code.length > 0 ? code.slice(0, 64) : kind
+                  failure = typeof code === 'string' && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(code) ? code : kind
                 }
               }
             }
@@ -592,14 +618,17 @@ export function createJudge(call: JudgeCall | undefined, deps: JudgeSetup = {}):
             // Always release the timer: a late rejection/abort after this point
             // would otherwise leak into an unrelated review.
             if (timer !== undefined) clearTimeout(timer)
-            if (timedOut) closeQuietly(iterator)
+            if (!completed) {
+              controller.abort()
+              closeQuietly(iterator)
+            }
           }
           return failure === undefined
             ? { response, timedOut, failed: false }
             : { response, timedOut, failed: false, failure }
         }
 
-        const first = await attempt(prompt, requestTokens)
+        const first = await judgeContext.run(true, attempt, prompt, requestTokens)
         if (first.failed) {
           return finish('error', 'unknown', { ...baseLabels, reason: 'call_failed' }, withUsage({}))
         }
@@ -624,15 +653,21 @@ export function createJudge(call: JudgeCall | undefined, deps: JudgeSetup = {}):
           retried = true
           attempts = 2
           const retryInstruction = instructionOf(systemPrompt + RETRY_INSTRUCTION_SUFFIX)
-          const second = await attempt(
-            retryInstruction + PROMPT_SEPARATOR + content,
+          const second = await judgeContext.run(true, attempt,
+            (retryInstruction + PROMPT_SEPARATOR + content).slice(0, MAX_PROMPT_TOTAL),
             // Escalated, so the historical 4096 → 8192 pair is what the defaults produce.
             requestTokens * RETRY_TOKEN_FACTOR,
           )
           if (second.failure !== undefined) {
             return finish('error', 'unknown', { ...baseLabels, attempts: String(attempts), reason: 'call_refused', failure: second.failure }, withUsage({}))
           }
-          if (!second.failed && !second.timedOut) response = second.response
+          if (second.timedOut || second.failed) {
+            const status = second.timedOut ? 'timeout' : 'error'
+            return finish(status, 'unknown', {
+              ...baseLabels, attempts: '2', reason: second.timedOut ? 'timeout' : 'call_failed',
+            }, withUsage({ attempts: 2 }))
+          }
+          response = second.response
         }
 
         const attemptLabels: Record<string, string | undefined> = retried
@@ -698,7 +733,8 @@ export function withJudgeCache(inner: Judge, options: JudgeCacheOptions = {}): J
     async review(text: string, callOptions: JudgeCallOptions): Promise<JudgeResult> {
       if (!inner.available || ttlMs === 0) return inner.review(text, callOptions)
       const route = options.routeKey?.() ?? ''
-      const key = sha256Hex(`${inner.systemPrompt}\0${route}\0${callOptions.maxChars}\0${text}`)
+      const scope = JSON.stringify([inner.systemPrompt, route, callOptions.maxChars, callOptions.maxTokens, callOptions.reasoningEffort])
+      const key = sha256Hex(`${scope}\0${text}`)
       const current = now()
       const hit = cache.get(key)
       if (hit !== undefined) {
@@ -708,7 +744,8 @@ export function withJudgeCache(inner: Judge, options: JudgeCacheOptions = {}): J
           return {
             ...hit.result,
             labels: Object.freeze({ ...hit.result.labels, cached: 'true' }),
-            metrics: Object.freeze({ ...hit.result.metrics, duration_ms: 0 }),
+            // A local cache hit did not issue a new request or consume tokens.
+            metrics: Object.freeze({ chars: 0, prompt_chars: 0, attempts: 0, duration_ms: 0 }),
           }
         }
       }

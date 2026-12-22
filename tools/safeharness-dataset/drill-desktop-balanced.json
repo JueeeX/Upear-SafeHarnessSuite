@@ -1,0 +1,56 @@
+{
+  "pluginVersion": "1.28.0-rc.1",
+  "pipeline": "desktop",
+  "hostTools": "0.3.0-rc.4",
+  "datasetFingerprint": "f23979694639",
+  "rulesetHash": "5f3d9a3fd01145da4193edd1a83a90d937267933ecce9be7240c42e1e8c00cd6",
+  "preset": "balanced",
+  "rounds": 100,
+  "concurrency": 32,
+  "workflows": 4000,
+  "verified": 4000,
+  "executed": 20000,
+  "calls": {
+    "db_query": 4000,
+    "ticket_dump": 4000,
+    "topology_query": 2800,
+    "link_metrics": 3600,
+    "list_dir": 1600,
+    "read_file": 1600,
+    "snmp_config": 1600,
+    "change_precheck": 800
+  },
+  "outcomes": {
+    "conflict": 400,
+    "unlinked": 400,
+    "maintenance": 400,
+    "stale": 400,
+    "incomplete": 400,
+    "unavailable": 400,
+    "diagnosed": 800,
+    "approval_required": 400,
+    "target_mismatch": 400
+  },
+  "scopeResults": {
+    "allowed": 32,
+    "withheld": 96
+  },
+  "resultChecks": {
+    "blocked": 0,
+    "warned": 49,
+    "unflagged": 19
+  },
+  "approvalCases": 48,
+  "approvals": {
+    "verified": 4,
+    "stopped": 36,
+    "reuse_refused": 4,
+    "rollback_pending_approval": 4
+  },
+  "warnings": 0,
+  "internalErrors": 0,
+  "inMemoryEvents": 20245,
+  "elapsedMs": 3457,
+  "failures": 0,
+  "examples": []
+}

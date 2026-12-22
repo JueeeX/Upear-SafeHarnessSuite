@@ -8,7 +8,10 @@
  * POST-only / single-flight / cooldown / body-limit gates.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { describe, expect, it } from 'vitest'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { describe, expect, it, vi } from 'vitest'
+import { createFakeHost } from './helpers/fake-host.js'
 import { createPanelHandler, isTrustedPanelRequest, registerPanelRoute } from '../src/panel/route.js'
 import { createPatrolRunner } from '../src/panel/patrol-runner.js'
 import type { Runtime } from '../src/runtime.js'
@@ -23,13 +26,14 @@ import type { PanelJudgeProbe, PanelSettingsValue } from '../src/panel/protocol.
 /** One request, with an optional JSON body the handler can read. */
 function request(
   headers: Record<string, string>,
-  options: { method?: string; url?: string; body?: unknown; rawBody?: string } = {},
+  options: { method?: string; url?: string; body?: unknown; rawBody?: string; peer?: string } = {},
 ): IncomingMessage {
   const payload = options.rawBody !== undefined
     ? options.rawBody
     : options.body === undefined ? undefined : JSON.stringify(options.body)
   const req = {
     headers,
+    socket: { remoteAddress: options.peer ?? '127.0.0.1' },
     method: options.method ?? 'POST',
     url: options.url ?? '/safeharness/status',
     async *[Symbol.asyncIterator]() {
@@ -139,6 +143,17 @@ function draftResult(): DraftResult {
 }
 
 describe('isTrustedPanelRequest', () => {
+  it('verifies the actual peer, including IPv6 loopback, and matches the transport scheme', () => {
+    const host = 'localhost:61112'
+    for (const peer of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+      expect(isTrustedPanelRequest(request({ host }, { peer }))).toBe(true)
+    }
+    for (const peer of ['', '192.0.2.1', '2001:db8::1']) {
+      expect(isTrustedPanelRequest(request({ host }, { peer }))).toBe(false)
+    }
+    expect(isTrustedPanelRequest(request({ host, origin: 'https://' + host }))).toBe(false)
+  })
+
   it('accepts same-origin loopback requests', () => {
     expect(isTrustedPanelRequest(request({ host: '127.0.0.1:61112' }))).toBe(true)
     expect(isTrustedPanelRequest(request({ host: '127.0.0.1:61112', origin: 'http://127.0.0.1:61112' }))).toBe(true)
@@ -177,6 +192,60 @@ describe('isTrustedPanelRequest', () => {
 describe('createPanelHandler', () => {
   const logger = { info: () => {}, warn: () => {}, error: () => {} }
   const options = { runtime: stubRuntime(), startedAt: Date.now(), logger }
+
+  it('serves only aggregate status on an isolated loopback socket in summary mode', async () => {
+    const { runtime } = createFakeHost({ config: { panelAccess: 'summary', preset: 'balanced' } })
+    const privateText = 'synthetic-private-marker'
+    runtime.state.describe('s-test', { workspace: privateText, title: privateText })
+    await runtime.auditStrict('input_denied', {
+      session: 's-test', decision: 'deny', rule_ids: [privateText], reason_code: privateText,
+    })
+    const reloadRules = vi.fn()
+    const handler = createPanelHandler({
+      ...options, runtime, reloadRules,
+      facts: { rulesDir: () => privateText, judge: () => { throw new Error('must not read judge routes') } },
+    })
+    const server = createServer(handler)
+    server.listen(0, '127.0.0.1')
+    try {
+      await once(server, 'listening')
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('missing loopback address')
+      const origin = 'http://127.0.0.1:' + address.port
+      const post = (endpoint: string) => fetch(origin + '/safeharness/' + endpoint, {
+        method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: '{}',
+      })
+      const status = await post('status')
+      expect(status.status).toBe(200)
+      const envelope = await status.json()
+      expect(envelope).toMatchObject({ ok: true, value: {
+        summaryOnly: true, recentEvents: [], sessionDetails: [], rulesDetail: [], rulesDir: '',
+        ledger: { path: null }, eventWindow: { scanned: 1, kept: 0 },
+      } })
+      expect(JSON.stringify(envelope)).not.toContain(privateText)
+      for (const endpoint of ['packs', 'settings', 'export', 'patrol', 'draft', 'schedule', 'reload-rules', 'write-rule', 'demo']) {
+        const result = await post(endpoint)
+        expect(result.status, endpoint).toBe(403)
+        expect(await result.text()).toBe('forbidden')
+      }
+      expect(reloadRules).not.toHaveBeenCalled()
+    } finally {
+      server.close()
+      server.closeAllConnections()
+      await runtime.ledger.close()
+    }
+  })
+
+  it('does not register a route in off mode and rejects a stale handler', async () => {
+    const { runtime } = createFakeHost({ config: { panelAccess: 'off' } })
+    const inject = vi.fn()
+    registerPanelRoute({ inject } as never, { ...options, runtime })
+    expect(inject).not.toHaveBeenCalled()
+    const out = response()
+    await createPanelHandler({ ...options, runtime })(request({ host: 'localhost' }), out.res)
+    expect(out.status).toBe(403)
+    await runtime.ledger.close()
+  })
 
   it('serves the payload envelope for the status endpoint', async () => {
     const handler = createPanelHandler(options)

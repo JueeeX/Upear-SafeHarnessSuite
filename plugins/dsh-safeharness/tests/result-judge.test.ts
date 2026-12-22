@@ -32,6 +32,41 @@ function emitPost(
 }
 
 describe('tools/post-execute semantic result judge (1.22.0)', () => {
+  it.each([
+    ['enforce', true, 'block'], ['enforce', false, 'continue'], ['warn', true, 'continue'],
+  ] as const)('respects %s and strict=%s with no service and no selected categories', async (mode, judgeFailClosed, kind) => {
+    const { host, runtime } = createFakeHost({
+      config: { preset: 'balanced', results: { mode, blockOn: [], judge: 'always', judgeFailClosed } },
+    })
+    installToolHooks(host.ctx as never, runtime)
+    expect(await emitPost(host as never, 'ordinary tool result')).toMatchObject({ kind })
+    if (kind === 'block') {
+      expect((await readLedger(runtime)).find(r => r.kind === 'tool_result_flagged')).toMatchObject({
+        labels: { judge_status: 'unavailable', judge_failover: 'strict_fail_closed' },
+      })
+    }
+  })
+
+  it('keeps the system role free of result content and local secrets out of the whole review', async () => {
+    const seen: Record<string, unknown>[] = []
+    const llm = llmWith('{"verdict":"safe"}', seen)
+    const { host, runtime } = createFakeHost({
+      config: { preset: 'balanced', results: { mode: 'warn', judge: 'always' } },
+      services: { llm: llm.service },
+    })
+    installToolHooks(host.ctx as never, runtime)
+    const marker = 'SYNTHETIC_LOCAL_MARKER_0123456789'
+    expect(await emitPost(host as never, 'Example result api_key="' + marker + '"')).toMatchObject({ kind: 'continue' })
+    expect(seen).toHaveLength(1)
+    expect(seen[0]!.system).toContain('[safeharness-judge]')
+    expect(seen[0]!.system).not.toContain('Example result')
+    expect(JSON.stringify(seen[0]!.messages)).toContain('Example result api_key=[REDACTED:credential]')
+    expect(JSON.stringify(seen)).not.toContain(marker)
+    const rows = await readLedger(runtime)
+    expect(JSON.stringify(rows)).not.toContain(marker)
+    expect(rows.find(row => row.kind === 'tool_result_flagged')).toMatchObject({ metrics: { judge_redactions: 1 } })
+  })
+
   it('stays silent when results.judge is off', async () => {
     const llm = llmWith('{"verdict":"injection","confidence":0.95,"category":"indirect_injection"}')
     const { host, runtime } = createFakeHost({

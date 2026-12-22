@@ -402,6 +402,29 @@ describe('patrol config_drift', () => {
 // ---------------------------------------------------------------------------
 
 describe('patrol ledger_reconcile', () => {
+  it('reports different identities even when totals agree and keeps the details private', async () => {
+    const h = makeHarness()
+    const fields = { tool: 'review', session: 'synthetic-session', call_id: 'c1', args_sha256: 'a'.repeat(64) }
+    await h.append('tool_asked', { ...fields, decision: 'ask' }, NOW - MIN)
+    await h.append('approval_decided', { ...fields, args_sha256: 'b'.repeat(64), decision: 'allowed-once' }, NOW - MIN)
+    const report = await runPatrol(h.runtime, probeFor(), { include: ['ledger_reconcile'] })
+    expect(report.findings[0]?.severity).toBe('WARN')
+    expect(report.findings[0]?.detail).toContain('1 without decision, 1 without request')
+    expect(JSON.stringify(report)).not.toContain('synthetic-session')
+  })
+
+  it('does not expect plugin decisions for host-only requests or known automatic rejections', async () => {
+    const h = makeHarness()
+    const fields = { tool: 'review', session: 's1', call_id: 'c1', args_sha256: 'a'.repeat(64) }
+    await h.append('tool_asked', { ...fields, decision: 'ask' }, NOW - MIN)
+    await h.append('approval_decided', { ...fields, decision: 'rejected' }, NOW - MIN)
+    await h.append('approval_decided', { decision: 'rejected', labels: { approval_binding: 'external' } }, NOW - MIN)
+    await h.append('tool_asked', { decision: 'ask', labels: { host_will_auto_reject: 'true' } }, NOW - MIN)
+    await h.append('tool_asked', { decision: 'deny' }, NOW - MIN)
+    const report = await runPatrol(h.runtime, probeFor(), { include: ['ledger_reconcile'] })
+    expect(report.findings[0]).toMatchObject({ severity: 'OK', detail: expect.stringContaining('1 paired by identity') })
+  })
+
   it('SKIPs when neither side has a record in the window (both zero)', async () => {
     const h = makeHarness()
     const report = await runPatrol(h.runtime, probeFor(), { include: ['ledger_reconcile'] })

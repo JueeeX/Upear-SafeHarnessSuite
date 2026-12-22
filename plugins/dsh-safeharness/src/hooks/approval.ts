@@ -1,33 +1,18 @@
 /**
- * Approval bridge: `approval/request` (§6.7, T3.3).
- *
- * The bridge is a *coarse* policy layer, on purpose. The event carries only the
- * tool name, the asker's prose reason and the call id — never the arguments
- * (verified: `dsh-user-approval/src/index.ts:149-174`), so any fine-grained
- * decision made here would be a guess. Two things are therefore allowed:
- *
- *  1. grant a configured `approval.allowOnce` tool exactly once per session;
- *  2. refuse a tool the deployment already denies at the tool surface
- *     (`tools.denyTools` / `tools.denyTags`);
- *  3. everything else is delegated to whoever answers approvals (human / ACP).
- *
- * "Once" is enforced with a bounded per-session grant set: the second ask for the
- * same tool in the same session delegates, so a persistent caller cannot turn one
- * configured grant into standing permission.
- *
- * Failure policy: an internal error always delegates (`next()`), never grants.
- * Auto-approving on a bug would be the one failure mode that silently removes a
- * human from the loop, so it is excluded by construction.
- * @module
+ * The host approval event omits arguments. Only a request correlated with a
+ * checked tool execution is eligible for policy approval. Delegated decisions
+ * must also pass the final argument check before SafeHarness permits dispatch.
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
+import { bindingsFor } from './approval-bindings.js'
+import type { AuditFields } from '../audit/types.js'
 import type { Runtime } from '../runtime.js'
 import { matchNamePattern, resolveTags } from '../engine/tool.js'
 import { sessionCreatedAtOf, sessionTitleOf, sessionWorkspaceOf } from './context.js'
 import { observeSessionApproval, observeSessionSandbox } from './sandbox.js'
 
-/** Maximum remembered grants across all sessions (LRU-ish, insertion order). */
+/** When full, delegate new grants. Never renew a spent grant through eviction. */
 export const MAX_GRANTS = 512
 
 /**
@@ -83,69 +68,80 @@ export function installApprovalHook(ctx: Context, root: Runtime): boolean {
       } catch (error) {
         runtime.internalError('approval:sandbox', error)
       }
-      if (mode === 'delegate') {
-        // Audit pair first: the outcome is written below, after the answerer ran.
-        runtime.audit('approval_asked', {
-          ...runtime.sessionFields(sessionIdOf(request)),
-          tool: nameOf(request),
-          decision: 'asked',
-          reason_code: 'approval_delegated',
-          labels: { source: 'delegate' },
-        })
-        try {
-          const outcome = await next()
-          recordDecision(runtime, request, outcome, 'delegate')
-          return outcome
-        } catch (error) {
-          // A failing answerer must not escape as an exception or become a grant:
-          // `unavailable` is the honest outcome and the tool layer denies it.
-          runtime.internalError('approval:delegate', error)
-          recordDecision(runtime, request, 'unavailable', 'delegate')
-          return 'unavailable'
+      const bindings = bindingsFor(root)
+      const ticket = bindings.claim(request, runtime)
+      const id = sessionIdOf(request)
+      const tool = nameOf(request)
+      const binding = ticket === 'conflict' ? 'conflict' : ticket ? 'bound' : 'external'
+      const fields: AuditFields = {
+        ...runtime.sessionFields(id),
+        tool,
+        ...(typeof request.callId === 'string' ? { call_id: request.callId } : {}),
+        ...(ticket && ticket !== 'conflict' ? { args_sha256: ticket.digest } : {}),
+      }
+      const required = runtime.config.audit.required || !!runtime.policy
+      const record = async (kind: 'approval_asked' | 'approval_decided', data: AuditFields) => {
+        if (required) {
+          if (!runtime.ledgerPermitsEnforcement()) throw new Error('audit unavailable')
+          await runtime.auditStrict(kind, { ...fields, ...data })
+        } else {
+          runtime.audit(kind, { ...fields, ...data })
         }
       }
 
+      let outcome: ApprovalOutcome
+      let source: 'policy' | 'delegate' = 'policy'
       try {
-        runtime.audit('approval_asked', {
-          ...runtime.sessionFields(sessionIdOf(request)),
-          tool: nameOf(request),
+        await record('approval_asked', {
           decision: 'asked',
-          reason_code: 'approval_policy',
-          labels: { source: 'policy' },
+          reason_code: mode === 'delegate' ? 'approval_delegated' : 'approval_policy',
+          labels: { source: mode, approval_binding: binding },
         })
-
-        const toolName = nameOf(request)
-        const cfg = runtime.config
-
-        if (toolIsDenied(runtime, toolName)) {
-          recordDecision(runtime, request, 'rejected', 'policy')
-          return 'rejected'
+        if (request.signal?.aborted) {
+          outcome = 'cancelled'
+        } else if (ticket === 'conflict') {
+          outcome = 'unavailable'
+        } else if (mode === 'policy' && toolIsDenied(runtime, tool)) {
+          outcome = 'rejected'
+        } else if (mode === 'policy' && ticket && id &&
+          !matchNamePattern(tool, runtime.policy?.mandatoryAsk ?? []) &&
+          matchNamePattern(tool, runtime.config.approval.allowOnce) && grantIsAvailable(root, id, tool)) {
+          outcome = 'allowed-once'
+        } else {
+          source = 'delegate'
+          // An answerer can have side effects (including opening a prompt).
+          // Never call it twice, even if it fails part way through.
+          try {
+            const answer = await next()
+            outcome = answer === 'allowed-once' || answer === 'rejected' || answer === 'cancelled'
+              ? answer : 'unavailable'
+          } catch (error) {
+            runtime.internalError('approval:delegate', error)
+            outcome = 'unavailable'
+          }
         }
-        if (!matchNamePattern(toolName, runtime.policy?.mandatoryAsk ?? [])
-          && matchNamePattern(toolName, cfg.approval.allowOnce) && grantIsAvailable(root, request, toolName)) {
-          recordDecision(runtime, request, 'allowed-once', 'policy')
-          return 'allowed-once'
-        }
-
-        // 3) Delegate: the bridge has no argument visibility, so the human decides.
-        const outcome = await next()
-        recordDecision(runtime, request, outcome, 'delegate')
-        return outcome
+        if (request.signal?.aborted) outcome = 'cancelled'
+        if (ticket && ticket !== 'conflict' && outcome === 'allowed-once' &&
+            !bindings.valid(ticket, runtime)) outcome = 'unavailable'
+        await record('approval_decided', {
+          decision: outcome,
+          reason_code: outcome === 'allowed-once' ? 'approval_allowed_once'
+            : outcome === 'rejected' ? 'approval_rejected' : 'approval_not_granted',
+          detail_chars: typeof request.reason === 'string' ? request.reason.length : 0,
+          labels: { source, decided_by: source === 'delegate' ? 'host' : 'plugin', approval_binding: binding },
+        })
       } catch (error) {
-        // Never auto-approve on a bug. Delegating keeps the human in the loop; if
-        // even the delegated answerer fails, `unavailable` is the honest outcome
-        // (the tool layer turns every non-grant into a deny).
-        runtime.internalError('approval', error)
-        try {
-          const outcome = await next()
-          recordDecision(runtime, request, outcome, 'delegate')
-          return outcome
-        } catch (retryError) {
-          runtime.internalError('approval:delegate', retryError)
-          recordDecision(runtime, request, 'unavailable', 'delegate')
-          return 'unavailable'
-        }
+        runtime.counters.auditBlocked += 1
+        runtime.internalError('approval:audit', error)
+        outcome = 'unavailable'
       }
+      if (request.signal?.aborted) outcome = 'cancelled'
+      if (ticket && ticket !== 'conflict') {
+        const granted = bindings.settle(ticket, runtime, outcome === 'allowed-once')
+        if (outcome === 'allowed-once' && !granted) outcome = 'unavailable'
+      }
+      runtime.count(outcome === 'allowed-once' ? 'allow' : 'deny', id)
+      return outcome
     }, { prepend: true })
     return true
   } catch (error) {
@@ -168,16 +164,11 @@ function sessionIdOf(request: ApprovalRequestLike | undefined): string | undefin
 }
 
 /** Whether this (session, tool) pair still holds an unused one-time grant. */
-function grantIsAvailable(runtime: Runtime, request: ApprovalRequestLike | undefined, toolName: string): boolean {
+function grantIsAvailable(runtime: Runtime, session: string, toolName: string): boolean {
   const grants = grantsOf(runtime)
-  const key = `${sessionIdOf(request) ?? 'unknown'}|${toolName}`
-  if (grants.has(key)) return false
+  const key = JSON.stringify([session, toolName])
+  if (grants.size >= MAX_GRANTS || grants.has(key)) return false
   grants.add(key)
-  while (grants.size > MAX_GRANTS) {
-    const oldest = grants.values().next()
-    if (oldest.done === true) break
-    grants.delete(oldest.value)
-  }
   return true
 }
 
@@ -206,25 +197,4 @@ function toolIsDenied(runtime: Runtime, toolName: string): boolean {
   if (cfg.denyTags.length === 0) return false
   const tags = resolveTags(toolName, cfg.tagOverrides)
   return tags.some((tag) => cfg.denyTags.includes(tag))
-}
-
-/** Write the decision half of the audit pair (never the reason or arguments). */
-function recordDecision(
-  runtime: Runtime,
-  request: ApprovalRequestLike | undefined,
-  outcome: ApprovalOutcome,
-  source: 'policy' | 'delegate',
-): void {
-  runtime.audit('approval_decided', {
-    ...runtime.sessionFields(sessionIdOf(request)),
-    tool: nameOf(request),
-    decision: outcome,
-    reason_code: outcome === 'allowed-once' ? 'approval_allowed_once' : outcome === 'rejected' ? 'approval_rejected' : 'approval_not_granted',
-    // The asker's prose reason can quote tool arguments, so only its length is kept.
-    detail_chars: typeof request?.reason === 'string' ? request.reason.length : 0,
-    labels: { source, decided_by: source === 'delegate' ? 'host' : 'plugin' },
-    ...(typeof request?.callId === 'string' ? { call_id: request.callId } : {}),
-  })
-  if (outcome === 'allowed-once') runtime.count('allow', sessionIdOf(request))
-  else runtime.count('deny', sessionIdOf(request))
 }

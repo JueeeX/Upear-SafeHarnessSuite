@@ -460,6 +460,7 @@ export interface PanelSurfaceSettings {
   readonly tools: PanelMode
   readonly results: PanelMode
   readonly output: PanelOutputMode
+  readonly bufferOverflow?: 'warn' | 'deny'
   readonly approval: PanelApprovalMode
 }
 
@@ -533,6 +534,7 @@ export interface PanelSettingsPatch {
     readonly tools?: PanelMode
     readonly results?: PanelMode
     readonly output?: PanelOutputMode
+    readonly bufferOverflow?: 'warn' | 'deny'
     readonly approval?: PanelApprovalMode
   }
   /** Input normalization and judge knobs. */
@@ -855,6 +857,16 @@ export type PanelRuleRollbackResult = PanelRuleRollbackOk | PanelError
 
 /** Everything the SafeHarness settings tab renders. */
 export interface PanelPayload {
+  /** No administration, event details or session data are available on this host. */
+  readonly summaryOnly?: boolean
+  /** Optional for clients connected to an earlier host. Counts cover the scanned ledger tail. */
+  readonly protection?: {
+    readonly approvalRegistered?: boolean
+    readonly guardRegistered?: boolean
+    readonly auditRequired: boolean
+    readonly readFailed: boolean
+    readonly approvals: import('../audit/approvals.js').ApprovalSummary
+  }
   /** When the Host produced the payload. */
   readonly generatedAt: string
   /** Plugin version that produced it. */

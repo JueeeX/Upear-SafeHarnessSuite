@@ -25,6 +25,7 @@
  * @module
  */
 import type { LedgerRecord } from '../audit/types.js'
+import { summarizeApprovals } from '../audit/approvals.js'
 import type { PostureEnv } from '../engine/types.js'
 import type { Runtime } from '../runtime.js'
 import { deliverNotifications, summarizeDelivery, type NotifyResult } from '../notify/channels.js'
@@ -317,24 +318,24 @@ async function configDrift(ctx: PatrolContext): Promise<PatrolFinding> {
  * D9 deviation: the plan says to read the DSH session log, but a session log is
  * only visible inside a turn, so this check uses our own ledger as the proxy.
  * The bridge records the pair in both modes (`delegate` and `policy`), so the
- * check is mode-independent. Both counters zero means there was nothing to
- * reconcile (SKIP); a relative disagreement above 10% is a WARN, never a FAIL.
+ * check is mode-independent. Match identified calls exactly. Older rows without
+ * a full identity retain the 10% count tolerance in a separate bucket.
  */
 function ledgerReconcile(ctx: PatrolContext, records: readonly LedgerRecord[]): PatrolFinding {
   const currentStart = ctx.now - ctx.windowMs
-  let asked = 0
-  let decided = 0
-  for (const record of records) {
+  const current = records.filter(record => {
     const ts = Date.parse(record.ts)
-    if (!Number.isFinite(ts) || ts < currentStart || ts > ctx.now) continue
-    if (record.kind === 'tool_asked') asked += 1
-    else if (record.kind === 'approval_decided') decided += 1
-  }
+    return Number.isFinite(ts) && ts >= currentStart && ts <= ctx.now
+  })
+  const { asked, decided, missingDecision, missingRequest, legacyAsked, legacyDecided, matched } = summarizeApprovals(current)
   if (asked === 0 && decided === 0) {
     return finding('ledger_reconcile', 'SKIP', 'no ask or approval-decision records in the window')
   }
-  // Denominator is at least 1 so "asks without any decision" is a full drift.
-  const ratio = Math.abs(asked - decided) / Math.max(1, asked, decided)
+  if (missingRequest || missingDecision) {
+    return finding('ledger_reconcile', 'WARN',
+      `approval window: ${matched} paired, ${missingDecision} without decision, ${missingRequest} without request (may cross window)`)
+  }
+  const ratio = Math.abs(legacyAsked - legacyDecided) / Math.max(1, legacyAsked, legacyDecided)
   if (ratio > RECONCILE_TOLERANCE) {
     return finding(
       'ledger_reconcile',
@@ -345,7 +346,7 @@ function ledgerReconcile(ctx: PatrolContext, records: readonly LedgerRecord[]): 
   return finding(
     'ledger_reconcile',
     'OK',
-    `approval asks and decisions agree (${asked} vs ${decided})`,
+    `approval asks and decisions agree (${asked} vs ${decided}), ${matched} paired by identity, ${legacyAsked} legacy asks`,
   )
 }
 

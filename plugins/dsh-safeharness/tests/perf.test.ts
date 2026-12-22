@@ -12,8 +12,9 @@ import { createFakeHost, packagedRules, tempLedgerDir } from './helpers/fake-hos
 import { createLedger } from '../src/audit/ledger.js'
 import { installLlmHook } from '../src/hooks/llm.js'
 import { evaluateInput } from '../src/engine/input.js'
-import { evaluateToolCall } from '../src/engine/tool.js'
-import { scanToolResult } from '../src/engine/tool.js'
+import { evaluateToolCall, redactCredentialValues, scanToolResult } from '../src/engine/tool.js'
+import { normalizeInput } from '../src/engine/normalize.js'
+import { ApprovalBindings } from '../src/hooks/approval-bindings.js'
 import { resolveConfig } from '../src/config.js'
 import type { ToolView, SessionView } from '../src/engine/types.js'
 
@@ -294,7 +295,7 @@ describe('performance budgets', () => {
    * schema pattern is matched per call against up to `tools.maxArgsBytes` (64 KiB)
    * of model-controlled text.
    *
-   * Deliberately placed LAST and sized modestly. An earlier version of this case ran
+   * Deliberately placed after the main scans and sized modestly. An earlier version of this case ran
    * 400×5 iterations over a 64 KiB value; measuring `maxBytes` re-encodes that value
    * on every call, so the case allocated ~128 MB and pushed a GC pause into the
    * `scanToolResult` budget measured a few cases above (reproduced as 3 failures in
@@ -330,5 +331,39 @@ describe('performance budgets', () => {
     }, 2)
     console.log(`[perf] evaluateToolCall with 2 argSchemas, 16KB arg p99=${p99.toFixed(3)}ms`)
     expect(p99).toBeLessThan(5)
+  })
+
+  it('binds and consumes a near-limit approval without IO or provider calls', async () => {
+    const { runtime } = createFakeHost({ config: { preset: 'balanced' } })
+    const bindings = new ApprovalBindings()
+    const agent = { id: 'agent', session: { id: 'synthetic' } }
+    const args = { payload: 'x'.repeat(64 * 1024 - 100), items: [1, 2], target: { id: 1 } }
+    const request = { agent, toolName: 'review', callId: 'call' }
+    const p99 = bestP99(160, () => {
+      const exec = { ...request, name: request.toolName, arguments: args } as never
+      bindings.begin(exec, runtime)
+      const ticket = bindings.claim(request as never, runtime)
+      if (!ticket || ticket === 'conflict' || !bindings.settle(ticket, runtime, true)
+        || !bindings.consume(exec, runtime, true)) throw new Error('approval did not complete')
+    }, 3)
+    await runtime.ledger.close()
+    console.log(`[perf] approval lifecycle incl. two 64KB digests p99=${p99.toFixed(3)}ms`)
+    expect(p99).toBeLessThan(5)
+  })
+
+  it('keeps normalization bounded on an unfinished markup document', () => {
+    const document = '<!-- outstanding '.repeat(4000)
+    const p99 = bestP99(150, () => { normalizeInput(document) }, 3)
+    console.log(`[perf] normalize unfinished markup 68KB p99=${p99.toFixed(3)}ms`)
+    expect(p99).toBeLessThan(5)
+  })
+
+  it('redacts a dense synthetic export within a bounded CPU budget', () => {
+    const dense = 'api_key="synthetic-local-marker-0123"\n'.repeat(4000)
+    const p99 = bestP99(55, () => {
+      if (redactCredentialValues(dense).count !== 4000) throw new Error('unexpected redaction count')
+    }, 3)
+    console.log(`[perf] redact 4000 fields 152KB p99=${p99.toFixed(3)}ms`)
+    expect(p99).toBeLessThan(40)
   })
 })

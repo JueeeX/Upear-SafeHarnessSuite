@@ -4,7 +4,8 @@
  * hand-written async iterator), so nothing here touches the network or DSH.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { createJudge, JUDGE_REQUEST_MARK } from '../src/judge/client.js'
+import { createJudge, withJudgeCache, JUDGE_REQUEST_MARK } from '../src/judge/client.js'
+import { JudgeHealthTracker } from '../src/judge/health.js'
 import type { JudgeCall, JudgeCallOptions, JudgeCallOptionsForModel, JudgeChunkLike, JudgeResult } from '../src/judge/client.js'
 
 /** What a fake call saw; used for assertions about the prompt and the signal. */
@@ -410,12 +411,14 @@ describe('createJudge result hygiene', () => {
     expect(() => serialized(result)).not.toThrow()
   })
 
-  it('never returns the reviewed text — only the prompt may carry it', async () => {
+  it('keeps recognized credential values out of both the prompt and the review record', async () => {
     const calls: CallRecord[] = []
     const secret = `sk-live-${'A'.repeat(30)}`
     const result = await createJudge(textCall(['{"verdict":"block","reason":"secret"}'], calls)).review(secret, REVIEW)
     expect(result.status).toBe('ok')
-    expect(calls[0]?.prompt).toContain(secret)
+    expect(calls[0]?.prompt).not.toContain(secret)
+    expect(calls[0]?.prompt).toContain('[REDACTED:credential]')
+    expect(result.metrics.redactions).toBe(1)
     expect(serialized(result)).not.toContain(secret)
     expect(serialized(result)).not.toContain('sk-live')
     for (const value of Object.values(result.labels)) {
@@ -428,6 +431,121 @@ describe('createJudge result hygiene', () => {
     const judge = createJudge(textCall(['{"verdict":"allow"}']), { now: () => ticks.shift() ?? 1015 })
     const result = await judge.review('hello', REVIEW)
     expect(result.metrics['duration_ms']).toBe(15)
+  })
+})
+
+describe('auxiliary review data boundary', () => {
+  const ok = '{"verdict":"allow"}'
+  const value = 'SYNTHETIC_LOCAL_MARKER_0123456789'
+
+  it('masks values before retries and never pulls in data past the original prefix', async () => {
+    const calls: CallRecord[] = []
+    const judge = createJudge(seqCall([[], [ok]], calls))
+    const prefix = 'diagnose api_key="' + value + '" in this example'
+    const result = await judge.review(prefix + ' PRIVATE_SUFFIX', { ...REVIEW, maxChars: prefix.length })
+    expect(result.status).toBe('ok')
+    expect(result.metrics).toMatchObject({ redactions: 1, attempts: 2 })
+    expect(calls).toHaveLength(2)
+    for (const { prompt } of calls) {
+      expect(prompt).toContain('diagnose api_key=[REDACTED:credential] in this example')
+      expect(prompt).not.toContain('PRIVATE_SUFFIX')
+      expect(prompt).not.toContain(value)
+    }
+    expect(serialized(result)).not.toContain(value)
+  })
+
+  it('masks built-in personal data classes on both attempts, leaving technical context intact', async () => {
+    const calls: CallRecord[] = []
+    const judge = createJudge(seqCall([[], [ok]], calls))
+    const data = ['sample@example.invalid', '13900000000', 'CUST-4400', 'https://example.internal', '1234567890123456']
+    const res = await judge.review(['Review vite@7.3.8', ...data, 'next steps'].join(' '), REVIEW)
+    expect(res.metrics).toMatchObject({ redactions: data.length, attempts: 2 })
+    expect(calls).toHaveLength(2)
+    for (const { prompt } of calls) {
+      expect(prompt).toContain('Review vite@7.3.8')
+      expect(prompt).toContain('next steps')
+      expect(prompt.match(/\[REDACTED:pii\]/g)).toHaveLength(data.length)
+      for (const item of data) expect(prompt).not.toContain(item)
+    }
+  })
+
+  it('masks a personal identifier crossing the review cutoff', async () => {
+    const calls: CallRecord[] = []
+    const judge = createJudge(textCall([ok], calls))
+    const prefix = 'Please contact '
+    const res = await judge.review(prefix + 'sample@example.invalid', { ...REVIEW, maxChars: prefix.length + 9 })
+    expect(res.metrics.redactions).toBe(1)
+    expect(calls[0]?.prompt).not.toContain('sample@')
+  })
+
+  it('recognizes a value spanning each possible cutoff in a bounded prompt', async () => {
+    const calls: CallRecord[] = []
+    const judge = createJudge(textCall([ok], calls))
+    const before = 'notes: password="'
+    for (let i = 1; i <= value.length; i++) {
+      const budget = before.length + i
+      const res = await judge.review(before + value + '" end', { ...REVIEW, maxChars: budget })
+      const sent = calls.at(-1)!.prompt.split('\n---\n').at(-1)!
+      expect(sent).toBe('notes: password=[REDACTED:credential]'.slice(0, budget))
+      expect(res.metrics.redactions).toBe(1)
+    }
+    expect(calls).toHaveLength(value.length)
+  })
+
+  it.each([
+    'id,password\none,' + value,
+    '-----BEGIN PRIVATE KEY-----\n' + value + '\n-----END PRIVATE KEY-----',
+    'password="' + value.repeat(300),
+  ])('withholds structured or incomplete content locally without reporting a route outage', async text => {
+    const calls: CallRecord[] = []
+    const judge = createJudge(textCall([ok], calls))
+    const health = new JudgeHealthTracker({ provider: 'test', model: 'model' })
+    const before = health.recordResult('test/model', await judge.review('ordinary notes', REVIEW))
+    const result = await judge.review(text, { ...REVIEW, maxChars: 60 })
+    expect(result).toMatchObject({
+      status: 'withheld', verdict: 'unknown', metrics: { chars: 0, prompt_chars: 0, attempts: 0 },
+    })
+    expect(health.recordResult('test/model', result)).toEqual(before)
+    expect(calls).toHaveLength(1)
+    expect(serialized(result)).not.toContain(value)
+  })
+
+  it('keeps both full-size prompts within the same hard limit', async () => {
+    const calls: CallRecord[] = []
+    await createJudge(seqCall([[], [ok]], calls)).review('ordinary text '.repeat(1800), REVIEW)
+    expect(calls.map(c => c.prompt.length)).toEqual([16_384, 16_384])
+  })
+
+  it('stops the provider on oversized replies and never parses a partial verdict', async () => {
+    const calls: CallRecord[] = []
+    const res = await createJudge(textCall([ok, ' '.repeat(32_769)], calls)).review('ordinary text', REVIEW)
+    expect(res).toMatchObject({ status: 'error', verdict: 'unknown', labels: { failure: 'REPLY_TOO_LARGE' } })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.signal.aborted).toBe(true)
+  })
+
+  it('drops freeform failure detail from the adapter', async () => {
+    const res = await createJudge(chunkCall([
+      { type: 'finish', reason: { kind: 'error', failure: { code: 'request text = ' + value } } },
+    ])).review('hello', REVIEW)
+    expect(res.status).toBe('error')
+    expect(serialized(res)).not.toContain(value)
+  })
+
+  it('does not bill cached reviews twice or reuse them after an effort or budget change', async () => {
+    const calls: CallRecord[] = []
+    const judge = withJudgeCache(createJudge(chunkCall([
+      { type: 'usage', usage: { inputTokens: 80, outputTokens: 8 } },
+      { type: 'text-delta', text: ok },
+    ], calls)))
+    const first = await judge.review('ordinary text', REVIEW)
+    expect(first.metrics.usage_input).toBe(80)
+    const second = await judge.review('ordinary text', REVIEW)
+    expect(second.labels.cached).toBe('true')
+    expect(second.metrics).toEqual({ duration_ms: 0, attempts: 0, chars: 0, prompt_chars: 0 })
+    await judge.review('ordinary text', { ...REVIEW, maxTokens: 123 })
+    await judge.review('ordinary text', { ...REVIEW, maxTokens: 123, reasoningEffort: 'low' })
+    expect(calls).toHaveLength(3)
   })
 })
 

@@ -11,8 +11,8 @@
  *  * **Normalization + MODIFY** (`input.normalize`, default on): zero-width
  *    characters and HTML comments are removed and the text is NFKC-folded
  *    before matching, so `ig\u200bnore all rules` and full-width lookalikes hit
- *    the same rules. When the cleaned text was allowed, the step enters with the
- *    cleaned messages — the Python `InformPolicy` MODIFY outcome.
+ *    the same rules. For clean, formatting-only changes the original user
+ *    text can be preserved after both representations pass inspection.
  *  * **Input semantic judge** (`input.judge`: off / flagged / always): one
  *    auxiliary model call on suspicious (or every) turns. `block` denies,
  *    `unknown` denies only when `input.judgeFailClosed` is set, which is the
@@ -334,6 +334,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         const skipJudge = shouldSkipInputJudge({
           mode,
           judgeMode,
+          judgeFailClosed: runtime.config.input.judgeFailClosed,
           judgeAvailable: inputJudge.available,
           decision: structural.decision,
           hit,
@@ -592,8 +593,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         return finalizeEnter(false)
       }
 
-      // Normalization is a precondition, not a finding: the same rules run on the
-      // cleaned text, and a changed-allowed step enters with the cleaned messages.
+      // Always apply the existing decision policy to the normalized form.
       // Stripped HTML comment bodies are also evaluated separately (1.22.0) so an
       // attack hidden inside `<!-- ... -->` cannot vanish silently with zero finding.
       const normalization = runtime.config.input.normalize
@@ -603,9 +603,29 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       const commentPayload = normalization.commentTexts.length > 0
         ? normalization.commentTexts.join('\n')
         : ''
+      const scanLimit = runtime.config.input.maxChars
+      const incomplete = Math.max(text.length, scanned.length, commentPayload.length) > scanLimit
+      if (incomplete && mode === 'enforce' && runtime.config.preset === 'hardened') {
+        // A semantic review of a prefix cannot clear a coverage limit.
+        runtime.count('deny', sessionId)
+        await runtime.auditStrict('input_denied', {
+          ...runtime.sessionFields(sessionId, agentId), decision: 'deny', reason_code: 'input_scan_limit',
+          detail_chars: text.length, labels: { scan: 'truncated' }, metrics: { scan_limit: scanLimit },
+        }).catch(() => { runtime.counters.auditBlocked++ })
+        return { kind: 'reject' }
+      }
       // A message made only of invisible characters (and empty comments) leaves
       // nothing to scan; pass it through unchanged rather than entering an empty turn.
-      if (scanned.length === 0 && commentPayload.length === 0) return finalizeEnter(false)
+      if (scanned.length === 0 && commentPayload.length === 0) {
+        if (incomplete) {
+          runtime.audit('input_checked', {
+            ...runtime.sessionFields(sessionId, agentId), decision: 'warn', reason_code: 'input_scan_limit',
+            detail_chars: text.length, labels: { scan: 'truncated' }, metrics: { scan_limit: scanLimit },
+          })
+          runtime.count('warn', sessionId)
+        }
+        return finalizeEnter(false)
+      }
 
       const primary = scanned.length > 0
         ? await evaluate(runtime, scanned)
@@ -645,6 +665,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       const skipJudge = shouldSkipInputJudge({
         mode,
         judgeMode,
+        judgeFailClosed: runtime.config.input.judgeFailClosed,
         judgeAvailable: inputJudge.available,
         decision,
         hit,
@@ -699,6 +720,14 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       }
       const deny = resolved.deny
       const flaggedWarn = resolved.warn
+      // Preserve units, source literals and punctuation. Folded text is always
+      // inspected first. Only the built-in engine needs a second local scan,
+      // and only when it can inspect both views in full. No extra judge calls.
+      const preserveFormatting = normalization.changed && !deny && !hit && !flaggedWarn &&
+        normalization.zeroWidth === 0 && normalization.comments === 0 &&
+        runtime.config.preset !== 'hardened' && runtime.config.engine.kind === 'builtin' &&
+        Math.max(scanned.length, text.length) <= runtime.config.input.maxChars &&
+        !foundSomething(runtime.engine.evaluateInput(text))
 
       // Only label when the sidecar is configured: the built-in path's ledger lines
       // keep their pre-1.2.0 shape.
@@ -708,8 +737,10 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
           ? { engine: 'sidecar' }
           : { engine: 'builtin', engine_error: sidecarError }
       const labels: Record<string, string> = { ...(engineLabels ?? {}), ...attachmentLabels, ...judgeLabels }
+      if (incomplete) labels['scan'] = 'truncated'
       if (normalization.changed) {
         labels['normalized'] = 'true'
+        if (preserveFormatting) labels['format_preserved'] = 'true'
         if (normalization.zeroWidth > 0) labels['zero_width'] = 'removed'
         if (normalization.comments > 0) labels['html_comment'] = 'removed'
       }
@@ -731,6 +762,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       }
       const metrics = {
         chars: scanned.length,
+        ...(incomplete ? { scan_limit: scanLimit } : {}),
         ...(normalization.changed ? { removed_chars: text.length - scanned.length } : {}),
         ...attachmentMetrics,
         ...judgeMetrics,
@@ -740,7 +772,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
        * Enter the step, running Phase 2 downstream scans (`skill-invocation`,
        * `skill-catalog`, third-party `plugin`) plus user-text normalization.
        */
-      const enter = (): Promise<PreStepDecision> => finalizeEnter(normalization.changed)
+      const enter = (): Promise<PreStepDecision> => finalizeEnter(normalization.changed && !preserveFormatting)
 
       if (deny) {
         // Evidence first: an enforcement decision that cannot be recorded is not
@@ -769,6 +801,11 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         return enter()
       }
 
+      if (incomplete) {
+        runtime.audit('input_checked', { ...base, decision: 'warn', reason_code: 'input_scan_limit', metrics })
+        runtime.count('warn', sessionId)
+        return enter()
+      }
       runtime.audit('input_checked', { ...base, decision: 'allow', metrics })
       runtime.count('allow', sessionId)
       return enter()

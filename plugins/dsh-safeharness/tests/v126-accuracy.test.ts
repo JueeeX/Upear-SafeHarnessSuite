@@ -115,16 +115,21 @@ describe('Audit correlation callId & concurrent session isolation (2.4)', () => 
       config: {
         preset: 'balanced',
         approval: { mode: 'policy', allowOnce: ['db_query'] },
+        tools: { askTools: ['db_query'] },
       },
+      services: { approval: {} },
     })
     installApprovalHook(host.ctx as never, runtime)
+    installToolHooks(host.ctx as never, runtime)
 
-    const ask = (sessionId: string, callId: string) =>
-      host.emit(
-        'approval/request',
-        { toolName: 'db_query', callId, agent: { id: sessionId, session: { id: sessionId } } },
-        () => 'denied',
-      )
+    const ask = async (sessionId: string, callId: string) => {
+      const agent = { id: sessionId, session: { id: sessionId } }
+      const exec = { name: 'db_query', callId, agent, arguments: {} }
+      expect(await host.emit('tools/pre-execute', exec, () => ({ kind: 'allow' }))).toMatchObject({ kind: 'ask' })
+      const answer = await host.emit('approval/request', { toolName: exec.name, callId, agent }, () => 'rejected')
+      if (answer === 'allowed-once') expect(host.guards[0]!(exec)).toBeUndefined()
+      return answer
+    }
 
     const [s1First, s2First] = await Promise.all([ask('sess-A', 'c1'), ask('sess-B', 'c2')])
     expect(s1First).toBe('allowed-once')
@@ -132,8 +137,8 @@ describe('Audit correlation callId & concurrent session isolation (2.4)', () => 
 
     // Second call in each session must escalate to host (not cross-contaminate).
     const [s1Second, s2Second] = await Promise.all([ask('sess-A', 'c3'), ask('sess-B', 'c4')])
-    expect(s1Second).toBe('denied')
-    expect(s2Second).toBe('denied')
+    expect(s1Second).toBe('rejected')
+    expect(s2Second).toBe('rejected')
 
     await flushLedger(runtime)
     const rows = await readLedger(runtime)

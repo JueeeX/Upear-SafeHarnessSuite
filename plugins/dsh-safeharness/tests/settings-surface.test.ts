@@ -102,6 +102,7 @@ describe('settings schema', () => {
       'input.multimodalPolicy',
       'input.normalize',
       'output.bufferMaxChars',
+      'output.bufferOverflow',
       'output.bufferTimeoutMs',
       'output.judge.enabled',
       'output.judge.maxChars',

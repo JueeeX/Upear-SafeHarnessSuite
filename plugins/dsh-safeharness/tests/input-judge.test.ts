@@ -58,6 +58,19 @@ describe('parseInputVerdict', () => {
 })
 
 describe('agent/pre-step input judge', () => {
+  it.each([
+    ['always', true, 'reject'], ['always', false, 'enter'], ['flagged', true, 'enter'], ['off', true, 'enter'],
+  ] as const)('honors %s and strict=%s when the model service is absent', async (judge, judgeFailClosed, kind) => {
+    const { host, runtime } = createFakeHost({ config: { preset: 'balanced', input: { judge, judgeFailClosed } } })
+    installInputHook(host.ctx as never, runtime)
+    expect(await step(host as never, 'summarise the README')).toMatchObject({ kind })
+    if (kind === 'reject') {
+      expect((await records(runtime)).find(r => r.kind === 'input_denied')).toMatchObject({
+        reason_code: 'input_judge_unavailable', labels: { judge_status: 'unavailable' },
+      })
+    }
+  })
+
   it('denies when the judge reports an injection', async () => {
     const { host, runtime } = createFakeHost({
       config: { preset: 'balanced', input: { judge: 'always' } },

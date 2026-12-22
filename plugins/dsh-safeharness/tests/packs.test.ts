@@ -190,8 +190,10 @@ describe('portable packs', () => {
     expect(await host.emit('tools/pre-execute', exec, () => ({ kind: 'allow' }))).toMatchObject({ kind: 'ask' })
     expect(host.guards[0]!({ ...exec, name: 'db_write' })).toBeTruthy()
     const answer = vi.fn(async () => 'allowed-once')
-    await host.emit('approval/request', { agent: agent(), toolName: 'db', callId: 'test' }, answer)
+    expect(await host.emit('approval/request', { agent: agent(), toolName: 'db', callId: 'test' }, answer)).toBe('allowed-once')
     expect(answer).toHaveBeenCalledTimes(1)
+    expect(host.guards[0]!(exec)).toBeUndefined()
+    expect(host.guards[0]!(exec)).toBeTruthy()
     await flushLedger(runtime)
     expect((await readLedger(runtime)).find((r) => r.kind === 'approval_decided')).toMatchObject({
       call_id: 'test',

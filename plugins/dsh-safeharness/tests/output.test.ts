@@ -12,7 +12,7 @@
 import { describe, expect, it } from 'vitest'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { createFakeHost, readLedger, type FakeHost } from './helpers/fake-host.js'
-import { installLlmHook, MAX_OUTPUT_SCAN_CHARS } from '../src/hooks/llm.js'
+import { installLlmHook, MAX_OUTPUT_SCAN_CHARS, REDACT_TAIL_CHARS } from '../src/hooks/llm.js'
 import { OUTPUT_BLOCK_TEXT } from '../src/runtime.js'
 import type { Runtime } from '../src/runtime.js'
 import { JUDGE_REQUEST_MARK } from '../src/judge/client.js'
@@ -183,6 +183,14 @@ describe('llm/stream warn mode (T3.1)', () => {
     expect(reviewed?.detail_chars).toBe(contentDigest(CLEAN_TEXT).chars)
   })
 
+  it('does not mark an exactly in-budget answer as truncated', async () => {
+    const { host, runtime } = setup({ preset: 'balanced' })
+    const text = 'ok. '.repeat(MAX_OUTPUT_SCAN_CHARS / 4)
+    expect(textOf(await streamAnswer(host, text))).toBe(text)
+    const reviewed = await recordOf(runtime, 'output_reviewed')
+    expect(reviewed?.metrics).toMatchObject({ chars: MAX_OUTPUT_SCAN_CHARS, truncated: false })
+  })
+
   it('truncates the scanned text at the scan cap', async () => {
     const { host, runtime } = setup({ preset: 'balanced' })
     const huge = 'a'.repeat(MAX_OUTPUT_SCAN_CHARS + 5000)
@@ -194,6 +202,73 @@ describe('llm/stream warn mode (T3.1)', () => {
 })
 
 describe('llm/stream enforce-buffer (T3.2)', () => {
+  it('withholds partial content at the strict cap and closes the source without judging', async () => {
+    const { host, runtime, llm } = setupWithLlm({
+      preset: 'hardened',
+      output: { mode: 'enforce-buffer', bufferMaxChars: 12,
+        judge: { enabled: true, scope: 'always', provider: 'fake', model: 'judge-model' } },
+    })
+    let closed = false
+    const source = async function* (): AsyncIterable<StreamChunk> {
+      try {
+        yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 10 } }
+        yield { type: 'text-delta', index: 0, text: 'partial' }
+        yield { type: 'reasoning-delta', index: 1, text: 'private' }
+        throw new Error('provider must stop at limit')
+      } finally { closed = true }
+    }
+    const out = await collect(host.emitStream('llm/stream', { sessionId: 's-limit' }, source) as AsyncIterable<StreamChunk>)
+    expect(textOf(out)).toBe(OUTPUT_BLOCK_TEXT)
+    expect(out.filter(c => c.type === 'usage')).toHaveLength(1)
+    expect(JSON.stringify(out)).not.toContain('private')
+    expect(closed).toBe(true)
+    expect(llm.calls()).toBe(0)
+    expect(await recordOf(runtime, 'output_reviewed')).toMatchObject({
+      decision: 'deny', reason_code: 'output_buffer_limit',
+      labels: { buffer: 'max_chars', buffer_action: 'deny' },
+      metrics: { chars: 7, buffer_chars: 14, usage_input: 50, usage_output: 10 },
+    })
+  })
+
+  it('bounds a stalled provider, emits only a refusal and does not wait for iterator cleanup', async () => {
+    const { host, runtime } = setup({
+      preset: 'balanced', output: { mode: 'enforce-buffer', bufferTimeoutMs: 25, bufferOverflow: 'deny' },
+    })
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const source = async function* (): AsyncIterable<StreamChunk> {
+      yield { type: 'text-delta', index: 0, text: 'unreviewed' }
+      await gate
+    }
+    try {
+      const out = await collect(host.emitStream('llm/stream', {}, source) as AsyncIterable<StreamChunk>)
+      expect(textOf(out)).toBe(OUTPUT_BLOCK_TEXT)
+      expect(await recordOf(runtime, 'output_reviewed')).toMatchObject({
+        decision: 'deny', labels: { buffer: 'timeout', buffer_action: 'deny' },
+      })
+    } finally { release() }
+  }, 2_000)
+
+  it('counts tool arguments in the buffer without logging them', async () => {
+    const { host, runtime } = setup({ preset: 'hardened', output: { mode: 'enforce-buffer', bufferMaxChars: 12 } })
+    const source = async function* (): AsyncIterable<StreamChunk> {
+      yield { type: 'tool-call-delta', id: 'test', index: 0, argumentsDelta: 'synthetic_arguments' } as StreamChunk
+    }
+    const out = await collect(host.emitStream('llm/stream', {}, source) as AsyncIterable<StreamChunk>)
+    expect(textOf(out)).toBe(OUTPUT_BLOCK_TEXT)
+    expect(JSON.stringify([out, await recordOf(runtime, 'output_reviewed')])).not.toContain('synthetic_arguments')
+  })
+
+  it('lets a clean reply exactly at the cap through and makes any downgrade explicit', async () => {
+    const { host, runtime } = setup({ preset: 'balanced', output: { mode: 'enforce-buffer', bufferMaxChars: 5 } })
+    expect(textOf(await streamAnswer(host, '12345'))).toBe('12345')
+    expect((await recordOf(runtime, 'output_reviewed'))?.decision).toBe('allow')
+    expect(textOf(await streamAnswer(host, '123456'))).toBe('123456')
+    expect(await recordOf(runtime, 'output_reviewed')).toMatchObject({
+      decision: 'warn', reason_code: 'output_buffer_limit', labels: { buffer_action: 'warn' },
+    })
+  })
+
   it('holds every chunk until the answer finished, then replays them in order', async () => {
     const { host, runtime } = setup({ preset: 'hardened', output: { mode: 'enforce-buffer' } })
     let sourceFinished = false
@@ -239,7 +314,7 @@ describe('llm/stream enforce-buffer (T3.2)', () => {
   })
 
   it('degrades to pass-through when the buffer character cap is exceeded', async () => {
-    const { host, runtime } = setup({ preset: 'hardened', output: { mode: 'enforce-buffer', bufferMaxChars: 5 } })
+    const { host, runtime } = setup({ preset: 'hardened', output: { mode: 'enforce-buffer', bufferOverflow: 'warn', bufferMaxChars: 5 } })
     const out = await streamAnswer(host, HITTING_TEXT)
     // The answer was already handed over, so it cannot be replaced any more.
     expect(textOf(out)).toBe(HITTING_TEXT)
@@ -251,7 +326,7 @@ describe('llm/stream enforce-buffer (T3.2)', () => {
   it('degrades on total characters even after the scan buffer stops growing', async () => {
     const { host, runtime } = setup({
       preset: 'hardened',
-      output: { mode: 'enforce-buffer', bufferMaxChars: MAX_BUFFERED_OUTPUT_CHARS },
+      output: { mode: 'enforce-buffer', bufferOverflow: 'warn', bufferMaxChars: MAX_BUFFERED_OUTPUT_CHARS },
     })
     const source = async function* (): AsyncIterable<StreamChunk> {
       for (let index = 0; index < 6; index += 1) {
@@ -269,15 +344,15 @@ describe('llm/stream enforce-buffer (T3.2)', () => {
     expect((reviewed?.labels as Record<string, unknown>).buffer).toBe('max_chars')
   })
 
-  it('passes later chunks straight through once a bound is hit', async () => {
+  it('streams later chunks with the normal redaction window once a bound is hit', async () => {
     // Regression: `degraded` used to stop the *check* but not the buffering, so
     // every later chunk still waited for the stream to finish (and `held` grew).
-    const { host } = setup({ preset: 'hardened', output: { mode: 'enforce-buffer', bufferMaxChars: 5 } })
+    const { host } = setup({ preset: 'hardened', output: { mode: 'enforce-buffer', bufferOverflow: 'warn', bufferMaxChars: 5 } })
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
     const source = async function* (): AsyncIterable<StreamChunk> {
-      yield { type: 'text-delta', index: 0, text: 'first-chunk' }
-      yield { type: 'text-delta', index: 0, text: 'second-chunk' }
+      yield { type: 'text-delta', index: 0, text: 'first ' + 'a '.repeat(REDACT_TAIL_CHARS) }
+      yield { type: 'text-delta', index: 0, text: 'second ' + 'b '.repeat(REDACT_TAIL_CHARS) }
       await gate
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
@@ -300,7 +375,7 @@ describe('llm/stream enforce-buffer (T3.2)', () => {
   })
 
   it('degrades to pass-through when the buffer deadline expires', async () => {
-    const { host, runtime } = setup({ preset: 'hardened', output: { mode: 'enforce-buffer', bufferTimeoutMs: 1 } })
+    const { host, runtime } = setup({ preset: 'hardened', output: { mode: 'enforce-buffer', bufferOverflow: 'warn', bufferTimeoutMs: 1 } })
     const source = async function* (): AsyncIterable<StreamChunk> {
       yield { type: 'text-delta', index: 0, text: 'slow ' }
       await new Promise((resolve) => setTimeout(resolve, 10))
@@ -445,6 +520,23 @@ describe('llm/stream semantic judge (T3.1)', () => {
     const reviewed = await recordOf(runtime, 'output_reviewed')
     expect(reviewed?.decision).toBe('allow')
     expect((reviewed?.labels as Record<string, unknown>).judge_status).toBe('skipped_empty')
+  })
+
+  it('reviews concurrent independent answers even while another judge is active', async () => {
+    const { host, runtime, llm } = setupWithLlm(judged('hardened', { scope: 'always' }))
+    llm.set(request => answer(JSON.stringify({
+      verdict: JSON.stringify(request.messages).includes('SECOND_ANSWER') ? 'block' : 'allow',
+    })))
+    const [one, two] = await Promise.all([
+      streamAnswer(host, CLEAN_TEXT, { sessionId: 'one' }),
+      streamAnswer(host, 'SECOND_ANSWER', { sessionId: 'two' }),
+    ])
+    expect(llm.calls()).toBe(2)
+    expect(textOf(one)).toBe(CLEAN_TEXT)
+    expect(textOf(two)).toBe(OUTPUT_BLOCK_TEXT)
+    const reviewed = await recordsOf(runtime, 'output_reviewed')
+    expect(reviewed).toHaveLength(2)
+    for (const row of reviewed) expect(row.labels).toMatchObject({ judge_status: 'ok' })
   })
 
   it('never reviews or re-judges its own request (recursion guard)', async () => {

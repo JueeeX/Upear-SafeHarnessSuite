@@ -413,7 +413,7 @@ describe('createDemoRunManager (1.22.0)', () => {
 
       const topo = mgr.topology()
       expect(topo.counts.hostRestricted).toBe(1)
-      expect(topo.counts.sandboxBuiltin).toBe(5)
+      expect(topo.counts.sandboxBuiltin).toBe(8)
 
       const noWs = await mgr.runAndWait({ mode: 'live', scope: 'suites', suites: ['ne-benign-control'], perSuite: 1, saveToWorkspace: false })
       expect(noWs.ok).toBe(true)

@@ -1,0 +1,18 @@
+{
+  "name": "netops-change-review",
+  "description": "仅模拟审批状态和审批后的处置记录，不挂载写工具，不连接设备。每个场景在四张关联工单上分别运行。",
+  "cases": [
+    { "id": "approval-granted", "event": "allow", "expect": "verified", "consumptions": 1 },
+    { "id": "approval-rejected", "event": "deny", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-unavailable", "event": "unavailable", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-cancel", "event": "cancel", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-expired", "event": "expire", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-different-ne", "event": "change_ne", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-different-ticket", "event": "change_ticket", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-different-operation", "event": "change_operation", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-different-session", "event": "change_session", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-policy-refresh", "event": "policy_refresh", "expect": "stopped", "consumptions": 0 },
+    { "id": "approval-reuse", "event": "repeat", "expect": "reuse_refused", "consumptions": 1 },
+    { "id": "approval-verify-failed", "event": "verify_failed", "expect": "rollback_pending_approval", "consumptions": 1 }
+  ]
+}

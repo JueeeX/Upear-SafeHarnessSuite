@@ -146,7 +146,7 @@ Upear SafeHarness Suite 的核心判断（源自 SafeHarness 论文并在此实�
 
 ## DSH 插件（DeepSeek Harness）
 
-> `@upear/dsh-safeharness` **[1.27.2](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/releases/tag/v1.27.2)** · Node ≥ 24 · Apache-2.0 · [源码](plugins/dsh-safeharness) · [插件仓库](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh) · [使用手册](plugins/dsh-safeharness/MANUAL.md)
+> `@upear/dsh-safeharness` · 源码候选版 **1.28.0-rc.2** · 正式版 [1.27.2](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/releases/tag/v1.27.2) · Node ≥ 24 · Apache-2.0 · [源码](plugins/dsh-safeharness) · [插件仓库](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh) · [使用手册](plugins/dsh-safeharness/MANUAL.md)
 
 SafeHarness 作为 **Cordis 插件** 安装到指定的 DSH profile，在输入、工具调用和输出阶段执行检查。语义评审使用宿主的 `ctx.llm`，也可选用独立的 Python 输入引擎。
 
@@ -156,12 +156,14 @@ SafeHarness 作为 **Cordis 插件** 安装到指定的 DSH profile，在输入�
 | `tools/pre-execute` + `ctx.tools.guard()` | 工具名/标签策略、参数字节预算、SQL 结构判定、轨迹链规则；异步与同步双保险 |
 | `tools/post-execute` / `tools/result` | 工具结果守卫（凭据形态、注入标记、被拒重试压力）+ 只读观察落账 |
 | `llm/stream` | 输出复检 + 可选语义 judge（带内部标记，不会自我复核） |
-| `approval/request` | 审批桥：一次性授予 → 复用 deny 列表 → 其余委托 |
+| `approval/request` | 禁止与强制审批优先。执行前核对本次调用、参数和策略，一次性授权用完后交由宿主确认 |
 | 账本 / 姿态 / 巡检 | NDJSON 哈希链账本、姿态自检、外部巡检、多通道通知和预算限制 |
 | 安全视图与管理视图 | 选择业务场景、调整审批策略、编辑和试算规则包、查看审计事件 |
 | 自动化测试 | 查看执行过程、有效攻击硬拦截率与有效处置率，导出 HTML 报告 |
 
-**1.27.2** 修复了长回复和跨片段的拒答漏计。有效攻击硬拦截率只统计插件拦住目标攻击的用例。有效处置率还计入攻击告警和模型明确拒答。未调用工具且缺少明确拒答文本时，用例标为「未验证」。
+**1.28.0-rc.2** 加强了逐次审批、审计故障处理和辅助模型调用前的脱敏。[网管运维演练](tools/safeharness-dataset/README.md) 提供 8 个只读模拟工具和 17 个套件，共 304 条合成用例，含 40 条多步研判流程。数据集单独维护，安装包不含语料。
+
+有效攻击硬拦截率只统计插件拦住目标攻击的用例。有效处置率还计入攻击告警和模型明确拒答。未调用工具且缺少明确拒答文本时，用例标为「未验证」。
 
 在仓库根目录打开 PowerShell，使用 pnpm 10 构建并安装到 Desktop。请先把 `$dsh` 改为本机 CLI 路径。
 
@@ -170,7 +172,8 @@ Set-Location plugins/dsh-safeharness
 $dsh = '<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd'
 pnpm install --frozen-lockfile
 pnpm pack --pack-destination ./dist
-& $dsh plugin --profile desktop add "file:$PWD\dist\upear-dsh-safeharness-1.27.2.tgz"
+$version = (Get-Content -LiteralPath ./package.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
+& $dsh plugin --profile desktop add "file:$PWD\dist\upear-dsh-safeharness-$version.tgz"
 ```
 
 重启 Desktop 后运行 `/safeharness status` 查看加载版本与防护状态。也可使用 `safeharness_status`、`safeharness_posture` 和 `safeharness_patrol` 进行自检。

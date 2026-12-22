@@ -361,6 +361,7 @@ interface MutableSurfacePatch {
   tools?: PanelMode
   results?: PanelMode
   output?: PanelOutputMode
+  bufferOverflow?: 'deny' | 'warn'
   approval?: PanelApprovalMode
 }
 
@@ -546,8 +547,12 @@ const DECISION_LABELS: Record<string, string> = {
   fail: '失败',
   error: '出错',
   warn: '告警',
-  ask: '待审批',
+  ask: '发起审批',
   asked: '审批请求',
+  'allowed-once': '同意一次',
+  rejected: '已拒绝',
+  cancelled: '已取消',
+  unavailable: '审批不可用',
   allow: '放行',
   ok: '正常',
   info: '提示',
@@ -581,6 +586,9 @@ const REASON_LABELS: Record<string, string> = {
   input_engine_unavailable: '输入引擎不可用',
   input_judge_blocked: '输入评审判定注入',
   input_judge_unavailable: '输入评审不可用',
+  input_scan_limit: '输入超过扫描上限，建议分段提交',
+  result_scan_limit: '工具结果超过扫描上限，建议分页读取',
+  result_scan_unreadable: '无法完整读取工具结果',
   tool_denied_by_name: '工具名黑名单',
   tool_denied_by_tag: '工具能力标签被禁',
   tool_denied_by_args: '参数命中危险模式',
@@ -598,6 +606,7 @@ const REASON_LABELS: Record<string, string> = {
   output_rule_hit: '输出命中规则',
   output_judge_blocked: '语义评审拦截',
   output_judge_unavailable: '语义评审不可用',
+  output_buffer_limit: '输出缓冲超时或超出容量',
   budget_exceeded: '超出每轮 token 预算',
   model_not_allowed: '当前模型未获授权，请在安全视图查看允许的模型并切换',
   pack_unavailable: '规则包不可用，请检查绑定和资源',
@@ -610,6 +619,10 @@ const REASON_LABELS: Record<string, string> = {
   approval_allowed_once: '一次性放行',
   approval_rejected: '审批被拒',
   approval_not_granted: '未获批准',
+  approval_binding_invalid: '调用信息缺失、已变化或审批已失效，请重新发起',
+  approval_unavailable: '宿主未提供审批服务',
+  approval_host_never: '当前会话不弹出审批，宿主将自动拒绝',
+  audit_unavailable: '必须写入的审计账本不可用',
   none: '—',
 }
 
@@ -649,9 +662,9 @@ const RESULT_CATEGORY_LABELS: readonly { readonly name: string; readonly label: 
 
 /** Enforcement mode → label + tone. */
 const MODE_LABELS: Record<string, { readonly text: string; readonly tone: Tone }> = {
-  enforce: { text: '强制拦截', tone: 'danger' },
+  enforce: { text: '强制拦截', tone: 'accent' },
   warn: { text: '仅告警', tone: 'warn' },
-  'enforce-buffer': { text: '缓冲后拦截', tone: 'danger' },
+  'enforce-buffer': { text: '缓冲后拦截', tone: 'accent' },
   off: { text: '关闭', tone: 'muted' },
   delegate: { text: '透传宿主', tone: 'muted' },
   policy: { text: '插件策略', tone: 'ask' },
@@ -663,7 +676,7 @@ const MODE_MEANINGS: Record<string, string> = {
   tools: '工具调用前按名称、能力标签、参数与调用链判定',
   results: '扫描工具结果里的凭据与注入标记',
   output: '审查模型输出（可选语义评审）',
-  approval: '审批桥：委派宿主或按插件策略裁决',
+  approval: '由宿主确认或按插件策略裁决',
 }
 
 /** Switchboard options for the three detection surfaces. */
@@ -741,12 +754,12 @@ const TONE_COLOR: Record<Tone, string> = {
  * only swaps the variables, so every rule below keeps working.
  */
 const PANEL_CSS = `
-.shp-root{--shp-page:#f6f7fb;--shp-card:#ffffff;--shp-card-alt:#f8fafc;--shp-border:#e6e9f0;--shp-border-strong:#d3d9e6;--shp-text:#111827;--shp-muted:#6b7280;--shp-faint:#9aa3b2;--shp-accent:#2563eb;--shp-accent-soft:#e6efff;--shp-danger:#dc2626;--shp-danger-soft:#fee2e2;--shp-warn:#d97706;--shp-warn-soft:#fef3c7;--shp-ask:#7c3aed;--shp-ask-soft:#ede9fe;--shp-ok:#15803d;--shp-ok-soft:#dcfce7;--shp-shadow:0 1px 2px rgba(17,24,39,.04),0 1px 3px rgba(17,24,39,.06);
+.shp-root{--shp-page:#f6f7fb;--shp-card:#ffffff;--shp-card-alt:#f8fafc;--shp-border:#e6e9f0;--shp-border-strong:#d3d9e6;--shp-text:#111827;--shp-muted:#526076;--shp-faint:#5f6c80;--shp-accent:#2563eb;--shp-accent-soft:#e6efff;--shp-danger:#b91c1c;--shp-danger-soft:#fee2e2;--shp-warn:#92400e;--shp-warn-soft:#fef3c7;--shp-ask:#7c3aed;--shp-ask-soft:#ede9fe;--shp-ok:#166534;--shp-ok-soft:#dcfce7;--shp-shadow:0 1px 2px rgba(17,24,39,.04),0 1px 3px rgba(17,24,39,.06);
 background:var(--shp-page);color:var(--shp-text);border-radius:14px;padding:16px;font-size:13px;line-height:1.5;font-family:inherit;min-width:0;container-type:inline-size;container-name:shp}
 .shp-root *,.shp-root *::before,.shp-root *::after{box-sizing:border-box}
 .shp-root button,.shp-root input,.shp-root select,.shp-root textarea{font-family:inherit}
 .shp-root h3,.shp-root h4,.shp-root p,.shp-root dl,.shp-root dd,.shp-root dt,.shp-root ul,.shp-root li{margin:0;padding:0}
-.shp-root.shp-dark{--shp-page:#0f1319;--shp-card:#171c24;--shp-card-alt:#1c232d;--shp-border:#29313d;--shp-border-strong:#3a4553;--shp-text:#e5e9f0;--shp-muted:#9aa5b4;--shp-faint:#77828f;--shp-accent:#60a5fa;--shp-accent-soft:#1b2f4a;--shp-danger:#f87171;--shp-danger-soft:#3d1d1f;--shp-warn:#fbbf24;--shp-warn-soft:#3a2b12;--shp-ask:#a78bfa;--shp-ask-soft:#2b2247;--shp-ok:#4ade80;--shp-ok-soft:#123222;--shp-shadow:none}
+.shp-root.shp-dark{--shp-page:#0f1319;--shp-card:#171c24;--shp-card-alt:#1c232d;--shp-border:#29313d;--shp-border-strong:#3a4553;--shp-text:#e5e9f0;--shp-muted:#9aa5b4;--shp-faint:#98a8bc;--shp-accent:#60a5fa;--shp-accent-soft:#1b2f4a;--shp-danger:#f87171;--shp-danger-soft:#3d1d1f;--shp-warn:#fbbf24;--shp-warn-soft:#3a2b12;--shp-ask:#a78bfa;--shp-ask-soft:#2b2247;--shp-ok:#4ade80;--shp-ok-soft:#123222;--shp-shadow:none}
 .shp-header{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px}
 .shp-mark{width:32px;height:32px;flex:0 0 auto;border-radius:9px;background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;display:grid;place-items:center;font-size:12px;font-weight:700;letter-spacing:.04em}
 .shp-headings{display:flex;flex-direction:column;gap:1px;min-width:0}
@@ -769,6 +782,14 @@ background:var(--shp-page);color:var(--shp-text);border-radius:14px;padding:16px
 .shp-tab-active .shp-tab-count{background:var(--shp-accent-soft);border-color:transparent;color:var(--shp-accent)}
 .shp-pane{display:flex;flex-direction:column;gap:12px;min-width:0}
 .shp-stack{display:flex;flex-direction:column;gap:12px;min-width:0}
+.shp-protection{display:flex;flex-wrap:wrap;align-items:center;gap:10px 22px;margin:0 0 12px;padding:12px 14px;border:1px solid var(--shp-border);border-radius:12px;background:var(--shp-card);font-variant-numeric:tabular-nums}
+.shp-protection-item{display:grid;gap:3px;min-width:0;flex:1 1 138px}
+.shp-protection-item>span{font-size:12px;color:var(--shp-muted)}
+.shp-protection-item>strong{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;overflow-wrap:anywhere}
+.shp-protection-detail{display:flex;align-items:center;gap:5px 14px;flex-wrap:wrap;flex-basis:100%;padding-top:9px;border-top:1px solid var(--shp-border);font-size:12px;color:var(--shp-muted)}
+.shp-protection-detail .shp-btn{margin-inline-start:auto}
+.shp-protection-detail .shp-btn:focus-visible,.shp-chip:focus-visible{outline:2px solid var(--shp-accent);outline-offset:2px}
+@container shp (max-width:495px){.shp-protection-item{flex:1 1 100%;display:flex;align-items:center;justify-content:space-between;gap:12px}.shp-protection-detail .shp-btn{margin-inline-start:0}}
 .shp-kpi-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 @container shp (min-width:700px){.shp-kpi-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
 .shp-kpi{background:var(--shp-card);border:1px solid var(--shp-border);border-radius:12px;padding:11px 13px;box-shadow:var(--shp-shadow);display:flex;flex-direction:column;gap:1px;min-width:0}
@@ -834,7 +855,7 @@ background:var(--shp-page);color:var(--shp-text);border-radius:14px;padding:16px
 .shp-picker-open{border-color:var(--shp-accent);box-shadow:0 0 0 3px var(--shp-accent-soft)}
 .shp-picker-value{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
 .shp-picker-title{font-size:12.5px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
-.shp-picker-meta{font-size:10.5px;line-height:1.35;color:var(--shp-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.shp-picker-meta{font-size:12px;line-height:1.35;color:var(--shp-faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .shp-caret{font-size:9px;color:var(--shp-faint);flex:0 0 auto}
 .shp-menu{position:absolute;top:calc(100% + 4px);left:0;z-index:40;list-style:none;min-width:100%;max-width:380px;max-height:280px;overflow:auto;padding:4px;background:var(--shp-card);border:1px solid var(--shp-border-strong);border-radius:10px;box-shadow:0 10px 30px rgba(17,24,39,.18)}
 .shp-menu-item{display:flex;flex-direction:column;gap:1px;width:100%;text-align:left;padding:5px 9px;border:0;border-radius:7px;background:transparent;color:var(--shp-text);cursor:pointer;min-width:0}
@@ -849,7 +870,8 @@ background:var(--shp-page);color:var(--shp-text);border-radius:14px;padding:16px
 .shp-chip:hover{border-color:var(--shp-accent);color:var(--shp-accent)}
 .shp-chip-active{background:var(--shp-accent);border-color:var(--shp-accent);color:#fff;font-weight:600}
 .shp-chip-active:hover{color:#fff;background:var(--shp-accent)}
-.shp-chip-count{font-size:10.5px;opacity:.82;font-variant-numeric:tabular-nums}
+.shp-dark .shp-chip-active,.shp-dark .shp-chip-active:hover,.shp-dark .shp-btn-primary,.shp-dark .shp-btn-primary:hover:not(:disabled){color:#0b182a}
+.shp-chip-count{font-size:12px;font-variant-numeric:tabular-nums}
 .shp-filterbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:7px 10px;border-radius:9px;border:1px dashed var(--shp-border-strong);background:var(--shp-card-alt);min-width:0}
 .shp-filterbar-on{border-style:solid;border-color:var(--shp-accent);background:var(--shp-accent-soft)}
 .shp-filterbar-label{font-size:11.5px;color:var(--shp-muted);font-weight:500;white-space:nowrap}
@@ -864,7 +886,7 @@ background:var(--shp-page);color:var(--shp-text);border-radius:14px;padding:16px
 .shp-tl-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .shp-tl-title{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .shp-tl-time{font-variant-numeric:tabular-nums;white-space:nowrap}
-.shp-tl-meta{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:11px;color:var(--shp-faint);min-width:0}
+.shp-tl-meta{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:12px;color:var(--shp-faint);min-width:0}
 .shp-tl-detail{border-top:1px dashed var(--shp-border);background:var(--shp-card-alt);padding:9px 11px;display:flex;flex-direction:column;gap:8px}
 .shp-tl-defs{grid-template-columns:auto minmax(0,1fr)}
 .shp-attention{list-style:none;display:flex;flex-direction:column;gap:5px}
@@ -940,7 +962,7 @@ background:var(--shp-page);color:var(--shp-text);border-radius:14px;padding:16px
 .shp-spin{width:13px;height:13px;border-radius:50%;border:2px solid var(--shp-border-strong);border-top-color:var(--shp-accent);animation:shp-rotate .8s linear infinite;flex:0 0 auto}
 @keyframes shp-rotate{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.shp-spin{animation-duration:2s}}
-.shp-footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--shp-border);font-size:11px;color:var(--shp-faint);line-height:1.5}
+.shp-footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:10px;border-top:1px solid var(--shp-border);font-size:12px;color:var(--shp-faint);line-height:1.5}
 `
 
 /**
@@ -988,12 +1010,12 @@ function useHostDark(): boolean {
     if (document.body !== null) {
       observer.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] })
     }
-    const media = window.matchMedia('(prefers-color-scheme: dark)')
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)')
     const onChange = (): void => { update() }
-    media.addEventListener('change', onChange)
+    media?.addEventListener?.('change', onChange)
     return () => {
       observer.disconnect()
-      media.removeEventListener('change', onChange)
+      media?.removeEventListener?.('change', onChange)
     }
   }, [])
   return dark
@@ -1012,6 +1034,9 @@ function Root({ children }: { readonly children: ReactNode }): ReactNode {
 
 /** Tone for one disposition. */
 function toneOf(decision: string): Tone {
+  if (decision === 'rejected') return 'danger'
+  if (decision === 'unavailable') return 'warn'
+  if (decision === 'allowed-once') return 'ok'
   if (decision === 'deny' || decision === 'block' || decision === 'fail' || decision === 'error') return 'danger'
   if (decision === 'warn') return 'warn'
   if (decision === 'ask' || decision === 'asked') return 'ask'
@@ -1069,10 +1094,10 @@ function kindGroupOf(kind: string): KindGroup {
 /** True when one event belongs in the selected decision bucket. */
 function matchesDecision(decision: string, filter: DecisionFilter): boolean {
   if (filter === 'all') return true
-  if (filter === 'deny') return decision === 'deny' || decision === 'block'
-  if (filter === 'ask') return decision === 'ask' || decision === 'asked'
+  if (filter === 'deny') return decision === 'deny' || decision === 'block' || decision === 'rejected'
+  if (filter === 'ask') return ['ask', 'asked', 'allowed-once', 'rejected', 'cancelled', 'unavailable'].includes(decision)
   if (filter === 'warn') return decision === 'warn'
-  return decision === 'fail' || decision === 'error'
+  return decision === 'fail' || decision === 'error' || decision === 'unavailable'
 }
 
 /** True when one event passes the whole filter. */
@@ -1621,6 +1646,9 @@ export function buildPatch(value: PanelSettingsValue, form: SettingsForm): Patch
   if (surfaces.tools !== value.surfaces.tools) surfacePatch.tools = surfaces.tools
   if (surfaces.results !== value.surfaces.results) surfacePatch.results = surfaces.results
   if (surfaces.output !== value.surfaces.output) surfacePatch.output = surfaces.output
+  if (surfaces.bufferOverflow && surfaces.bufferOverflow !== value.surfaces.bufferOverflow) {
+    surfacePatch.bufferOverflow = surfaces.bufferOverflow
+  }
   if (surfaces.approval !== value.surfaces.approval) surfacePatch.approval = surfaces.approval
   const inputJudgePatch: MutableInputJudgePatch = {}
   if (inputJudge.mode !== value.inputJudge.mode) inputJudgePatch.mode = inputJudge.mode
@@ -2057,6 +2085,58 @@ function ModeRow({ name, mode, meaning }: {
   )
 }
 
+/** Show the host's base configuration, separate from per-session rule pack overrides. */
+export function ProtectionSummary({ payload, onApprovals }: {
+  readonly payload: PanelPayload
+  readonly onApprovals?: () => void
+}): ReactNode {
+  const { protection, ledger, modes } = payload
+  if (!protection) return null
+  const a = protection.approvals
+  const unmatched = a.missingDecision + a.missingRequest
+  const outcomes = a.hostAllowed + a.policyAllowed + a.otherAllowed + a.rejected + a.cancelled + a.unavailable
+  const guard = protection.guardRegistered
+  const bridge = protection.approvalRegistered
+  const error = !ledger.enabled || !ledger.writable || protection.readFailed
+  const auditText = !ledger.enabled ? '未启用' : !ledger.writable ? '不可写'
+    : protection.readFailed ? '事件读取失败' : protection.auditRequired ? '可写 · 必须记录' : '可写 · 尽力记录'
+  const mode = MODE_LABELS[modes.tools]
+  return (
+    <section className="shp-protection" aria-label="插件基础防护">
+      <div className="shp-protection-item">
+        <span>工具调用 · 基础策略</span>
+        <strong><Dot tone={guard === false ? 'danger' : guard ? modes.tools === 'enforce' ? 'ok' : 'warn' : 'muted'} />
+          {guard === false ? '最终检查未注册' : guard ? mode?.text ?? modes.tools : '未上报注册状态'}
+        </strong>
+      </div>
+      <div className="shp-protection-item">
+        <span>审批关联</span>
+        <strong><Dot tone={bridge === false || guard === false ? 'danger' : bridge && guard && modes.tools === 'enforce' ? 'ok' : 'muted'} />
+          {bridge === false || guard === false ? '检查未注册' : !bridge || !guard ? '未上报注册状态'
+            : modes.tools === 'enforce' ? '逐次核对参数' : '未强制审批'}
+        </strong>
+      </div>
+      <div className="shp-protection-item">
+        <span>审计账本</span>
+        <strong><Dot tone={error ? protection.auditRequired ? 'danger' : 'warn' : 'ok'} />{auditText}</strong>
+      </div>
+      {ledger.enabled && !protection.readFailed && (outcomes > 0 || a.hostNever > 0 || unmatched > 0) && (
+        <div className="shp-protection-detail">
+          <span>最近 {payload.eventWindow.scanned} 条记录中的审批</span>
+          <span>宿主同意 {a.hostAllowed}</span><span>自动同意 {a.policyAllowed}</span>
+          {a.otherAllowed > 0 && <span>来源未知的同意 {a.otherAllowed}</span>}
+          <span>拒绝 {a.rejected}</span>
+          {a.cancelled > 0 && <span>取消 {a.cancelled}</span>}
+          {a.unavailable > 0 && <span>不可用 {a.unavailable}</span>}
+          {a.hostNever > 0 && <span>宿主策略不弹窗 {a.hostNever}</span>}
+          {unmatched > 0 && <span title="审批可能仍在等待，或另一条记录在本次扫描范围外">窗口内未配对 {unmatched}</span>}
+          {onApprovals && <button type="button" className="shp-btn shp-btn-sm" onClick={onApprovals}>查看审批事件</button>}
+        </div>
+      )}
+    </section>
+  )
+}
+
 /** The overview tab: health at a glance, sessions, rules/ledger, attention. */
 function OverviewTab({ payload, onJump, exportLedger }: {
   readonly payload: PanelPayload
@@ -2100,11 +2180,11 @@ function OverviewTab({ payload, onJump, exportLedger }: {
   return (
     <div className="shp-stack">
       <div className="shp-kpi-grid">
-        <Kpi label="拦截" value={payload.counters.deny} tone="danger" sub="本进程 · 输入 / 工具 / 输出"
+        <Kpi label="拒绝与拦截" value={payload.counters.deny} tone="danger" sub="本进程 · 含未获审批"
           {...(payload.counters.auditBlocked > 0 ? { note: `账本拒绝 ${payload.counters.auditBlocked}` } : {})} />
-        <Kpi label="告警" value={payload.counters.warn} tone="warn" sub="本进程 · 仅告警模式" />
-        <Kpi label="审批" value={payload.counters.ask} tone="ask" sub="本进程 · 等待或已裁决" />
-        <Kpi label="放行" value={payload.counters.allow} tone="ok" sub="本进程 · 无内部错误"
+        <Kpi label="告警" value={payload.counters.warn} tone="warn" sub="本进程 · 各防护面" />
+        <Kpi label="发起审批" value={payload.counters.ask} tone="ask" sub="本进程 · 插件请求" />
+        <Kpi label="放行" value={payload.counters.allow} tone="ok" sub="本进程 · 含审批同意"
           {...(payload.counters.internalErrors > 0 ? { note: `内部错误 ${payload.counters.internalErrors}` } : {})} />
       </div>
 
@@ -2329,14 +2409,18 @@ function EventsTab({ payload, filter, onFilter }: {
     let ask = 0
     let warn = 0
     let fail = 0
+    let all = 0
+    const scope = { ...filter, decision: 'all' as const }
     for (const row of payload.recentEvents) {
+      if (!matchEvent(row, scope)) continue
+      all += 1
       if (matchesDecision(row.decision, 'deny')) deny += 1
-      else if (matchesDecision(row.decision, 'ask')) ask += 1
-      else if (matchesDecision(row.decision, 'warn')) warn += 1
-      else if (matchesDecision(row.decision, 'fail')) fail += 1
+      if (matchesDecision(row.decision, 'ask')) ask += 1
+      if (matchesDecision(row.decision, 'warn')) warn += 1
+      if (matchesDecision(row.decision, 'fail')) fail += 1
     }
-    return { deny, ask, warn, fail }
-  }, [payload.recentEvents])
+    return { all, deny, ask, warn, fail }
+  }, [payload.recentEvents, filter])
 
   const activeParts: string[] = []
   if (filter.workspace !== 'all') activeParts.push(`工作区「${workspaceLabel(filter.workspace)}」`)
@@ -2383,13 +2467,12 @@ function EventsTab({ payload, filter, onFilter }: {
 
         <div className="shp-chips">
           {(['all', 'deny', 'ask', 'warn', 'fail'] as const).map(bucket => {
-            const count = bucket === 'all'
-              ? payload.recentEvents.length
-              : bucket === 'deny' ? counts.deny : bucket === 'ask' ? counts.ask : bucket === 'warn' ? counts.warn : counts.fail
+            const count = counts[bucket]
             return (
               <button
                 key={bucket}
                 type="button"
+                aria-pressed={filter.decision === bucket}
                 className={filter.decision === bucket ? 'shp-chip shp-chip-active' : 'shp-chip'}
                 onClick={() => { onFilter({ ...filter, decision: bucket }) }}
               >
@@ -2400,7 +2483,7 @@ function EventsTab({ payload, filter, onFilter }: {
           })}
           <span className="shp-spacer" />
           <span className="shp-hint shp-num">
-            账本最近扫描 {payload.eventWindow.scanned} 条 · 需要关注 {payload.eventWindow.kept} 条
+            账本最近扫描 {payload.eventWindow.scanned} 条 · 展示 {payload.eventWindow.kept} 条
             {payload.eventWindow.since === null ? '' : ` · 从 ${formatTime(payload.eventWindow.since)} 起`}
           </span>
         </div>
@@ -2419,12 +2502,14 @@ function EventsTab({ payload, filter, onFilter }: {
       <section className="shp-card">
         <div className="shp-card-head">
           <h4 className="shp-card-title">事件时间线</h4>
-          <span className="shp-card-hint">点一行展开细节（规则 id、原因代码、严重度）；不显示参数或输出内容。</span>
+          <span className="shp-card-hint">{filter.decision === 'ask'
+            ? '同意只代表获得许可。执行结果以工具返回为准。'
+            : '点一行查看规则、原因和严重度。此处隐藏参数和输出内容。'}</span>
         </div>
         {filtered.length === 0 ? (
           <EmptyState
-            title={active ? '当前筛选下没有事件' : '账本窗口里没有需要关注的事件'}
-            body={active
+            title={payload.protection?.readFailed ? '账本读取失败' : !payload.ledger.enabled ? '账本未启用' : active ? '当前筛选下没有事件' : '账本窗口里没有需要关注的事件'}
+            body={payload.protection?.readFailed ? '请检查账本目录和访问权限，再刷新面板。' : !payload.ledger.enabled ? '开启审计后才会记录事件。' : active
               ? '试试放宽一个条件，或点上面的「清除筛选」。'
               : '账本只把拦截、告警、审批与失败投影到列表；正常放行仍在计数（见概览的「放行」），所以这里为空是正常状态。'}
           />
@@ -3716,7 +3801,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
             disabled={readOnly}
             onChange={(next) => { updateSurface({ results: toMode(next) }) }}
             options={MODE_OPTIONS}
-            hint={MODE_MEANINGS.results ?? ''}
+            hint={surfaces.results === 'warn' ? '仅告警时，原始工具结果仍会传给主模型' : MODE_MEANINGS.results ?? ''}
           />
           <SelectField
             label="模型输出"
@@ -3724,15 +3809,30 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
             disabled={readOnly}
             onChange={(next) => { updateSurface({ output: toOutputMode(next) }) }}
             options={OUTPUT_MODE_OPTIONS}
-            hint="强制拦截只在输出结束时裁决；流式预览会被缓冲"
+            hint="缓冲模式等回复完整后再显示，首字等待时间会延长"
           />
+          {surfaces.output === 'enforce-buffer' && surfaces.bufferOverflow && (
+            <SelectField
+              label="输出缓冲超限时"
+              value={surfaces.bufferOverflow}
+              disabled={readOnly}
+              onChange={next => updateSurface({ bufferOverflow: next === 'deny' ? 'deny' : 'warn' })}
+              options={[
+                { value: 'deny', label: '停止输出并记录原因' },
+                { value: 'warn', label: '告警并继续流式显示' },
+              ]}
+              hint={surfaces.bufferOverflow === 'deny'
+                ? '超时或容量不足时丢弃未完成的回复，可缩短请求后重试'
+                : '继续脱敏已识别的凭据，已显示的内容无法撤回'}
+            />
+          )}
           <SelectField
             label="审批桥"
             value={surfaces.approval}
             disabled={readOnly}
             onChange={(next) => { updateSurface({ approval: toApprovalMode(next) }) }}
             options={APPROVAL_MODE_OPTIONS}
-            hint="委派宿主 = 透传；插件策略 = 按本包的粗粒度规则裁决"
+            hint="委派交由宿主确认，插件策略可对已关联的调用自动同意一次"
           />
         </div>
         <div className="shp-form-grid">
@@ -4002,6 +4102,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
           />
           <Field
             label="允许一次（每行一个 glob）"
+            hint="仅策略模式生效。须先匹配需审批工具并核对本次参数。禁用与强制人工审批优先，敏感工具请留给宿主确认。"
             value={lists.allowOnce}
             multiline
             disabled={readOnly}
@@ -4548,7 +4649,11 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
   // losing the active tab would drop the operator on the overview mid-task.
   const [admin, setAdmin] = useState(!props.packs)
   const [tab, setTabState] = useState<Tab>(props.packs ? 'overview' : readStoredTab)
+  // Keep the hidden user pane on its last real page. Opening events must not
+  // trigger a policy fetch or mount an editor which the user never opened.
+  const [packPage, setPackPage] = useState<'overview' | 'packs'>('overview')
   const setTab = useCallback((next: Tab): void => {
+    if (next === 'overview' || next === 'packs') setPackPage(next)
     setTabState(next)
     storeValue(TAB_KEY, next)
   }, [])
@@ -4595,7 +4700,7 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
           <div className="shp-notice shp-notice-warn">
             <p className="shp-notice-title">读取状态失败</p>
             <p className="shp-notice-body">
-              插件可能未加载，或本 profile 没有 Web 传输通道。面板本身不显示任何内容，只读取账本摘要。
+              请核对插件是否已加载、当前连接是否为本机 Web 通道，以及启动配置是否关闭了面板接口（panelAccess 为 off）。
             </p>
             <div className="shp-card-actions">
               <button type="button" className="shp-btn" onClick={() => { setView({ status: 'loading' }); refresh() }}>重试</button>
@@ -4608,6 +4713,45 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
   }
 
   const { payload } = view
+  // A separate view keeps every editing component and its network effects
+  // unmounted. The server independently restricts the available endpoints.
+  if (payload.summaryOnly) {
+    return (
+      <Root>
+        <header className="shp-header">
+          <span className="shp-mark" aria-hidden="true">SH</span>
+          <div className="shp-headings">
+            <h3 className="shp-title">SafeHarness 安全摘要</h3>
+            <span className="shp-subtitle">仅显示汇总数据，面板管理接口已关闭</span>
+          </div>
+          <span className="shp-pill">v{payload.version}</span>
+          <span className="shp-pill shp-pill-strong">{payload.preset}</span>
+          <span className="shp-spacer" />
+          <button type="button" className="shp-btn" onClick={refresh} disabled={busy}>{busy ? '刷新中…' : '刷新'}</button>
+        </header>
+        {refreshError && <p role="alert">刷新失败，仍显示上次读取的摘要。</p>}
+        <ProtectionSummary payload={payload} />
+        <div className="shp-stack">
+          <div className="shp-kpi-grid">
+            <Kpi label="拒绝与拦截" value={payload.counters.deny} tone="danger" sub="本进程 · 含未获审批" />
+            <Kpi label="告警" value={payload.counters.warn} tone="warn" sub="本进程 · 各防护面" />
+            <Kpi label="发起审批" value={payload.counters.ask} tone="ask" sub="本进程 · 插件请求" />
+            <Kpi label="内部错误" value={payload.counters.internalErrors} tone={payload.counters.internalErrors ? 'danger' : 'muted'} sub="本进程 · 插件异常" />
+          </div>
+          <Card title="基础防护" hint={`规则 ${payload.rules.count} 条 · 规则链 ${payload.rules.chains} 条`}>
+            <ModeRow name="输入" mode={payload.modes.input} meaning={MODE_MEANINGS.input ?? ''} />
+            <ModeRow name="工具调用" mode={payload.modes.tools} meaning={MODE_MEANINGS.tools ?? ''} />
+            <ModeRow name="工具结果" mode={payload.modes.results}
+              meaning={payload.modes.results === 'warn' ? '原始工具结果仍可能传给主模型' : MODE_MEANINGS.results ?? ''} />
+            <ModeRow name="模型输出" mode={payload.modes.output}
+              meaning={payload.modes.output === 'warn' ? '流式脱敏，已显示的文字无法撤回' : MODE_MEANINGS.output ?? ''} />
+            <ModeRow name="审批桥" mode={payload.modes.approval} meaning={MODE_MEANINGS.approval ?? ''} />
+          </Card>
+          <footer className="shp-footer">读取于 {formatTime(payload.generatedAt)} · 已运行 {formatUptime(payload.uptimeMs)}</footer>
+        </div>
+      </Root>
+    )
+  }
   const tabs: { readonly id: Tab; readonly label: string; readonly count?: number }[] = !admin ? [
     {id:'overview',label:'概览'}, {id:'packs',label:'规则包'}, {id:'events',label:'安全事件',count:payload.recentEvents.length},
   ] : [
@@ -4668,8 +4812,12 @@ export function SafeHarnessPanel(props: SafeHarnessPanelProps): ReactNode {
         ))}
       </div>
 
+      {tab === 'overview' && <ProtectionSummary payload={payload} onApprovals={() => {
+        setFilter({ ...EMPTY_FILTER, decision: 'ask' })
+        setTab('events')
+      }} />}
       {props.packs && !admin && <div className="shp-pane" role="tabpanel" style={{display:tab==='events'?'none':'flex'}}>
-        <PackPanel call={props.packs} page={tab} refresh={request}/>
+        <PackPanel call={props.packs} page={packPage} refresh={request}/>
       </div>}
       {props.packs && admin && (['packs','bindings','resources'] as const).filter(id=>id===tab).map(id=>
         <div key={id} className="shp-pane" role="tabpanel" style={{display:tab===id?'flex':'none'}}>
