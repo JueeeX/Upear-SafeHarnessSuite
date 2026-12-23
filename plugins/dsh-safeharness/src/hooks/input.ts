@@ -205,6 +205,8 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
 
   ctx.on('agent/pre-step', async (payload, next): Promise<PreStepDecision> => {
     const sessionId = sessionIdOf(payload.agent)
+    const trace = root.traces?.input(sessionId, payload.turn, payload.step)
+    const inputStart = trace && performance.now()
     const agentId = agentIdOf(payload.agent)
     const runtime = root.packs?.enter(sessionId, payload.agent, payload.turn) ?? root
     const inputJudge = judges.get(runtime) ?? makeJudge(runtime)
@@ -354,6 +356,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
           const judgeBlocked = verdict.status === 'ok' && verdict.verdict === 'block'
           judgeLabels['judge'] = judgeBlocked ? 'block' : verdict.verdict === 'allow' ? 'allow' : 'unknown'
           judgeLabels['judge_status'] = verdict.status
+          root.traces?.judge(sessionId, verdict.metrics)
           judgeMetrics = judgeLedgerMetrics(verdict.metrics)
         }
 
@@ -699,6 +702,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         // Namespaced for the same reason as the output surface (1.20.0): the judge and
         // this hook both measure `chars`, and a flat merge let the judge's number
         // overwrite the user text's. See `judgeLedgerMetrics`.
+        root.traces?.judge(sessionId, verdict.metrics)
         judgeMetrics = judgeLedgerMetrics(verdict.metrics)
       }
       const resolved = resolveInputDecision({
@@ -815,6 +819,9 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
       runtime.internalError('input', error)
       if (mode === 'enforce') return { kind: 'reject' }
       return next()
+    } finally {
+      // finalizeEnter returns a promise. The owner of downstream assembly times its own work.
+      if (trace && inputStart !== undefined) trace.inputMs = Math.round((performance.now() - inputStart) * 100) / 100
     }
   }, { prepend: true })
 }

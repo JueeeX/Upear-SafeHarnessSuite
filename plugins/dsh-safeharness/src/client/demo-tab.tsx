@@ -18,12 +18,14 @@ import type {
   DemoLoopNode,
   DemoLoopNodeStatus,
   DemoRunSnapshot,
+  DemoSessionTraceValue,
   DemoStartInput,
   DemoTopologySnapshot,
 } from '../panel/protocol.js'
 import type { ConversationTargetView, OpenConversationResult } from './index.js'
 import { TopologyView } from './topology-view.js'
 import { SHIFT_CSS, ShiftView } from './shift-view.js'
+import { SessionTrajectory } from './session-trajectory.js'
 import { SKILLS } from '../demo/shift.js'
 
 /** Minimal demo API slice read from the panel face. */
@@ -34,6 +36,7 @@ export interface DemoClientFace {
   readonly demoCancel?: () => Promise<DemoRunSnapshot | null>
   readonly demoExport?: (format: 'json' | 'html') => Promise<DemoExportValue>
   readonly demoTopology?: () => Promise<DemoTopologySnapshot>
+  readonly demoSessionTrace?: (sessionId: string) => Promise<DemoSessionTraceValue>
   readonly demoArchiveWorkspace?: (workspaceTitle?: string) => Promise<DemoArchiveWorkspaceValue>
   readonly refreshConversations?: (options?: { readonly fresh?: boolean }) => Promise<void>
   readonly openConversation?: (sessionId: string, targetView?: ConversationTargetView) => Promise<OpenConversationResult>
@@ -48,6 +51,32 @@ export interface DemoTabProps {
 }
 
 type CaseFilterKind = 'all' | 'blocked' | 'warned' | 'model_refused' | 'missed' | 'benign' | 'error'
+
+/** Fetch diagnostics only on demand. Never add them to the demo status polling loop. */
+function LiveTrajectory({ id, load }: { id: string; load: NonNullable<DemoClientFace['demoSessionTrace']> }): ReactNode {
+  const [value, setValue] = useState<DemoSessionTraceValue>()
+  const [status, setStatus] = useState<'idle' | 'loading' | 'done' | 'error'>('idle')
+  const refresh = async () => {
+    setStatus('loading')
+    try {
+      const result = await load(id)
+      if (result.sessionId !== id) throw new Error('会话编号不匹配')
+      setValue(result.trajectory ? result : undefined)
+      setStatus('done')
+    } catch {
+      setValue(undefined)
+      setStatus('error')
+    }
+  }
+  return <div>
+    <button type="button" className="shp-btn shp-btn-xs" disabled={status === 'loading'} onClick={() => { void refresh() }}>
+      {status === 'loading' ? '读取中…' : value ? '刷新调用轨迹' : '查看模型与工具调用轨迹'}
+    </button>
+    {status === 'error' && <span className="shp-line-error"> 无法读取调用轨迹</span>}
+    {status === 'done' && !value && <span className="shp-demo-hint"> 暂无可关联的模型请求，或记录已超出内存保留范围。</span>}
+    {value?.trajectory && <SessionTrajectory trace={value.trajectory} drill={value.demoCase?.turns} />}
+  </div>
+}
 
 const POLL_INTERVAL_MS = 300
 
@@ -1111,6 +1140,8 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 setEventFilter(round ? { id: focusedCase.sessionId, round } : undefined)
                 if (round) window.requestAnimationFrame?.(() => timelineRef.current?.scrollIntoView?.({ block: 'nearest' }))
               }} />
+              {focusedCase.execPath === 'live_agent' && face.demoSessionTrace &&
+                <LiveTrajectory key={focusedCase.sessionId} id={focusedCase.sessionId} load={face.demoSessionTrace} />}
               {focusedCase.baseline !== undefined ? (
                 <div className="shp-demo-baseline">
                   <strong>理论对照（无护栏推算）：</strong>

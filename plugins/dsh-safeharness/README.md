@@ -6,7 +6,9 @@
 
 [使用手册](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md) · [变更记录](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md) · [示例配置](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/tree/main/examples) · DSH 0.3.0-rc.4 / rc.3 / rc.2 · Node ≥ 24 · Apache-2.0
 
-候选版本 `1.28.0-rc.3` · 本地试装 `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.28.0-rc.3.tgz"`
+候选版本 `1.28.0-rc.4` · 本地试装 `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.28.0-rc.4.tgz"`
+
+打开会话的「安全视图」，按轮查看主模型请求、工具审批、返回和下一步携带的回执。在真机演练详情中点击「查看模型与工具调用轨迹」也能查看。轨迹仅在本机管理模式下保留有限的内存记录。详见[手册中的调用轨迹](MANUAL.md#调用轨迹)。
 
 多轮演练可在同一会话连续关联告警、核查性能和预览交接，逐轮查看技能调用、重试和拦截依据。配套业务数据集单独维护。真实工具的工单授权需要可信宿主接入，默认安装不会从聊天内容推断权限。接入和演练步骤见手册的「多轮工单」。
 

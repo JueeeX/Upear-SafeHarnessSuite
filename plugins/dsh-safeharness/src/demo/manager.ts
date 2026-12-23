@@ -327,6 +327,7 @@ export interface DemoWorkspaceInfo {
 /** Per-session SafeHarness projection powering the native `conversation.view` tab (1.23.0). */
 export interface DemoSessionTraceValue {
   readonly sessionId: string
+  readonly trajectory?: import('../session-trace.js').SessionTrace
   readonly source: 'demo' | 'ledger' | 'empty'
   readonly demoCase: DemoLiveCaseState | null
   readonly nodes: readonly DemoLoopNode[]
@@ -2069,6 +2070,7 @@ export function createDemoRunManager(options: {
       return {
         sessionId,
         source: 'demo',
+        trajectory: runtime.traces?.snapshot(sessionId),
         demoCase: matched,
         nodes: matched.nodes,
         timeline: matched.timeline,
@@ -2091,6 +2093,7 @@ export function createDemoRunManager(options: {
     return {
       sessionId,
       source: rows.length > 0 ? 'ledger' : 'empty',
+      trajectory: runtime.traces?.snapshot(sessionId),
       demoCase: null,
       nodes: projected.nodes,
       timeline: projected.timeline,

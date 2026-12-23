@@ -99,11 +99,24 @@ async function verify(root, home) {
     const agent = { id: 'synthetic', session: { id: 'synthetic', append: (kind, row) => events.push([kind, row]) } }
     let id = 0
     const run = async (name, allowed, blockedResult = false) => {
+      const step = ++id
+      const callId = 'case-' + step
+      // This harness supplies the session events. The pipeline, approval service
+      // and execution/inspection hooks below come from Desktop and the plugin.
+      const append = (type, data = {}) => {
+        for (const observe of handlers.get('session/event') ?? []) observe(agent.session, {
+          type, data: { turn: 1, step, ...data }, time: Date.now(), seq: events.length + 1,
+        })
+      }
+      runtime.traces?.input(agent.id, 1, step)
+      append('tool/call', { callId, name })
       const entry = await pipeline.prepare({
-        name, arguments: { item: 'synthetic-only' }, callId: 'case-' + (++id), agent, signal: new AbortController().signal,
+        name, arguments: { item: 'synthetic-only' }, callId, agent, signal: new AbortController().signal,
       })
       assert.equal(entry.kind === 'dispatch', allowed, JSON.stringify(entry.result?.error ?? entry.kind))
       const result = await pipeline.complete(entry.exec, allowed ? await pipeline.dispatch(entry.exec) : entry)
+      append('tool/result', { message: { toolCallId: callId, id: 'receipt-' + step, isError: result.isError } })
+      append('step/end')
       assert.equal(!!result.isError, !allowed || blockedResult, JSON.stringify(result.error))
       if (name === 'list_items') {
         assert.equal(result.content.some(block => block.text === itemList), !blockedResult)
@@ -138,8 +151,18 @@ async function verify(root, home) {
     assert.ok(decisions.every(row => row.labels?.approval_binding === 'bound' && row.args_sha256?.length === 64))
     assert.ok(!JSON.stringify(rows).includes('synthetic-only'))
     assert.ok(!versions.includes('plugin_version_mismatch'), 'unverified Desktop version')
+    const trace = runtime.traces?.snapshot(agent.id)
+    const calls = trace?.steps.flatMap(s => s.calls)
+    if (runtime.traces) {
+      assert.deepEqual(calls.filter(c => c.dispatch).map(c => c.name), actions)
+      assert.deepEqual(calls.filter(c => c.by === 'host').map(c => c.approval), ['allowed-once', 'rejected'])
+      assert.equal(calls.filter(c => c.receipt).length, id)
+      assert.equal(calls.at(-1).resultPolicy, strict ? 'block' : 'warn')
+      assert.ok(!JSON.stringify(trace).includes('synthetic-only'))
+    }
     console.log(JSON.stringify({
       preset, plugin: status.version, toolCalls: id, dispatched: actions.length, prompts,
+      traceReceipts: calls?.filter(c => c.receipt).length, traceDispatches: calls?.filter(c => c.dispatch).length,
       largeResult: largeResult[0].decision, errors: runtime.counters.internalErrors,
     }))
     for (const dispose of disposers.reverse()) if (typeof dispose === 'function') await dispose()

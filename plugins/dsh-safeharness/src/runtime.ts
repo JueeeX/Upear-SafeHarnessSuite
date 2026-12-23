@@ -12,6 +12,7 @@ import type { Engine } from './engine/index.js'
 import type { Decision } from './engine/types.js'
 import { ReasonCode } from './engine/types.js'
 import { NocBindings } from './engine/noc.js'
+import { SessionTraces } from './session-trace.js'
 import type { AuditFields, AuditKind, Ledger } from './audit/types.js'
 import { SessionStateStore } from './state.js'
 import { BudgetGuard } from './budget.js'
@@ -76,6 +77,7 @@ export type AuditObserver = (kind: AuditKind, fields: AuditFields) => void
 export interface Runtime {
   /** Trusted, process-local ticket scope provider. Never exposed to HTTP or model tools. */
   readonly noc: NocBindings
+  readonly traces: SessionTraces
   packs?: import('./packs/manager.js').PackManager
   readonly policy?: import('./packs/types.js').PolicyInfo
   readonly config: ResolvedConfig
@@ -164,6 +166,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
 
   const runtime: Runtime = {
     noc: new NocBindings(),
+    traces: new SessionTraces(currentConfig.panelAccess === 'local'),
     get config(): ResolvedConfig {
       return currentConfig
     },
@@ -176,6 +179,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     judgeHealth,
 
     reconfigure(next: ResolvedConfig): void {
+      if (next.panelAccess !== currentConfig.panelAccess) runtime.traces.reset(next.panelAccess === 'local')
       currentConfig = next
       // Detection thresholds that live in config (input.maxChars, tool/result
       // limits) must follow a settings write; the engine ignores what it does not use.
@@ -277,6 +281,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
     } as AuditFields
   }
 
+  runtime.subscribeAudit((kind, fields) => runtime.traces.audit(kind, fields))
   return runtime
 }
 

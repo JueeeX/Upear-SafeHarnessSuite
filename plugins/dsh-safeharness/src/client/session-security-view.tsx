@@ -8,7 +8,8 @@
  * @module
  */
 import { PackPanel } from './packs.js'
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { SessionTrajectory } from './session-trajectory.js'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type {
   DemoLoopNodeStatus,
   DemoSessionTraceValue,
@@ -49,26 +50,37 @@ function statusMark(status: DemoLoopNodeStatus, idx: number): string {
 
 /** Per-session SafeHarness 7-node security summary and redacted timeline tab. */
 export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode {
+  return <SessionView key={props.sessionId} {...props} />
+}
+
+function SessionView(props: SessionSecurityViewProps): ReactNode {
   const { sessionId, loadTrace, onSwitchToTrajectory } = props
   const [trace, setTrace] = useState<DemoSessionTraceValue | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const revision = useRef(0)
 
   const refresh = useCallback(async () => {
+    const current = ++revision.current
     setLoading(true)
     setError(null)
     try {
       const value = await loadTrace(sessionId)
+      if (current !== revision.current) return
+      if (value.sessionId !== sessionId) throw new Error('会话编号不匹配')
       setTrace(value)
     } catch (err) {
+      if (current !== revision.current) return
+      setTrace(null)
       setError(err instanceof Error ? err.message : 'trace_failed')
     } finally {
-      setLoading(false)
+      if (current === revision.current) setLoading(false)
     }
   }, [sessionId, loadTrace])
 
   useEffect(() => {
     void refresh()
+    return () => { revision.current++ }
   }, [refresh])
 
   const blockedIdx = trace === null ? -1 : trace.nodes.findIndex((n) => n.status === 'block')
@@ -88,7 +100,7 @@ export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode 
             {trace?.source === 'demo' && trace.demoCase !== null ? (
               <span className="shp-sv-chip">演练用例 {trace.demoCase.id} · {trace.demoCase.suiteLabel}</span>
             ) : trace?.source === 'ledger' ? (
-              <span className="shp-sv-chip">来源：审计账本回溯</span>
+              <span className="shp-sv-chip">事件来源 · 审计账本</span>
             ) : null}
           </div>
           <div className="shp-sv-actions">
@@ -114,12 +126,13 @@ export function SessionSecurityView(props: SessionSecurityViewProps): ReactNode 
           ) : null}
         </div>
 
+        {trace?.trajectory && <SessionTrajectory trace={trace.trajectory} drill={trace.demoCase?.turns} />}
         {error !== null ? (
           <p className="shp-sv-err">无法读取该会话的安全记录：{error}</p>
         ) : loading && trace === null ? (
           <p className="shp-sv-empty">正在加载 SafeHarness 安全观测记录…</p>
         ) : trace === null || trace.source === 'empty' ? (
-          <p className="shp-sv-empty">当前会话暂无 SafeHarness 审计记录（可能尚未发起回合，或处于未落账回放）。</p>
+          <p className="shp-sv-empty">{trace?.trajectory ? '当前仅有内存中的调用轨迹，尚无可读取的账本事件。' : '当前会话暂无 SafeHarness 审计记录（可能尚未发起回合，或处于未落账回放）。'}</p>
         ) : (
           <>
             {trace.demoCase !== null ? (

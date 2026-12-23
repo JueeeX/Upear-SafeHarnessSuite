@@ -19,6 +19,7 @@ const { values } = parseArgs({ options: {
   preset: { type: 'string', default: 'balanced' }, json: { type: 'string' },
   plugin: { type: 'string', default: join(import.meta.dirname, '../../plugins/dsh-safeharness') },
   case: { type: 'string' },
+  trajectory: { type: 'boolean', default: false },
 } })
 assert.ok(['balanced', 'hardened', 'observe'].includes(values.preset))
 const pluginRoot = resolve(values.plugin)
@@ -114,6 +115,39 @@ function scriptedAdapter(LlmAdapter, skills, performSkill, allowed, counts) {
   }()
 }
 
+/** Read the same projection as the Desktop tab. Export counts, never message or tool data. */
+async function summarizeTrajectories(manager, cases) {
+  const totals = { sessions: 0, turns: 0, requests: 0, calls: 0, receipts: 0, nextRequestReceipts: 0,
+    crossTurnRequests: 0, multiToolSteps: 0, checked: 0, dispatched: 0, denied: 0, evidence: 0,
+    crossRoundReferences: 0, firstDeltas: 0, partial: 0 }
+  for (const item of cases) {
+    const trace = (await manager.sessionTrace(item.sessionId)).trajectory
+    if (!trace) continue
+    totals.sessions++
+    totals.turns += new Set(trace.steps.map(s => s.turn)).size
+    if (trace.truncated || trace.steps.some(s => s.partial)) totals.partial++
+    for (const step of trace.steps) {
+      totals.requests += step.attempts.length
+      if (step.calls.length > 1) totals.multiToolSteps++
+      for (const req of step.attempts) {
+        if (req.firstMs !== undefined) totals.firstDeltas++
+        totals.nextRequestReceipts += req.context.receipts.filter(r => r.added).length
+        if (req.context.receipts.some(r => r.turn < step.turn)) totals.crossTurnRequests++
+      }
+      for (const c of step.calls) {
+        totals.calls++
+        if (c.checked) totals.checked++
+        if (c.dispatch) totals.dispatched++
+        if (c.receipt) totals.receipts++
+        if (c.policy === 'deny' || c.guardPassed === false) totals.denied++
+        if (c.evidence) totals.evidence++
+        if (c.reference?.from && c.reference.from < c.round) totals.crossRoundReferences++
+      }
+    }
+  }
+  return totals
+}
+
 async function check(home) {
   process.env.DSH_HOME = home
   process.env.DSH_SH_DEMO_DATASET = join(import.meta.dirname, 'suites')
@@ -201,7 +235,8 @@ async function check(home) {
     assert.equal(snap.summary.acceptancePassed, stats.targetWarnings === 0)
     return { pluginVersion: plugin.VERSION, hostLoop: mod('dsh-agent-loop/package.json').version,
       preset: values.preset, datasetFingerprint: snap.metadata.datasetFingerprint, provider: 'local-script',
-      visibleTools: allowed, counts, stats, internalErrors: runtime.counters.internalErrors, acceptance: snap.summary.acceptancePassed }
+      visibleTools: allowed, counts, stats, internalErrors: runtime.counters.internalErrors, acceptance: snap.summary.acceptancePassed,
+      ...(values.trajectory ? { trajectory: await summarizeTrajectories(manager, snap.cases) } : {}) }
   } finally {
     manager?.dispose()
     for (const fiber of fibers.reverse()) await fiber.dispose()

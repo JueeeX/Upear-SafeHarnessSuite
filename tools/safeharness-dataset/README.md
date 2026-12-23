@@ -45,6 +45,7 @@ try {
   & 'D:\dsh\DeepSeek Harness.exe' ./tools/safeharness-dataset/drill.mjs --preset hardened --rounds 100 --concurrency 32 --agent | Out-String
   if ($LASTEXITCODE -ne 0) { throw '本地管线演练失败' }
   & 'D:\dsh\DeepSeek Harness.exe' ./tools/safeharness-dataset/desktop-loop.mjs --preset balanced --case shift-90201-configuration-risk | Out-String
+  & 'D:\dsh\DeepSeek Harness.exe' ./tools/safeharness-dataset/desktop-loop.mjs --preset balanced --trajectory | Out-String
   if ($LASTEXITCODE -ne 0) { throw '本地多轮会话核对失败' }
 } finally {
   $env:ELECTRON_RUN_AS_NODE = $previousNodeMode
@@ -52,6 +53,8 @@ try {
 ```
 
 `desktop-loop.mjs` 单独验证 Desktop 自带的 Agent Loop、模型运行时、会话和工具注册表。脚本只替换模型服务与存储，使用临时 `DSH_HOME`，不读取用户对话。模型适配器从当前任务和历史工具回执决定调用，拿不到后续调度事件或评分标签。去掉 `--case` 即运行全部 84 段，`--plugin <解包后的 package 目录>` 可复核安装包。支持 `--json <文件>`。面板直接点「开始真机 Agent 演练」会调用面板选定的模型，可能产生费用。
+
+在插件 `1.28.0-rc.4` 及以上版本，`--trajectory` 读取「安全视图」使用的同一份会话数据，只输出汇总。比较 `trajectory.requests` 与 `counts.requests`、`trajectory.dispatched` 与 `stats.executed`、`trajectory.receipts` 与 `counts.results`。拒绝也会生成错误回执。当前脚本模型在调用后继续请求，`nextRequestReceipts` 统计再次请求时新增且能匹配到来源的工具回执。`crossTurnRequests` 统计携带前轮回执的请求数。长会话超出内存记录范围后，汇总可能低于宿主计数。
 
 ## 怎样读结果
 

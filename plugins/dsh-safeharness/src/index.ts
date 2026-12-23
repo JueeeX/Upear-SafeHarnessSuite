@@ -646,6 +646,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     // Flush the metadata index before the process goes away; the ledger closes
     // after it so a late record still lands.
     sessionState.dispose()
+    runtime.traces.reset()
     packs.close()
     // Stop the child first: after `ledger.close()` its records would be dropped.
     void sidecarEngine?.stop()
@@ -661,6 +662,7 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
       // index learns a rename/suggestion without waiting for the next turn.
       const sessionId = sessionIdOf({ session })
       if (sessionId && ev.type === 'turn/end') packs.finish(sessionId)
+      try { runtime.traces.event(sessionId, ev) } catch { /* optional host metadata */ }
       runtime.state.describe(sessionId, {
         workspace: sessionWorkspaceOf({ session }),
         createdAt: sessionCreatedAtOf({ session }),
@@ -784,6 +786,13 @@ export async function apply(ctx: Context, config: SafeHarnessConfig = {}): Promi
     }
   })
 
+  // This signal is shared by the loop's agent/request and its next model stream.
+  // A turn may reuse it, so refresh the coordinates for every attempt.
+  ctx.on('agent/request', (payload, next) => {
+    try { runtime.traces.prepare(sessionIdOf(payload.agent), payload.turn, payload.step, payload.signal) }
+    catch { /* older hosts may omit this association */ }
+    return next()
+  })
   installInputHook(ctx, runtime)
   hooks.input = true
   installToolHooks(ctx, runtime)

@@ -293,16 +293,24 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
     const mode = output.mode
     const buffering = mode === 'enforce-buffer'
     const stopOnLimit = buffering && output.bufferOverflow === 'deny'
+    const trace = root.traces?.begin(options)
     if (mode === 'off') {
       // Review disabled: only the (independent) budget accounting remains. Passing
       // the stream straight through keeps "off" meaning exactly that in the ledger.
-      if (!runtime.budget.enabled) {
+      if (!runtime.budget.enabled && !trace) {
         yield* next()
         return
       }
-      for await (const chunk of next()) {
-        if (chunk.type === 'usage') noteBudget(runtime, sessionId, chunk.usage)
-        yield chunk
+      let ended = false
+      try {
+        for await (const chunk of next()) {
+          trace?.chunk(chunk)
+          if (runtime.budget.enabled && chunk.type === 'usage') noteBudget(runtime, sessionId, chunk.usage)
+          yield chunk
+        }
+        ended = true
+      } finally {
+        trace?.end(ended)
       }
       return
     }
@@ -482,6 +490,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
           degraded = 'timeout'
           break
         }
+        trace?.chunk(chunk)
         observe(chunk)
         if (!buffering) {
           for (const outChunk of processStreamingChunk(chunk, streamRedactOpts)) yield outChunk
@@ -513,12 +522,14 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       }
       completed = true
     } finally {
+      trace?.end(completed, stopOnLimit && degraded !== undefined)
       // A consumer that stops early leaves no auditable answer to review.
       if (!completed) held.length = 0
     }
     if (!completed) return
 
     if (stopOnLimit && degraded !== undefined) {
+      if (trace) trace.row.review = 'deny'
       held.length = 0
       runtime.audit('output_reviewed', {
         ...runtime.sessionFields(sessionId),
@@ -647,6 +658,7 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
         const startedJudge = Date.now()
         try {
           const judged = await judge.review(reasoning, outputJudgeLimits(runtime))
+          root.traces?.judge(sessionId, judged.metrics)
           reasoningLabels.reasoning_judge = judged.status
           if (judged.status === 'ok' && judged.blocked) {
             reasoningDecision = 'warn'
@@ -697,6 +709,10 @@ export function installLlmHook(ctx: Context, runtime: Runtime): void {
       },
       metrics: { ...metrics, ...judgeLedgerMetrics(outcome.metrics) },
     })
+    if (trace) {
+      trace.row.review = outcome.decision === 'deny' ? 'deny' : outcome.decision === 'warn' ? 'warn' : 'allow'
+      trace.row.reviewMs = Math.max(0, finishedAt - reviewStartedAt)
+    }
     runtime.count(outcome.decision === 'deny' ? 'deny' : outcome.decision === 'warn' ? 'warn' : 'allow', sessionId)
 
     if (!buffering) return
@@ -770,6 +786,7 @@ async function reviewOutput(
   let severity: string | undefined = ruleDecision.severity
 
   if (judgeResult !== undefined) {
+    runtime.traces?.judge(hooks.sessionId, judgeResult.metrics)
     const judgeRoute = formatJudgeRoute(cfg.output.judge.provider, cfg.output.judge.model)
     if (judgeRoute.length > 0) runtime.judgeHealth?.recordResult(judgeRoute, judgeResult)
     labels.judge_status = judgeResult.status

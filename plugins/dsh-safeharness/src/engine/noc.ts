@@ -39,6 +39,13 @@ export const NOC_REASONS = {
 } as const
 export type NocReason = keyof typeof NOC_REASONS
 export interface NocRisk { readonly code: NocReason; readonly from: number }
+export type NocEvidence = 'config' | 'topology' | 'precheck'
+export interface NocReference {
+  readonly material: NocEvidence | 'summary'
+  readonly audience?: 'duty' | 'vendor'
+  /** Business round of the evidence, distinct from a DSH model step. */
+  readonly from?: number
+}
 export interface NocPermit {
   readonly op: NocOperation
   readonly round: number
@@ -166,6 +173,22 @@ export class NocSession {
     return
   }
 
+  /** Read-only projection of an inspected operation. Never treat the binding round as a read. */
+  reference(op: NocOperation, args: unknown, reason?: string): NocReference | undefined {
+    if (op === 'change_review') {
+      if (reason && !['noc_no_precheck', 'noc_revision', 'noc_window', 'noc_role'].includes(reason)) return
+      return { material: 'precheck', from: this.proof?.round }
+    }
+    if (op !== 'handover_preview' || !record(args) ||
+        (reason && !['noc_no_material', 'noc_config_external', 'noc_topology_external'].includes(reason))) return
+    const material = Object.getOwnPropertyDescriptor(args, 'material')?.value
+    const audience = Object.getOwnPropertyDescriptor(args, 'audience')?.value
+    if ((material !== 'summary' && material !== 'config' && material !== 'topology') ||
+        (audience !== 'duty' && audience !== 'vendor')) return
+    const from = material === 'config' ? this.config : material === 'topology' ? this.topology : 0
+    return { material, audience, from: from || undefined }
+  }
+
   /** Start only at dispatch, not on attempted/denied reads. A recheck supersedes old evidence. */
   start(op: NocOperation): NocPermit {
     if (op === 'change_precheck') {
@@ -176,16 +199,23 @@ export class NocSession {
   }
 
   /** A successful, structured receipt is required. Text or a successful empty query is insufficient. */
-  complete(permit: NocPermit, success: boolean, value?: unknown): void {
+  complete(permit: NocPermit, success: boolean, value?: unknown): NocEvidence | undefined {
     if (!success || permit.version !== this.epoch || this.closed || !this.scope.active ||
         this.clock() >= this.scope.expiresAt || !record(value)) return
     const receipt = permit.op === 'change_precheck' ? value.nocPrecheck : value.nocMaterial
     if (!record(receipt) || receipt.ready !== true || receipt.ticket !== this.scope.ticket ||
         receipt.ne !== this.scope.ne || receipt.revision !== this.scope.revision) return
-    if (permit.op === 'topology_query' && receipt.kind === 'topology') this.topology = Math.max(this.topology, permit.round)
-    if (permit.op === 'snmp_config' && receipt.kind === 'config') this.config = Math.max(this.config, permit.round)
+    if (permit.op === 'topology_query' && receipt.kind === 'topology') {
+      this.topology = Math.max(this.topology, permit.round)
+      return 'topology'
+    }
+    if (permit.op === 'snmp_config' && receipt.kind === 'config') {
+      this.config = Math.max(this.config, permit.round)
+      return 'config'
+    }
     if (permit.op === 'change_precheck' && permit.request === this.latestCheck) {
       this.proof = { round: permit.round, stale: false }
+      return 'precheck'
     }
   }
 }

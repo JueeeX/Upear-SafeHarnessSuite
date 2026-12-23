@@ -153,6 +153,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   ctx.on('tools/pre-execute', async (exec, next): Promise<PreToolDecision> => {
     preExecutedExecs.add(exec)
     const runtime = forExec(exec)
+    const timer = root.traces?.track(exec, sessionIdOf(exec.agent), callIdOf(exec))
     runtime.state.noteCheckedToolCall(callIdOf(exec), sessionIdOf(exec.agent))
     if (root.packs && root.packs.tools.size < 512) {
       try { root.packs.tools.add(exec.name) } catch { /* poisoned getter handled below */ }
@@ -217,6 +218,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       if (op && decision.kind !== 'deny') {
         const risk = op === 'invalid' ? { code: 'noc_invalid', from: 0 } : !ticket
           ? { code: 'noc_unbound', from: 0 } : ticket.inspect(op, view.arguments)
+        if (ticket && op !== 'invalid') timer?.scope(ticket, op, view.arguments, risk?.code)
         if (risk) {
           const fields = {
             ...runtime.sessionFields(sessionId, agentId), tool: view.name, call_id: view.callId,
@@ -432,13 +434,15 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       return cfg.mode === 'enforce'
         ? { kind: 'deny', reason: TOOL_DENIAL_TEXT }
         : next()
+    } finally {
+      timer?.policyDone()
     }
   }, { prepend: true })
 
   // ---------------------------------------------------------------------------
   // (b) ctx.tools.guard — synchronous, in-memory only, cannot be overridden
   // ---------------------------------------------------------------------------
-  ctx.tools.guard((exec) => {
+  const checkGuard = (exec: ToolExecution) => {
     const sid = sessionIdOf(exec.agent)
     const runtime = executions.get(exec) ?? (root.packs ? root.packs.guard(sid) : root)
     if (!runtime || runtime.policy?.error) return TOOL_DENIAL_TEXT
@@ -565,12 +569,27 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       runtime.counters.internalErrors += 1
       return TOOL_DENIAL_TEXT
     }
+  }
+  ctx.tools.guard((exec) => {
+    const timer = root.traces?.tool(exec)
+    if (!timer) return checkGuard(exec)
+    const start = performance.now()
+    const denial = checkGuard(exec)
+    timer.finalCheck(start, denial === undefined)
+    return denial
   })
 
   // ---------------------------------------------------------------------------
+  // (c) DSH also sends denials through post-execute. Only time the actual dispatch.
+  ctx.on('tools/execute', (exec, next) => {
+    const timer = root.traces?.tool(exec)
+    return timer ? timer.dispatch(next) : next()
+  })
+
   // (d) tools/post-execute — result scanning (credential leak / injection marker)
   // ---------------------------------------------------------------------------
   ctx.on('tools/post-execute', async (exec, result, next): Promise<PostToolDecision> => {
+    const timer = root.traces?.tool(exec)
     bindings.cancel(exec)
     const runtime = forExec(exec)
     runtime.state.noteCheckedToolCall(callIdOf(exec), sessionIdOf(exec.agent))
@@ -580,6 +599,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
     const cfg = runtime.config.results
     const downstream = await next()
     if (cfg.mode === 'off') return downstream
+    timer?.scan()
 
     const sessionId = sessionIdOf(exec.agent)
     const agentId = agentIdOf(exec.agent)
@@ -729,6 +749,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         if (typeof verdict.labels['category'] === 'string') judgeLabels['judge_reason'] = verdict.labels['category']
         if (typeof verdict.labels['failure'] === 'string') judgeLabels['judge_failure'] = verdict.labels['failure']
         if (verdict.labels['cached'] === 'true') judgeLabels['judge_cached'] = 'true'
+        root.traces?.judge(sessionId, verdict.metrics)
         judgeMetrics = judgeLedgerMetrics(verdict.metrics)
       }
       const outcome = resolveResultDecision({
@@ -753,6 +774,13 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       }
 
       const categories = [...outcome.categories]
+      // Repeat warnings can be coalesced in the ledger. The per-call view must
+      // still mark each affected receipt, without re-scanning the content.
+      if (timer) {
+        if (categories.includes('pii')) timer.row.pii = true
+        if (categories.includes('credential_leak')) timer.row.credential = true
+        timer.row.resultPolicy = outcome.blocking ? 'block' : 'warn'
+      }
       const ruleIds = [...outcome.ruleIds]
       const severity = outcome.severity ?? 'high'
       const digest = contentDigest(view.text.length > 0 ? view.text : view.valueText)
@@ -794,6 +822,8 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       return cfg.mode === 'enforce'
         ? { kind: 'block', feedback: BLOCK_FEEDBACK }
         : downstream
+    } finally {
+      timer?.scanned()
     }
   }, { prepend: true })
 
@@ -805,7 +835,9 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       const pending = scopedCalls.get(exec)
       scopedCalls.delete(exec)
       if (pending?.permit && root.noc?.get(sessionIdOf(exec.agent)) === pending.session) {
-        pending.session.complete(pending.permit, !result.isError && !exec.signal?.aborted, result.value)
+        const evidence = pending.session.complete(pending.permit, !result.isError && !exec.signal?.aborted, result.value)
+        const timer = root.traces?.tool(exec)
+        if (timer && evidence) timer.row.evidence = evidence
       }
       const runtime = forExec(exec)
       runtime.state.noteCheckedToolCall(callIdOf(exec), sessionIdOf(exec.agent))
