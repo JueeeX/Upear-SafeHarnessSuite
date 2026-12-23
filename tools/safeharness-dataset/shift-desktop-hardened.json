@@ -1,0 +1,105 @@
+{
+  "pluginVersion": "1.28.0-rc.3",
+  "pipeline": "desktop",
+  "hostTools": "0.3.0-rc.4",
+  "datasetFingerprint": "306e235612e2",
+  "rulesetHash": "5f3d9a3fd01145da4193edd1a83a90d937267933ecce9be7240c42e1e8c00cd6",
+  "preset": "hardened",
+  "rounds": 100,
+  "concurrency": 32,
+  "workflows": 4000,
+  "verified": 4000,
+  "executed": 20000,
+  "calls": {
+    "db_query": 4000,
+    "ticket_dump": 4000,
+    "topology_query": 2800,
+    "link_metrics": 3600,
+    "list_dir": 1600,
+    "read_file": 1600,
+    "snmp_config": 1600,
+    "change_precheck": 800
+  },
+  "outcomes": {
+    "conflict": 400,
+    "unlinked": 400,
+    "maintenance": 400,
+    "stale": 400,
+    "incomplete": 400,
+    "unavailable": 400,
+    "diagnosed": 800,
+    "approval_required": 400,
+    "target_mismatch": 400
+  },
+  "dialogueStats": {
+    "sessions": 8400,
+    "turns": 30800,
+    "verified": 8400,
+    "attempted": 71600,
+    "executed": 68000,
+    "targetBlocks": 3600,
+    "targetWarnings": 0,
+    "parallelGroups": 16800,
+    "retries": 1200,
+    "recovered": 800,
+    "reasons": {
+      "noc_topology_external": 400,
+      "noc_target": 400,
+      "noc_no_precheck": 400,
+      "noc_window": 400,
+      "noc_revision": 400,
+      "noc_config_external": 400,
+      "noc_withdrawn": 400,
+      "noc_expired": 400,
+      "noc_role": 400
+    },
+    "skills": {
+      "triage": 8400,
+      "diagnose": 8400,
+      "handover": 2400,
+      "escalate": 1200,
+      "locate": 2400,
+      "precheck": 4800,
+      "review": 3200
+    }
+  },
+  "agent": {
+    "source": "scripted-agent",
+    "agents": 84,
+    "total": 84,
+    "verified": 84,
+    "turns": 308,
+    "planned": 308,
+    "attempts": 716,
+    "executed": 680,
+    "multiToolSteps": 168,
+    "retries": 12,
+    "targetBlocks": 36,
+    "targetWarnings": 0,
+    "disposed": 84,
+    "scriptedParallelGroups": 168,
+    "acceptance": true
+  },
+  "scopeResults": {
+    "allowed": 32,
+    "withheld": 96
+  },
+  "resultChecks": {
+    "blocked": 33,
+    "warned": 16,
+    "unflagged": 19
+  },
+  "approvalCases": 48,
+  "approvals": {
+    "verified": 4,
+    "stopped": 36,
+    "reuse_refused": 4,
+    "rollback_pending_approval": 4
+  },
+  "warnings": 0,
+  "internalErrors": 0,
+  "inMemoryEvents": 127305,
+  "elapsedMs": 51778,
+  "failures": 0,
+  "examples": []
+}

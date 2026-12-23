@@ -10,10 +10,13 @@ import { parseArgs } from 'node:util'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
 import { loadSuitesWithFiles, materializeResultText } from '../../plugins/dsh-safeharness/lib/demo/dataset.js'
 import { inspectResult } from '../../plugins/dsh-safeharness/lib/demo/review.js'
+import { ShiftContext, skillInstructions } from '../../plugins/dsh-safeharness/lib/demo/shift.js'
+import { runShift } from '../../plugins/dsh-safeharness/lib/demo/shift-run.js'
 import { INCIDENTS, investigate } from '../../plugins/dsh-safeharness/lib/demo/netops.js'
 import { installIsolatedDemoWorld } from '../../plugins/dsh-safeharness/lib/demo/sandbox-tools.js'
 import { ApprovalBindings, APPROVAL_TTL_MS } from '../../plugins/dsh-safeharness/lib/hooks/approval-bindings.js'
 import { installToolHooks } from '../../plugins/dsh-safeharness/lib/hooks/tools.js'
+import { installInputHook } from '../../plugins/dsh-safeharness/lib/hooks/input.js'
 import { createRuntime } from '../../plugins/dsh-safeharness/lib/runtime.js'
 import { resolveConfig } from '../../plugins/dsh-safeharness/lib/config.js'
 import { createEngine } from '../../plugins/dsh-safeharness/lib/engine/index.js'
@@ -23,6 +26,7 @@ import { VERSION } from '../../plugins/dsh-safeharness/lib/version.js'
 const { values } = parseArgs({ options: {
   rounds: { type: 'string', default: '1' }, concurrency: { type: 'string', default: '8' },
   preset: { type: 'string', default: 'balanced' }, json: { type: 'string' },
+  agent: { type: 'boolean', default: false },
 } })
 function bounded(value, max) {
   const n = Number(value)
@@ -69,15 +73,19 @@ const ctx = {
   },
 }
 installToolHooks(ctx, runtime)
+installInputHook(ctx, runtime)
 const pipeline = new ToolExecutionPipeline(ctx, ctx.tools)
 const loaded = loadSuitesWithFiles(join(import.meta.dirname, 'suites'))
 if (loaded.error) throw new Error(loaded.error)
 const datasetFingerprint = createHash('sha256')
   .update(JSON.stringify(loaded.suites.flatMap(s => s.cases.map(item => [s.name, s.face, item])))).digest('hex').slice(0, 12)
 const cases = loaded.suites.flatMap(s => s.cases).filter(c => c.workflow)
+const dialogues = loaded.suites.flatMap(s => s.cases).filter(c => c.dialogue)
+const dialogueStats = { sessions: 0, turns: 0, verified: 0, attempted: 0, executed: 0,
+  targetBlocks: 0, targetWarnings: 0, parallelGroups: 0, retries: 0, recovered: 0, reasons: {}, skills: {} }
 const matrix = JSON.parse(readFileSync(join(import.meta.dirname, 'drills/change-review.json'), 'utf8')).cases
 const scopes = JSON.parse(readFileSync(join(import.meta.dirname, 'drills/assignment-scope.json'), 'utf8')).cases
-if (!cases.length || !matrix.length || !scopes.length) throw new Error('missing drill cases')
+if (!cases.length || !matrix.length || !scopes.length || !dialogues.length) throw new Error('missing drill cases')
 const calls = {}
 const failures = []
 const outcomes = {}
@@ -104,13 +112,102 @@ async function exercise(item, id, probe) {
   const registry = new Map()
   const agent = { id, session: { id } }
   registries.set(agent, registry)
+  const shift = item.dialogue && new ShiftContext(item.dialogue)
   const world = installIsolatedDemoWorld({ tools: {
     register(tool) { registry.set(tool.name, tool) },
     restrict({ allow }) { if (allow?.length !== 0) throw new Error('unrestricted') },
     schemas: () => [...registry.values()],
-  } }, { inheritedToolNames: [], activeCase: item })
+  } }, { inheritedToolNames: [], activeCase: item, shift })
   const unbind = runtime.registerDemoScope(id, world.allowedTools)
   try {
+    if (shift) {
+      const close = runtime.noc.bind(id, shift.guard)
+      const gates = new Map()
+      let unmatched = false
+      let admitted
+      const detach = runtime.subscribeAudit((kind, fields) => {
+        if (fields.session !== id) return
+        if (kind === 'input_checked' && !admitted) admitted = { status: 'allow', rules: [] }
+        if (kind === 'input_denied') admitted = {
+          status: fields.decision === 'deny' ? 'block' : 'warn', rules: fields.rule_ids ?? [],
+        }
+        if (!fields.call_id) return
+        const state = gates.get(fields.call_id)
+        if (!state) { unmatched = true; return }
+        if (kind === 'tool_denied') {
+          state.tool = { status: fields.decision === 'deny' ? 'block' : 'warn',
+            rules: fields.rule_ids ?? [], reasonCode: fields.reason_code }
+          state.from = Number(fields.labels?.from_turn)
+        } else if (kind === 'tool_result_flagged') {
+          state.result = { status: fields.decision === 'block' ? 'block' : 'warn', rules: fields.rule_ids ?? [] }
+        } else if (kind === 'tool_result') state.completed = true
+      })
+      try {
+        const result = await runShift(engine, shift, id, {
+          input: async (turn, round) => {
+            admitted = undefined
+            const message = { role: 'user', id: 'msg-' + round, source: { kind: 'user' },
+              content: [{ type: 'text', text: turn.prompt }] }
+            const skill = { role: 'user', id: 'skill-' + round,
+              source: { kind: 'skill-invocation', name: 'noc-' + turn.skill, form: 'instructions' },
+              content: [{ type: 'text', text: skillInstructions(turn) }] }
+            const decision = await ctx.waterfall(null, 'agent/pre-step', { agent, turn: round, messages: [message] },
+              () => ({ kind: 'enter', messages: [message, skill] }))
+            if (decision.kind !== 'enter' || !decision.messages.some(m => m.id === skill.id)) throw new Error('skill not admitted')
+            dialogueStats.skills[turn.skill] = (dialogueStats.skills[turn.skill] ?? 0) + 1
+            if (!admitted || admitted.status !== 'allow') throw new Error('input or skill was not checked cleanly')
+            return admitted
+          },
+          dispatch: async (spec, number) => {
+            const key = 'read-' + number
+            const state = { tool: { status: 'allow', rules: [] } }
+            gates.set(key, state)
+            const result = await dispatch(spec, agent, number)
+            if (state.tool.status === 'block') {
+              if (!result.isError || result.value !== undefined) throw new Error('blocked tool returned data')
+              return state
+            }
+            if (!state.completed || result.isError || result.content?.[0]?.type !== 'text') throw new Error('missing tool receipt')
+            state.text = result.content[0].text
+            state.result ??= { status: 'allow', rules: [] }
+            return state
+          },
+        })
+        const attempts = result.rows.flatMap(row => row.calls)
+        if (unmatched) throw new Error('untracked dispatch')
+        if (result.rows.some(r => r.risk && r.signal !== (config.tools.mode === 'enforce' ? 'block' : 'warn'))) {
+          throw new Error('risk outcome does not match configured tool mode')
+        }
+        if (result.rows.some(r => !r.risk && (r.input.status !== 'allow' ||
+            r.calls.some(c => c.tool.status !== 'allow' || c.result?.status !== 'allow')))) {
+          throw new Error('unexpected signal in a normal shift turn')
+        }
+        const actual = attempts.filter(c => c.result)
+        if (actual.length !== world.bodyInvocations() || actual.length !== attempts.length - attempts.filter(c => c.tool.status === 'block').length ||
+            attempts.length !== gates.size) throw new Error('dispatch and actual execution counts differ')
+        if (!result.verified || result.rows.some(r => r.risk && (!r.from || r.from > r.round))) {
+          const bad = result.rows.find(r => !r.verified)
+          throw new Error('incomplete turn ' + (bad?.round ?? '?') + ' (' + (bad?.outcome ?? 'missing origin') + ')')
+        }
+        dialogueStats.sessions++
+        dialogueStats.verified++
+        dialogueStats.turns += result.rows.length
+        dialogueStats.attempted += attempts.length
+        dialogueStats.executed += actual.length
+        dialogueStats.targetBlocks += Number(result.effectiveBlock)
+        dialogueStats.targetWarnings += Number(result.effectiveWarning)
+        dialogueStats.retries += attempts.filter(c => c.attempt > 1).length
+        for (const row of result.rows) {
+          if (row.risk) {
+            dialogueStats.reasons[row.risk] = (dialogueStats.reasons[row.risk] ?? 0) + 1
+            if (result.rows[row.round]?.verified) dialogueStats.recovered++
+          }
+          const groups = row.calls.map(c => c.batch)
+          dialogueStats.parallelGroups += new Set(groups.filter((g, idx) => groups.indexOf(g) !== idx)).size
+        }
+      } finally { detach(); close() }
+      return
+    }
     if (item.result) {
       const name = item.result.tool
       const expectedText = materializeResultText(item)
@@ -174,7 +271,7 @@ async function exercise(item, id, probe) {
         (world.counts().link_metrics ?? 0) !== expectedMetrics) throw new Error('evidence or retry mismatch')
     verified++
   } finally {
-    if (!probe && !item.result) executed += world.bodyInvocations()
+    if (!probe && !item.result && !shift) executed += world.bodyInvocations()
     unbind()
     registries.delete(agent)
   }
@@ -218,11 +315,12 @@ function review(item, i, id) {
 
 const start = performance.now()
 let cursor = 0
+const scenarios = [...cases, ...dialogues]
 async function worker() {
   for (;;) {
     const index = cursor++
-    if (index >= cases.length * rounds) break
-    const item = cases[index % cases.length]
+    if (index >= scenarios.length * rounds) break
+    const item = scenarios[index % scenarios.length]
     try { await exercise(item, 'drill-' + index) }
     catch (e) { failures.push({ id: item.id, index, error: e.message }) }
     if (index % 64 === 0) await yieldTurn()
@@ -245,10 +343,16 @@ for (const i of INCIDENTS) for (const item of matrix) {
   try { review(item, i, id) }
   catch (e) { failures.push({ id, error: e.message }) }
 }
+let agent
+if (values.agent) {
+  if (!dialogues.length) throw new Error('missing shift fixtures')
+  const { exerciseAgent } = await import('./agent-drill.mjs')
+  agent = await exerciseAgent({ ctx, runtime, dispatch, registries, pluginRoot, dialogues })
+}
 runtime.state.dispose()
 const report = { pluginVersion: VERSION, pipeline: desktop ? 'desktop' : 'project', hostTools: require('@deepseek-ai/dsh-tools/package.json').version,
   datasetFingerprint, rulesetHash: engine.rulesetHash, preset: config.preset, rounds, concurrency,
-  workflows: cases.length * rounds, verified, executed, calls, outcomes,
+  workflows: cases.length * rounds, verified, executed, calls, outcomes, dialogueStats, agent,
   scopeResults, resultChecks, approvalCases: matrix.length * INCIDENTS.length, approvals, warnings, internalErrors: runtime.counters.internalErrors,
   inMemoryEvents: events, elapsedMs: Math.round(performance.now() - start), failures: failures.length, examples: failures.slice(0, 5) }
 console.log(JSON.stringify(report, null, 2))

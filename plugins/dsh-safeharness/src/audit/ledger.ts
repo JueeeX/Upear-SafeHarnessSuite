@@ -41,6 +41,7 @@ import {
   unlinkSync,
 } from 'node:fs'
 import { open } from 'node:fs/promises'
+import type { BigIntStats } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
@@ -73,6 +74,8 @@ const CHUNK_BYTES = 64 * 1024
 const MAX_LINE_BYTES = 1024 * 1024
 /** Yield both the event loop and the file lock between groups in a burst. */
 const MAX_WRITES_PER_LOCK = 128
+/** Only admit immediate follow-up writes within a small slice. Never wait on a timer or host work. */
+const MAX_HANDOFF_MS = 16
 /** Recursion cap for {@link recoverTailSync}'s broken-line trimming. */
 const MAX_RECOVERY_TRIMS = 16
 
@@ -205,6 +208,8 @@ function matchesQuery(record: LedgerRecord, query: AuditQuery): boolean {
 }
 
 const LOCK_RETRY_LIMIT = 30
+/** Progress by other writers may reset backoff, but cannot extend the wait indefinitely. */
+const LOCK_PROGRESS_LIMIT_MS = 1_200
 const LOCK_STALE_MS = 10_000
 
 /** Non-blocking delay for lock contention backoff (never freezes the Node event loop; 1.27.0). */
@@ -219,24 +224,41 @@ function sleepMs(ms: number): Promise<void> {
  * forking the hash chain. Uses non-blocking backoff when contended and evicts stale
  * lockfiles left by crashed processes (1.27.0).
  */
-async function withAppendLockAsync<T>(activePath: string, fn: () => T): Promise<T> {
+async function withAppendLockAsync(activePath: string, drain: () => boolean): Promise<boolean> {
   const lockPath = `${activePath}.lock`
-  let acquired = false
-  for (let attempt = 0; attempt < LOCK_RETRY_LIMIT; attempt += 1) {
+  let acquired: BigIntStats | undefined
+  let previousOwner: BigIntStats | undefined
+  let sharing = false
+  let transient = 0
+  const deadline = performance.now() + LOCK_PROGRESS_LIMIT_MS
+  for (let attempt = 0; attempt < LOCK_RETRY_LIMIT && performance.now() < deadline; attempt += 1) {
     try {
       const fd = openSync(lockPath, 'wx', 0o600)
-      closeSync(fd)
-      acquired = true
+      try { acquired = fstatSync(fd, { bigint: true }) }
+      finally { closeSync(fd) }
       break
     } catch (error) {
-      const code = (error as { code?: unknown }).code
+      const { code, syscall } = error as NodeJS.ErrnoException
+      // On Windows an exclusive create can meet another writer's pending delete.
+      // Retry the create itself only. Never reinterpret a failed ledger write.
+      if (process.platform === 'win32' && syscall === 'open' && code === 'EPERM' && ++transient <= 2) {
+        sharing = true
+        await sleepMs(2)
+        continue
+      }
       if (code !== 'EEXIST') throw error
+      sharing = true
       try {
-        const age = Date.now() - statSync(lockPath).mtimeMs
+        const current = statSync(lockPath, { bigint: true })
+        const age = Date.now() - Number(current.mtimeMs)
         if (age > LOCK_STALE_MS) {
           unlinkSync(lockPath)
           continue
         }
+        if (previousOwner && (previousOwner.ino !== current.ino || previousOwner.birthtimeNs !== current.birthtimeNs)) {
+          attempt = 0
+        }
+        previousOwner = current
       } catch {
         continue
       }
@@ -245,15 +267,31 @@ async function withAppendLockAsync<T>(activePath: string, fn: () => T): Promise<
     }
   }
   if (!acquired) throw Object.assign(new Error('audit writer lock busy'), { code: 'EBUSY' })
+  const owner = acquired
+  const stillOwner = () => {
+    try {
+      const current = statSync(lockPath, { bigint: true })
+      return current.ino === owner.ino && current.dev === owner.dev && current.birthtimeNs === owner.birthtimeNs &&
+        current.mtimeNs === owner.mtimeNs && current.size === 0n
+    } catch { return false }
+  }
   try {
-    return fn()
+    const until = performance.now() + MAX_HANDOFF_MS
+    while (drain()) {
+      // A caller awaiting an audit, then immediately auditing the next tool,
+      // may enqueue through an async wrapper. No ledger descriptor is open.
+      await Promise.resolve()
+      await Promise.resolve()
+      if (performance.now() >= until || !stillOwner()) break
+    }
   } finally {
     try {
-      unlinkSync(lockPath)
+      if (stillOwner()) unlinkSync(lockPath)
     } catch {
       // A stale lock is recovered by the next writer.
     }
   }
+  return sharing
 }
 
 /**
@@ -505,12 +543,20 @@ class FileLedger implements Ledger {
   private async drainPending(): Promise<void> {
     this.flushScheduled = false
     const batch = this.pending.splice(0, this.pending.length)
-    for (let start = 0; start < batch.length; start += MAX_WRITES_PER_LOCK) {
-      const end = Math.min(start + MAX_WRITES_PER_LOCK, batch.length)
+    for (let start = 0; start < batch.length;) {
+      const limit = start + MAX_WRITES_PER_LOCK
+      let end = Math.min(limit, batch.length)
       let written = start
+      let sharing = false
       try {
         if (!this.state.writable) mkdirSync(this.options.dir, { recursive: true })
-        await withAppendLockAsync(this.activePath, () => {
+        sharing = await withAppendLockAsync(this.activePath, () => {
+          if (start === end) {
+            if (this.closing || !this.pending.length) return false
+            // A drain is already scheduled for anything we leave in pending.
+            batch.push(...this.pending.splice(0, limit - end))
+            end = batch.length
+          }
           if (!this.state.writable) this.openSink()
           else this.syncTailFromDiskLocked()
           let fd: number | undefined
@@ -534,6 +580,9 @@ class FileLedger implements Ledger {
           } finally {
             closeFile()
           }
+          // Never acknowledge a row until its write and descriptor close succeed.
+          for (; start < end; start++) batch[start]!.resolve()
+          return end === batch.length && end < limit && !this.closing
         })
       } catch (error) {
         // A close failure after the last append leaves the group uncertain.
@@ -543,8 +592,11 @@ class FileLedger implements Ledger {
         for (let i = complete; i < batch.length; i++) batch[i]!.reject(this.recordFailure('write', error))
         return
       }
-      for (let i = start; i < end; i++) batch[i]!.resolve()
-      if (end < batch.length) await new Promise<void>(resolve => setImmediate(resolve))
+      if (start < batch.length || this.pending.length) {
+        // After actual contention give peers a retry opportunity before re-acquiring.
+        if (sharing) await sleepMs(2)
+        else await new Promise<void>(resolve => setImmediate(resolve))
+      }
     }
   }
 

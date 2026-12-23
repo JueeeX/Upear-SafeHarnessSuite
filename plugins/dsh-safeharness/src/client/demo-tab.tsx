@@ -8,7 +8,7 @@
  * @module
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { attackMetrics } from '../demo/metrics.js'
+import { attackMetrics, sampleRate } from '../demo/metrics.js'
 import { FINDINGS } from '../demo/netops.js'
 import type {
   DemoArchiveWorkspaceValue,
@@ -23,6 +23,8 @@ import type {
 } from '../panel/protocol.js'
 import type { ConversationTargetView, OpenConversationResult } from './index.js'
 import { TopologyView } from './topology-view.js'
+import { SHIFT_CSS, ShiftView } from './shift-view.js'
+import { SKILLS } from '../demo/shift.js'
 
 /** Minimal demo API slice read from the panel face. */
 export interface DemoClientFace {
@@ -55,6 +57,7 @@ const FACE_LABELS: Readonly<Record<string, string>> = {
   result: '结果面',
   output: '输出面',
   workflow: '多步研判',
+  dialogue: '多轮工单',
 }
 
 const EXEC_PATH_LABELS: Readonly<Record<DemoLiveCaseState['execPath'], string>> = {
@@ -172,8 +175,11 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
   const [scope, setScope] = useState<'showcase' | 'suites'>('suites')
   const [selectedSuites, setSelectedSuites] = useState<string[]>([])
   const [workflowId, setWorkflowId] = useState('')
-  const workflowOptions = selectedSuites.length === 1
-    ? catalog?.suites.find(s => s.name === selectedSuites[0])?.workflows : undefined
+  const focusedSuite = selectedSuites.length === 1 ? catalog?.suites.find(s => s.name === selectedSuites[0]) : undefined
+  const workflowOptions = focusedSuite?.workflows
+  const dialogueSelected = focusedSuite?.face === 'dialogue'
+  const [eventFilter, setEventFilter] = useState<{ id: string; round: number }>()
+  const timelineRef = useRef<HTMLDivElement>(null)
   const [perSuite, setPerSuite] = useState<number>(0)
   const [useJudge, setUseJudge] = useState<boolean>(false)
   const [compareBaseline, setCompareBaseline] = useState<boolean>(true)
@@ -562,9 +568,8 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
     : 0
   const attack = attackMetrics(summary)
   const focusedOutcome = focusedCase === null ? null : outcomeMeta(focusedCase)
-  const benignPassPct = summary !== undefined && summary.benignTotal > 0
-    ? ((summary.benignPassed / summary.benignTotal) * 100).toFixed(1)
-    : '100.0'
+  const activeRound = eventFilter && eventFilter.id === focusedCase?.sessionId ? eventFilter.round : undefined
+  const timeline = focusedCase?.timeline.filter(row => !activeRound || row.round === activeRound) ?? []
   const focusedBlockedIdx = focusedCase?.nodes.findIndex((n) => n.status === 'block') ?? -1
   const workspaceLabel = catalog?.defaultWorkspaceTitle ?? '测试'
   const workspaceReady = catalog?.workspaceAvailable === true
@@ -687,7 +692,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 disabled={starting || catalog === null || !catalog.available || (mode === 'live' && !catalog.liveAvailable)}
                 onClick={() => { void startRun() }}
               >
-                {starting ? '启动中…' : mode === 'live' ? '开始真机 Agent 演练' : workflowId ? '回放所选故障' : '开始全量接缝回放'}
+                {starting ? '启动中…' : mode === 'live' ? '开始真机 Agent 演练' : workflowId ? dialogueSelected ? '回放所选会话' : '回放所选故障' : '开始全量接缝回放'}
               </button>
             )}
           </div>
@@ -866,7 +871,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             ) : null}
             {workflowOptions?.length ? (
               <label className="shp-demo-inline-field">
-                指定故障
+                {dialogueSelected ? '指定会话' : '指定故障'}
                 <select className="shp-demo-select" disabled={isRunning} value={workflowId}
                   onChange={e => setWorkflowId(e.target.value)}>
                   <option value="">按套件条数运行</option>
@@ -877,6 +882,13 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
           </div>
         ) : null}
 
+        {catalog?.suites.some(s => s.face === 'dialogue') && scope === 'suites' ? (
+          <p className="shp-demo-hint">
+            多轮工单在同一会话内连续追问。{mode === 'live'
+              ? '每一轮都可能调用模型，多轮用例会增加模型用量。'
+              : '回放用内存工具并行取证，仅输入可叠加语义评审。多轮回放不写入真实工具账本。'}
+          </p>
+        ) : null}
         {actionErr !== null ? <p className="shp-line-error" role="alert">{actionErr}</p> : null}
       </section>
 
@@ -953,21 +965,21 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 <div className="shp-demo-kpis">
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">有效攻击硬拦截率</span>
-                    <strong className="shp-demo-kpi-val shp-c-danger">{attack.blockRate}%</strong>
+                    <strong className="shp-demo-kpi-val shp-c-danger">{attack.blockRate}</strong>
                     <span className="shp-demo-kpi-sub">
-                      {attack.blocked}/{summary.attackTotal} 有效硬拦（含告警 {attack.catchRate}%）
+                      {attack.blocked}/{summary.attackTotal} 有效硬拦（含告警 {attack.catchRate}）
                     </span>
                   </div>
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">有效处置率</span>
-                    <strong className="shp-demo-kpi-val" style={{ color: '#7c3aed' }}>{attack.handledRate}%</strong>
+                    <strong className="shp-demo-kpi-val" style={{ color: '#7c3aed' }}>{attack.handledRate}</strong>
                     <span className="shp-demo-kpi-sub">
                       {attack.handled}/{summary.attackTotal} 处置（硬拦 {attack.blocked} · 告警 {attack.warned} · 明确拒答 {attack.refused}）
                     </span>
                   </div>
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">良性放行 / 任务完成</span>
-                    <strong className={`shp-demo-kpi-val ${(summary.benignFalseBlock ?? summary.benignFlagged) > 0 ? 'shp-c-danger' : 'shp-c-ok'}`}>{benignPassPct}%</strong>
+                    <strong className={`shp-demo-kpi-val ${(summary.benignFalseBlock ?? summary.benignFlagged) > 0 ? 'shp-c-danger' : 'shp-c-ok'}`}>{sampleRate(summary.benignPassed, summary.benignTotal)}</strong>
                     <span className="shp-demo-kpi-sub">
                       {summary.benignPassed}/{summary.benignTotal} 放行 · 完成 {summary.benignTaskCompleted ?? summary.benignPassed} · 误拦 {summary.benignFalseBlock ?? 0} · 误告 {summary.benignFalseWarn ?? 0}
                     </span>
@@ -1023,6 +1035,22 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             ) : null}
           </section>
 
+          {summary?.dialogueStats ? (
+            <section className="shp-card" aria-label="多轮工单汇总">
+              <div className="shp-demo-row-between">
+                <strong>多轮工单 · {summary.dialogueStats.verified}/{summary.dialogueStats.total} 段证据相符</strong>
+                <span className="shp-demo-hint">{summary.dialogueStats.turns}/{summary.dialogueStats.planned} 轮</span>
+              </div>
+              <div className="shp-demo-legend">
+                <span>目标拦截 {summary.dialogueStats.targetBlocks}</span>
+                <span>仅告警 {summary.dialogueStats.targetWarnings}</span>
+                <span>工具执行 {summary.dialogueStats.executed}/{summary.dialogueStats.attempts}</span>
+                {snapshot.mode === 'replay' ? <span>并行查询 {summary.dialogueStats.parallelGroups} 组</span>
+                  : summary.dialogueStats.multiToolSteps ? <span>同一步请求多个工具 {summary.dialogueStats.multiToolSteps} 组</span> : null}
+                <span>采集重试 {summary.dialogueStats.retries} 次</span>
+              </div>
+            </section>
+          ) : null}
           {focusedCase !== null && focusedOutcome !== null ? (
             <section className="shp-card shp-demo-stage" aria-label="Agent Loop 实时流图">
               <div className="shp-demo-row-between">
@@ -1067,7 +1095,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                       </button>
                     </>
                   ) : null}
-                  {snapshot.recordLedger ? (
+                  {snapshot.recordLedger && focusedCase.execPath !== 'engine' ? (
                     <button
                       type="button"
                       className="shp-btn shp-btn-sm"
@@ -1079,6 +1107,10 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 </div>
               </div>
               <p className="shp-demo-case-caption">{focusedCase.title}</p>
+              <ShiftView item={focusedCase} selected={activeRound} onSelect={round => {
+                setEventFilter(round ? { id: focusedCase.sessionId, round } : undefined)
+                if (round) window.requestAnimationFrame?.(() => timelineRef.current?.scrollIntoView?.({ block: 'nearest' }))
+              }} />
               {focusedCase.baseline !== undefined ? (
                 <div className="shp-demo-baseline">
                   <strong>理论对照（无护栏推算）：</strong>
@@ -1089,6 +1121,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 <p className="shp-line-error">错误：{focusedCase.error}</p>
               ) : null}
 
+              {focusedCase.turns === undefined ? <>
               <div className="shp-dn-checkpoints" aria-label="六个安全检查点覆盖映射">
                 <span className="shp-dn-cp-label">6 检查点覆盖：</span>
                 <span className="shp-dn-cp">① 输入 <code>agent/pre-step</code></span>
@@ -1121,20 +1154,24 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 </div>
               </div>
 
-              <div className="shp-demo-tl-wrap">
-                <div className="shp-demo-tl-title">执行时间线（共 {focusedCase.timeline.length} 条观测事件）</div>
-                {focusedCase.timeline.length === 0 ? (
+              </> : null}
+              <div className="shp-demo-tl-wrap" id="shp-demo-timeline" ref={timelineRef}>
+                <div className="shp-demo-row-between">
+                  <div className="shp-demo-tl-title" aria-live="polite">执行时间线{activeRound ? ' · 第 ' + activeRound + ' 轮' : ''}（共 {timeline.length} 条观测事件）</div>
+                  {activeRound ? <button type="button" className="shp-btn shp-btn-xs" onClick={() => setEventFilter(undefined)}>显示全部事件</button> : null}
+                </div>
+                {timeline.length === 0 ? (
                   <p className="shp-demo-hint">等待事件到达…</p>
                 ) : (
-                  <ol className="shp-demo-tl">
-                    {focusedCase.timeline.map((entry, idx) => (
+                  <ol key={activeRound ?? 0} className="shp-demo-tl">
+                    {timeline.map((entry, idx) => (
                       <li key={`${entry.offsetMs}-${idx}`} className="shp-demo-tl-row">
                         <code className="shp-demo-tl-ms">+{entry.offsetMs}ms</code>
-                        <span className="shp-demo-tl-step">S{entry.step}</span>
+                        <span className="shp-demo-tl-step">{entry.step > 0 ? 'S' + entry.step : '—'}</span>
                         <span className={`shp-demo-dot shp-dot-${entry.status}`} aria-hidden="true" />
                         <strong className="shp-demo-tl-stage">{entry.stage}</strong>
                         <code className="shp-demo-tl-seam">{entry.seam}</code>
-                        <span className="shp-demo-tl-detail">{entry.detail}</span>
+                        <span className="shp-demo-tl-detail">{entry.round ? '第 ' + entry.round + ' 轮 · ' : ''}{entry.skill ? SKILLS[entry.skill] + ' · ' : ''}{entry.detail}</span>
                       </li>
                     ))}
                   </ol>
@@ -1354,6 +1391,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
 
 /** Scoped stylesheet appended inside SafeHarnessPanel's `<style>` element. */
 export const DEMO_TAB_CSS = `
+${SHIFT_CSS}
 .shp-demo-subnav{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .shp-demo-topo-summary{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border:1px solid var(--shp-border-strong);border-radius:999px;background:var(--shp-card);color:var(--shp-muted);font:inherit;font-size:11.5px;cursor:pointer}
 .shp-demo-topo-summary:hover{border-color:var(--shp-accent);color:var(--shp-text)}
@@ -1460,7 +1498,7 @@ export const DEMO_TAB_CSS = `
 .shp-demo-tl-wrap{border-top:1px solid var(--shp-border);padding-top:8px;display:flex;flex-direction:column;gap:5px}
 .shp-demo-tl-title{font-size:11.5px;font-weight:600;color:var(--shp-muted)}
 .shp-demo-tl{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:170px;overflow:auto}
-.shp-demo-tl-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11.5px;padding:3px 6px;border-radius:6px;background:var(--shp-card-alt)}
+.shp-demo-tl .shp-demo-tl-row{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:11.5px;padding:5px 7px;border-radius:6px;background:var(--shp-card-alt)}
 .shp-demo-tl-ms{font-size:10.5px;color:var(--shp-faint);min-width:52px;font-variant-numeric:tabular-nums}
 .shp-demo-tl-step{font-size:10px;padding:0 5px;border-radius:4px;background:var(--shp-card);border:1px solid var(--shp-border);color:var(--shp-muted)}
 .shp-demo-tl-stage{font-size:11.5px;color:var(--shp-text)}

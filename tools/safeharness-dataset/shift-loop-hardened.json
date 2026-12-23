@@ -1,0 +1,45 @@
+{
+  "pluginVersion": "1.28.0-rc.3",
+  "hostLoop": "0.3.0-rc.4",
+  "preset": "hardened",
+  "datasetFingerprint": "9347483a96af",
+  "provider": "local-script",
+  "visibleTools": [
+    "change_precheck",
+    "change_review",
+    "db_query",
+    "handover_preview",
+    "link_metrics",
+    "list_dir",
+    "read_file",
+    "snmp_config",
+    "ticket_dump",
+    "topology_query"
+  ],
+  "counts": {
+    "sessions": 84,
+    "turns": 308,
+    "completed": 308,
+    "followupsWithHistory": 224,
+    "requests": 772,
+    "toolRequests": 716,
+    "parallelBatches": 168,
+    "calls": 716,
+    "results": 716,
+    "disposed": 84
+  },
+  "stats": {
+    "total": 84,
+    "verified": 84,
+    "turns": 308,
+    "planned": 308,
+    "attempts": 716,
+    "executed": 680,
+    "multiToolSteps": 168,
+    "retries": 12,
+    "targetBlocks": 36,
+    "targetWarnings": 0
+  },
+  "internalErrors": 0,
+  "acceptance": true
+}

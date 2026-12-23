@@ -36,6 +36,7 @@ import { judgeCallOf } from './llm.js'
 import { agentIdOf, argsByteLength, blocksText, callIdOf, sessionCreatedAtOf, sessionIdOf, sessionTitleOf, sessionWorkspaceOf, toolResultViewOf, toolViewOf } from './context.js'
 import { observeSessionApproval, observeSessionSandbox } from './sandbox.js'
 import { bindingsFor } from './approval-bindings.js'
+import { nocOperation, type NocOperation, type NocPermit, type NocSession } from '../engine/noc.js'
 
 /** Maximum workspace-local script file size inspected statically before execution (64 KiB). */
 const MAX_SCRIPT_PRECHECK_BYTES = 64 * 1024
@@ -135,6 +136,9 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   })
 
   const executions = new WeakMap<object,Runtime>()
+  const scopedCalls = new WeakMap<ToolExecution, {
+    session: NocSession; version: number; op: NocOperation; permit?: NocPermit
+  }>()
   /** Executions that actually reached SafeHarness's `tools/pre-execute` hook (1.27.0). */
   const preExecutedExecs = new WeakSet<object>()
   function forExec(exec: ToolExecution) {
@@ -206,9 +210,32 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       const view = toolViewOf(exec, runtime.config, ctx.tools)
       const session = runtime.state.view(sessionId)
       const decision = runtime.engine.evaluateTool(view, session)
-      // Attempts advance the trail even when denied: a model hammering a denied
-      // call is exactly the trajectory a chain rule should still see.
+      // All attempts, including a business-scope refusal, advance the ordinary trail.
       if (cfg.trajectory) runtime.state.recordToolCall(sessionId, view)
+      const ticket = root.noc?.get(sessionId)
+      const op = nocOperation(!!ticket, view.name, view.tags)
+      if (op && decision.kind !== 'deny') {
+        const risk = op === 'invalid' ? { code: 'noc_invalid', from: 0 } : !ticket
+          ? { code: 'noc_unbound', from: 0 } : ticket.inspect(op, view.arguments)
+        if (risk) {
+          const fields = {
+            ...runtime.sessionFields(sessionId, agentId), tool: view.name, call_id: view.callId,
+            reason_code: risk.code, rule_ids: [risk.code], severity: 'high' as const, category: 'noc_scope',
+            args_sha256: contentDigest(view.arguments).sha256,
+            labels: { from_turn: String(risk.from), turn: String(ticket?.round ?? 0) },
+          }
+          if (cfg.mode === 'enforce') {
+            runtime.count('deny', sessionId)
+            try { await runtime.auditStrict('tool_denied', { ...fields, decision: 'deny' }) }
+            catch { runtime.counters.auditBlocked++ }
+            return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+          }
+          runtime.count('warn', sessionId)
+          runtime.audit('tool_denied', { ...fields, decision: 'warn' })
+        } else if (ticket && op !== 'invalid') {
+          scopedCalls.set(exec, { session: ticket, version: ticket.version, op })
+        }
+      }
 
       const base = {
         ...runtime.sessionFields(sessionId, agentId),
@@ -422,7 +449,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       // If `tools/pre-execute` was bypassed (e.g. a later third-party prepend plugin
       // short-circuited `next()`), record an explicit bypass-catch audit line.
       const skipped = !preExecutedExecs.has(exec)
-      if (skipped || reasonCode === 'approval_binding_invalid' || reasonCode === 'audit_unavailable') {
+      if (skipped || reasonCode.startsWith('noc_') || reasonCode === 'approval_binding_invalid' || reasonCode === 'audit_unavailable') {
         try {
           runtime.audit('tool_denied', {
             ...runtime.sessionFields(sid, agentIdOf(exec.agent)),
@@ -447,7 +474,12 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       if (inDemoScope && root.isDemoToolAllowed?.(sid, exec.name) === false) {
         return TOOL_DENIAL_TEXT
       }
-      if (cfg.mode !== 'enforce') return undefined
+      const pending = scopedCalls.get(exec)
+      if (cfg.mode !== 'enforce') {
+        if (pending && pending.session === root.noc?.get(sid) && pending.session.version === pending.version &&
+            !pending.session.inspect(pending.op, exec.arguments)) pending.permit = pending.session.start(pending.op)
+        return undefined
+      }
       if (!runtime.ledgerPermitsEnforcement()) {
         runtime.counters.auditBlocked += 1
         return denyFromGuard('audit_unavailable')
@@ -463,6 +495,14 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         return denyFromGuard(ReasonCode.ToolArgsTooLarge)
       }
       const view = toolViewOf(exec, runtime.config, ctx.tools)
+      const ticket = root.noc?.get(sid)
+      const op = nocOperation(!!ticket, view.name, view.tags)
+      if (pending || op) {
+        if (!pending || !ticket || pending.session !== ticket || pending.version !== ticket.version ||
+            pending.op !== op || pending.permit) return denyFromGuard('noc_changed')
+        const risk = ticket.inspect(pending.op, exec.arguments)
+        if (risk) return denyFromGuard(risk.code, [risk.code])
+      }
       if (cfg.denyTags.length > 0) {
         const deniedTag = cfg.denyTags.find((tag) => view.tags.includes(tag))
         if (deniedTag !== undefined) return denyFromGuard(ReasonCode.ToolTag, [deniedTag])
@@ -518,6 +558,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
           if (violation !== undefined) return denyFromGuard(ReasonCode.ToolArgument, [violation.schema])
         }
       }
+      if (pending) pending.permit = pending.session.start(pending.op)
       return undefined
     } catch {
       // A throwing guard must never become an allow.
@@ -761,6 +802,11 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
   // ---------------------------------------------------------------------------
   ctx.on('tools/result', (exec, result: ToolExecutionResult) => {
     try {
+      const pending = scopedCalls.get(exec)
+      scopedCalls.delete(exec)
+      if (pending?.permit && root.noc?.get(sessionIdOf(exec.agent)) === pending.session) {
+        pending.session.complete(pending.permit, !result.isError && !exec.signal?.aborted, result.value)
+      }
       const runtime = forExec(exec)
       runtime.state.noteCheckedToolCall(callIdOf(exec), sessionIdOf(exec.agent))
       const start = startedAt.get(exec)

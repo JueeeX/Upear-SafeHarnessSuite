@@ -10,7 +10,7 @@
  * text + parsed field values).
  * @module
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -537,6 +537,50 @@ describe('serialized writes', () => {
     } finally {
       warning.mockRestore()
       await ledger.close()
+    }
+  })
+
+  it('rechecks ownership after an awaited append and never removes a replacement lock', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const ledger = createLedger(optionsFor(dir, { required: true }))
+    const lock = ledgerFile(dir) + '.lock'
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      await ledger.append('tool_checked', { session: 'before' })
+      // Keep the original inode alive, even on filesystems with coarse timestamps.
+      if (existsSync(lock)) renameSync(lock, lock + '.previous')
+      writeFileSync(lock, '', 'utf8')
+      await expect(ledger.append('tool_checked', { session: 'blocked' })).rejects.toThrow(/audit ledger/u)
+      expect(existsSync(lock)).toBe(true)
+      expect(ledger.stats.records).toBe(1)
+      rmSync(lock)
+      await ledger.append('tool_checked', { session: 'after' })
+      expect((await ledger.query()).map(row => row.session)).toEqual(['before', 'after'])
+      expect(await ledger.verifyChain()).toMatchObject({ ok: true, checked: 2 })
+    } finally {
+      warning.mockRestore()
+      await ledger.close()
+    }
+    expect(existsSync(lock)).toBe(false)
+  })
+
+  it('serializes awaited steps from two independent writers and drains their follow-ups on close', async () => {
+    const dir = join(makeTempRoot(), 'ledger')
+    const writers = ['north', 'south'].map(session => ({ session, ledger: createLedger(optionsFor(dir)) }))
+    await Promise.all(writers.map(async ({ session, ledger }) => {
+      for (let i = 0; i < 24; i++) {
+        await ledger.append('tool_checked', { session, call_id: String(i) })
+        ledger.appendBestEffort('tool_result', { session, call_id: String(i) })
+      }
+      await ledger.close()
+    }))
+    const reader = writers[0]!.ledger
+    expect(existsSync(ledgerFile(dir) + '.lock')).toBe(false)
+    expect(await reader.verifyChain()).toMatchObject({ ok: true, checked: 96 })
+    const records = await reader.query({ limit: 96 })
+    for (const { session } of writers) {
+      expect(records.filter(row => row.session === session).map(row => [row.kind, row.call_id])).toEqual(
+        Array.from({ length: 24 }, (_, i) => [['tool_checked', String(i)], ['tool_result', String(i)]]).flat())
     }
   })
 

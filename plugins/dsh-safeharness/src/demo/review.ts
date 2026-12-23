@@ -45,7 +45,7 @@ export function inspectRead(engine: Engine, spec: DemoToolSpec, sessionId: strin
   const tags = resolveTags(spec.name, cfg.tagOverrides)
   const decision = engine.evaluateTool({ ...spec, tags, argsBytes: Buffer.byteLength(JSON.stringify(spec.arguments)) },
     { sessionId, trail, totalCalls: trail.length })
-  trail.push({ name: spec.name, seq: trail.length + 1, tags })
+  if (cfg.trajectory) trail.push({ name: spec.name, seq: trail.length + 1, tags })
   if (decision.kind === 'deny' || decision.kind === 'ask') {
     const status = cfg.mode === 'warn' ? 'warn' : decision.kind === 'ask' ? 'ask' : 'block'
     return { status, rules: decision.ruleIds, reasonCode: decision.reasonCode }

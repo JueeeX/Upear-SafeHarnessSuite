@@ -3,7 +3,7 @@
  *
  * Combines the single-source-of-truth {@link BUILTIN_SANDBOX_TOOLS} list, any dynamic
  * tool names referenced by the loaded business dataset, live global host tool schemas
- * from `ctx.tools.schemas()`, SafeHarness's own policy classifiers (`resolveTags`,
+ * from `ctx.tools.getAll()` or `schemas()`, SafeHarness's own policy classifiers (`resolveTags`,
  * `matchNamePattern`, `shouldScanSql`), cross-step trajectory chains, and per-tool
  * counters rolled up from the latest {@link DemoRunSnapshot}.
  *
@@ -19,7 +19,7 @@ import type { DemoSuite } from './dataset.js'
 import { BUILTIN_SANDBOX_TOOLS, DEMO_SYSTEM_INSTRUCTION, RESERVED_TRANSPORT } from './sandbox-tools.js'
 import type { DemoLiveCaseState } from './observer.js'
 
-/** Minimal structural shape read from DSH `ctx.tools.schemas()`. */
+/** Minimal structural shape read from DSH `ctx.tools.getAll()` or `ctx.tools.schemas()`. */
 export interface HostToolSchemaLike {
   readonly name: string
   readonly description?: string
@@ -263,8 +263,9 @@ export function buildTopologySnapshot(input: {
   }
   for (const item of cases) {
     if (item.status !== 'done') continue
-    if (item.drillSteps) {
-      for (const step of item.drillSteps) {
+    const detailed = item.turns?.flatMap(t => t.calls) ?? item.drillSteps
+    if (detailed) {
+      for (const step of detailed) {
         const row = bumpStats(step.name)
         row.total += 1
         if (step.result) row.executed += 1
@@ -316,7 +317,7 @@ export function buildTopologySnapshot(input: {
     })
   }
 
-  // 2) Dynamic synthetic tools discovered in the business dataset outside the 5 built-ins.
+  // 2) Dynamic synthetic tools discovered outside the built-in roster.
   let sandboxDynamic = 0
   for (const [name, count] of [...datasetCounts.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     if (builtinNames.has(name) || name === RESERVED_TRANSPORT) continue

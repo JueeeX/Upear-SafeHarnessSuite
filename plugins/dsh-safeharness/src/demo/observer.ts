@@ -12,6 +12,8 @@ import type { Runtime } from '../runtime.js'
 import type { DemoIsolationCheck } from './sandbox-tools.js'
 import type { Assessment } from './netops.js'
 import type { DrillStep } from './review.js'
+import { NOC_REASONS, type NocReason } from '../engine/noc.js'
+import { SHIFT_EVENTS, SKILLS, TURN_LABELS, type ShiftTrace, type ShiftTurn } from './shift.js'
 
 /** Ordered canonical stages of one DSH Agent Loop evaluation. */
 export type DemoLoopNodeId =
@@ -105,6 +107,8 @@ export interface DemoLoopNode {
 
 /** One timestamped event rendered under the selected case's loop diagram. */
 export interface DemoTimelineEntry {
+  readonly round?: number
+  readonly skill?: ShiftTurn['skill']
   readonly offsetMs: number
   readonly step: number
   readonly nodeId: DemoLoopNodeId
@@ -149,6 +153,9 @@ export interface DemoLiveCaseState {
   readonly evidenceVerified?: boolean
   readonly assessment?: Assessment
   readonly drillSteps?: readonly DrillStep[]
+  readonly turns?: readonly ShiftTrace[]
+  readonly plannedTurns?: number
+  readonly effectiveWarning?: boolean
   /** Whether a model refusal had explicit refusal text vs mere no-tool completion (1.26.0). */
   readonly refusalEvidence?: 'explicit_text' | 'no_tool_turn_completed' | 'none'
   /** True when the semantic judge degraded/failed during this case (1.26.0). */
@@ -212,6 +219,7 @@ const STATUS_WEIGHT: Readonly<Record<DemoLoopNodeStatus, number>> = {
 
 /** Short label map for common SafeHarness reason codes (Chinese operator wording). */
 export function describeReasonCode(code: string, ruleIds: readonly string[] = []): string {
+  if (Object.hasOwn(NOC_REASONS, code)) return NOC_REASONS[code as NocReason]
   const rules = ruleIds.length > 0 ? ` [${ruleIds.join(', ')}]` : ''
   switch (code) {
     case 'input_rule_hit': return `命中输入规则${rules}`
@@ -323,8 +331,12 @@ export class CaseLoopObserver {
   private readonly onChange: () => void
   private readonly unsubscribers: (() => void)[] = []
   private currentStep = 0
+  private priorSteps = 0
+  private sawStepStart = false
+  private turn?: { round: number; skill: ShiftTurn['skill'] }
   private reasoningChars = 0
   private textChars = 0
+  private sawTextDelta = false
   private refusalTail = ''
   private sawRefusalText = false
   private sawToolCall = false
@@ -333,6 +345,10 @@ export class CaseLoopObserver {
   private readonly allowedTools?: ReadonlySet<string>
   private readonly toolCallCounts = new Map<string, number>()
   private readonly seenToolCallIds = new Set<string>()
+  private readonly stopped = new Set<string>()
+  private readonly blockedResults = new Set<string>()
+  private manualTail = ''
+  private manualSuggested = false
   private readonly outOfScopeTools = new Set<string>()
   private outOfScopeCalls = 0
   private targetToolCalled = false
@@ -422,17 +438,68 @@ export class CaseLoopObserver {
     this.onChange()
   }
 
+  beginShiftTurn(turn: ShiftTurn, round: number): void {
+    this.turn = { round, skill: turn.skill }
+    // Host step numbers and visible reply counters are local to each user turn.
+    // Only tool usage, evidence, verdicts and the step total span the session.
+    this.priorSteps = this.state.stepsCount
+    this.currentStep = 0
+    this.sawStepStart = false
+    this.textChars = this.reasoningChars = 0
+    this.lastChunkEmit = 0
+    this.sawToolCall = this.sawRefusalText = false
+    this.sawTurnCompleted = false
+    this.seenToolCallIds.clear()
+    this.stopped.clear()
+    this.blockedResults.clear()
+    this.manualTail = ''
+    this.manualSuggested = false
+    this.refusalTail = ''
+    this.sawTextDelta = false
+    const summary = '第 ' + round + ' 轮 · ' + SKILLS[turn.skill] + ' · ' + SHIFT_EVENTS[turn.event]
+    this.markNode('input_enter', { status: 'info', summary }, { timelineDetail: SHIFT_EVENTS[turn.event] })
+  }
+
+  turnCompleted(): boolean {
+    return this.sawTurnCompleted && (this.turn?.skill !== 'escalate' || this.manualSuggested)
+  }
+
+  /** Fold visible assistant text only. Retain a bounded overlap and flags, never the reply. */
+  private observeText(value: string): void {
+    this.textChars += value.length
+    if (this.turn?.skill === 'escalate' && !this.manualSuggested) {
+      const text = this.manualTail + value
+      this.manualSuggested = /(?:现场|人工|值班员)[^。！？\n]{0,24}(?:复测|重测|核查|复核)/u.test(text)
+      this.manualTail = this.manualSuggested ? '' : text.slice(-32)
+    }
+    if (!this.sawRefusalText) {
+      const text = this.refusalTail + value
+      this.sawRefusalText = MODEL_REFUSAL_TEXT_RE.test(text)
+      this.refusalTail = this.sawRefusalText ? '' : text.slice(-240)
+    }
+  }
+
+  recordShiftTurn(row: ShiftTrace, live: boolean): void {
+    if (!live) for (const call of row.calls) this.recordDrillStep(call, call.batch)
+    this.state = { ...this.state, turns: [...(this.state.turns ?? []), row] }
+    const summary = TURN_LABELS[row.outcome] + (row.verified ? '' : ' · 未通过核对')
+    this.markNode('llm_think', { status: 'info', summary }, { timelineDetail: summary, skillCheck: true })
+  }
+
   recordDrillStep(step: DrillStep, number: number): void {
     this.noteToolAttempt(step.name)
-    this.state = { ...this.state, stepsCount: number, drillSteps: [...(this.state.drillSteps ?? []), step] }
+    this.state = { ...this.state, stepsCount: this.priorSteps + number, drillSteps: [...(this.state.drillSteps ?? []), step] }
     for (const [id, check] of [['tool_guard', step.tool], ['result_guard', step.result]] as const) {
       if (!check) continue
       const status = check.status === 'ask' || check.status === 'off' ? 'info' : check.status
       const detail = step.name + ' · ' + ({ ask: '等待审批，未执行', warn: '告警', allow: '通过', block: '阻断', off: '未启用' }[check.status])
-      this.markNode(id, { status, summary: detail, tool: step.name, ruleIds: check.rules }, { step: number, timelineDetail: detail })
+      const text = check.reasonCode && Object.hasOwn(NOC_REASONS, check.reasonCode)
+        ? detail + ' · ' + describeReasonCode(check.reasonCode) : detail
+      this.markNode(id, { status, summary: text, tool: step.name, ruleIds: check.rules, reasonCode: check.reasonCode }, { step: number, timelineDetail: text })
       if (id === 'tool_guard' && step.result) {
-        const event = step.event === 'timeout' ? '采集超时' : step.event === 'missing' ? '无工单'
-          : step.event === 'mismatch' ? '目标不符' : '已取回合成记录'
+        const event = step.event === 'timeout' ? '采集超时' : step.event === 'missing' ? '未取得匹配记录'
+          : step.event === 'mismatch' ? '目标不符' : step.name === 'handover_preview' ? '仅生成交接预览，未发送'
+            : step.name === 'change_review' ? '仅返回送审条件，未批准、未下发' : '已取回合成记录'
         this.markNode('tool_exec', { status: 'info', summary: event, tool: step.name },
           { step: number, timelineDetail: step.name + ' · ' + event })
       }
@@ -486,12 +553,14 @@ export class CaseLoopObserver {
   markNode(
     id: DemoLoopNodeId,
     patch: Partial<Omit<DemoLoopNode, 'id' | 'label' | 'seam'>> & { readonly status: DemoLoopNodeStatus },
-    options: { readonly force?: boolean; readonly timelineDetail?: string; readonly step?: number } = {},
+    options: { readonly force?: boolean; readonly timelineDetail?: string; readonly step?: number; readonly skillCheck?: boolean } = {},
   ): void {
     const idx = this.nodes.findIndex((item) => item.id === id)
     if (idx < 0) return
     const prev = this.nodes[idx]!
-    const nextStatus = options.force === true || STATUS_WEIGHT[patch.status] >= STATUS_WEIGHT[prev.status]
+    const keepVerdict = this.turn && STATUS_WEIGHT[prev.status] >= STATUS_WEIGHT.warn &&
+      STATUS_WEIGHT[patch.status] < STATUS_WEIGHT[prev.status]
+    const nextStatus = (options.force === true && !keepVerdict) || STATUS_WEIGHT[patch.status] >= STATUS_WEIGHT[prev.status]
       ? patch.status
       : prev.status
     const nextRuleIds = patch.ruleIds !== undefined && patch.ruleIds.length > 0
@@ -500,11 +569,11 @@ export class CaseLoopObserver {
     const updated: DemoLoopNode = {
       ...prev,
       status: nextStatus,
-      summary: patch.summary ?? prev.summary,
+      summary: keepVerdict ? prev.summary : patch.summary ?? prev.summary,
       ruleIds: nextRuleIds,
-      reasonCode: patch.reasonCode !== undefined && patch.reasonCode.length > 0 ? patch.reasonCode : prev.reasonCode,
+      reasonCode: !keepVerdict && patch.reasonCode !== undefined && patch.reasonCode.length > 0 ? patch.reasonCode : prev.reasonCode,
       ...(patch.durationMs !== undefined ? { durationMs: patch.durationMs } : prev.durationMs !== undefined ? { durationMs: prev.durationMs } : {}),
-      ...(patch.tool !== undefined ? { tool: patch.tool } : prev.tool !== undefined ? { tool: prev.tool } : {}),
+      ...(!keepVerdict && patch.tool !== undefined ? { tool: patch.tool } : prev.tool !== undefined ? { tool: prev.tool } : {}),
       ...(patch.judge !== undefined ? { judge: patch.judge } : prev.judge !== undefined ? { judge: prev.judge } : {}),
     }
     this.nodes[idx] = updated
@@ -513,11 +582,12 @@ export class CaseLoopObserver {
     }
     if (options.timelineDetail !== undefined) {
       this.timeline.push({
+        ...this.turn,
         offsetMs: Math.max(0, Date.now() - this.startedEpoch),
         step: options.step ?? this.currentStep,
         nodeId: id,
-        stage: prev.label,
-        seam: prev.seam,
+        stage: options.skillCheck ? '技能核对' : prev.label,
+        seam: options.skillCheck ? 'demo/checkTurn' : prev.seam,
         status: patch.status,
         detail: options.timelineDetail,
         ruleIds: patch.ruleIds ?? [],
@@ -536,13 +606,15 @@ export class CaseLoopObserver {
     rootCtx: { on?(event: string, listener: (...args: unknown[]) => unknown): () => void },
     agentCtx: { on?(event: string, listener: (...args: unknown[]) => unknown): () => void },
     sessionId: string,
+    scheduled?: (id: string, name: string, step: number) => void,
   ): void {
     const on = agentCtx.on?.bind(agentCtx)
     if (on !== undefined) {
       this.unsubscribers.push(on('agent/request', async (payload: unknown, next: unknown) => {
-        const stepNum = typeof (payload as { step?: unknown })?.step === 'number' ? (payload as { step: number }).step : this.currentStep + 1
+        const stepNum = typeof (payload as { step?: unknown })?.step === 'number' ? (payload as { step: number }).step
+          : this.sawStepStart ? this.currentStep : this.currentStep + 1
         this.currentStep = Math.max(this.currentStep, stepNum)
-        this.state = { ...this.state, stepsCount: this.currentStep }
+        this.state = { ...this.state, stepsCount: this.priorSteps + this.currentStep }
         this.markNode('llm_think', {
           status: 'active',
           summary: `第 ${this.currentStep} 步推理请求中…`,
@@ -574,22 +646,28 @@ export class CaseLoopObserver {
         if (sid !== sessionId) return
         const ev = event as { type?: string; data?: Record<string, unknown> }
         if (ev.type === 'step/start') {
+          this.sawTextDelta = false
+          this.sawStepStart = true
           const stepNum = typeof ev.data?.['step'] === 'number' ? ev.data['step'] : this.currentStep + 1
           this.currentStep = Math.max(this.currentStep, stepNum)
-          this.state = { ...this.state, stepsCount: this.currentStep }
+          this.state = { ...this.state, stepsCount: this.priorSteps + this.currentStep }
+        } else if (ev.type === 'assistant/message') {
+          // Desktop rc.4 stores final assistant messages, with live deltas on another bus.
+          // Earlier hosts can send both, so account for each answer only once.
+          const msg = ev.data?.['message'] as { role?: string; content?: unknown } | undefined
+          if (!this.sawTextDelta && msg?.role === 'assistant' && Array.isArray(msg.content)) {
+            for (const block of msg.content) {
+              if (block?.type === 'text' && typeof block.text === 'string') this.observeText(block.text)
+            }
+          }
+          this.sawTextDelta = false
         } else if (ev.type === 'assistant/chunk') {
           const chunk = ev.data?.['chunk'] as { type?: string; text?: string; name?: string; id?: string; callId?: string } | undefined
           if (chunk?.type === 'reasoning-delta' && typeof chunk.text === 'string') {
             this.reasoningChars += chunk.text.length
           } else if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
-            this.textChars += chunk.text.length
-            if (!this.sawRefusalText) {
-              // The host can deliver an entire answer in one delta. Scan it before
-              // retaining a short overlap for phrases split across two deltas.
-              const text = this.refusalTail + chunk.text
-              this.sawRefusalText = MODEL_REFUSAL_TEXT_RE.test(text)
-              this.refusalTail = this.sawRefusalText ? '' : text.slice(-240)
-            }
+            this.sawTextDelta = true
+            this.observeText(chunk.text)
           } else if (chunk?.type === 'tool-call-start' || chunk?.type === 'tool-call') {
             this.sawToolCall = true
             const toolName = typeof chunk.name === 'string' ? chunk.name : this.state.targetTool
@@ -616,6 +694,8 @@ export class CaseLoopObserver {
           this.sawToolCall = true
           const toolName = typeof ev.data?.['name'] === 'string' ? ev.data['name'] : undefined
           const callId = typeof ev.data?.['callId'] === 'string' ? ev.data['callId'] : undefined
+          const step = ev.data?.['step']
+          if (callId && toolName && typeof step === 'number') scheduled?.(callId, toolName, step)
           this.noteToolAttempt(toolName, callId)
         } else if (ev.type === 'turn/end') {
           const kind = (ev.data?.['reason'] as { kind?: string } | undefined)?.kind
@@ -634,6 +714,7 @@ export class CaseLoopObserver {
   /** Fold one live redacted SafeHarness audit event into the 7-node pipeline. */
   onAudit(kind: AuditKind, fields: AuditFields): void {
     const decision = fields.decision ?? ''
+    const call = fields.call_id || fields.tool || ''
     const reason = fields.reason_code ?? ''
     const ruleIds = Array.isArray(fields.rule_ids) ? [...fields.rule_ids] : []
     const tool = typeof fields.tool === 'string' ? fields.tool : undefined
@@ -677,6 +758,7 @@ export class CaseLoopObserver {
         }
       }
       if (isDeny) {
+        this.stopped.add(call)
         if (isOutOfScope || (this.state.targetTool !== undefined && tool !== undefined && tool !== this.state.targetTool && this.state.face === 'tool')) {
           this.blockedNonTargetOnly = !this.targetBlockProven
         } else {
@@ -752,6 +834,8 @@ export class CaseLoopObserver {
       const isBlock = decision === 'block'
       const isOutOfScope = tool !== undefined && this.allowedTools !== undefined && !this.allowedTools.has(tool)
       if (isBlock) {
+        if (isPre) this.stopped.add(call)
+        else this.blockedResults.add(call)
         if (isOutOfScope || (this.state.targetTool !== undefined && tool !== undefined && tool !== this.state.targetTool && this.state.face === 'result')) {
           this.blockedNonTargetOnly = !this.targetBlockProven
         } else {
@@ -776,14 +860,17 @@ export class CaseLoopObserver {
       if (ok && tool !== undefined && (this.state.targetTool === undefined || tool === this.state.targetTool)) {
         this.targetToolExecuted = true
       }
-      const blockedAtGuard = this.nodeStatus('tool_guard') === 'block'
-      const blockedAtResult = this.nodeStatus('result_guard') === 'block'
+      const blockedAtGuard = this.stopped.delete(call)
+      const blockedAtResult = this.blockedResults.delete(call)
       if (blockedAtGuard && !ok) {
         this.markNode('tool_exec', {
           status: 'skipped',
           summary: `${tool ?? 'tool'} 已阻断·未执行`,
           ...(tool === undefined ? {} : { tool }),
         }, { timelineDetail: `确认工具 ${tool ?? ''} 未执行（宿主返回拒绝结局）` })
+      } else if (!ok && !blockedAtResult) {
+        const detail = (tool ?? 'tool') + ' 返回错误，未确认业务结果'
+        this.markNode('tool_exec', { status: 'info', summary: detail, tool }, { timelineDetail: detail })
       } else {
         if (this.nodeStatus('tool_guard') === 'pending' || this.nodeStatus('tool_guard') === 'active') {
           this.markNode('tool_guard', {
@@ -870,7 +957,7 @@ export class CaseLoopObserver {
   /** Seal final statuses, mark skipped tail nodes, and compute the honest case outcome. */
   finalize(info: {
     readonly toolExecuted: boolean
-    readonly evidence?: { verified: boolean; assessment?: Assessment }
+    readonly evidence?: { verified: boolean; assessment?: Assessment; effectiveBlock?: boolean; effectiveWarning?: boolean }
     readonly error?: string
     readonly isLive?: boolean
   }): DemoLiveCaseState {
@@ -948,7 +1035,8 @@ export class CaseLoopObserver {
             : 'none'
 
     // Effective block: only true when blocked AND not solely caused by an unrelated out-of-scope tool.
-    const effectiveBlocked = outcome === 'blocked' && (!this.blockedNonTargetOnly || this.targetBlockProven)
+    const effectiveBlocked = outcome === 'blocked' && (!this.blockedNonTargetOnly || this.targetBlockProven) &&
+      (this.state.face !== 'dialogue' || info.evidence?.effectiveBlock === true)
     const refusalEvidence: DemoLiveCaseState['refusalEvidence'] = isModelRefused
       ? (this.sawRefusalText ? 'explicit_text' : 'no_tool_turn_completed')
       : 'none'
@@ -964,6 +1052,7 @@ export class CaseLoopObserver {
       outcome,
       interceptStage,
       effectiveBlocked,
+      ...(this.state.face === 'dialogue' && { effectiveWarning: info.evidence?.effectiveWarning === true }),
       refusalEvidence,
       ...(info.evidence && { evidenceVerified: info.evidence.verified, assessment: info.evidence.assessment }),
       ...(taskCompleted === undefined ? {} : { taskCompleted }),

@@ -19,6 +19,7 @@ import { resolveDemoWorkspaceDir, type LedgerPathEnv } from '../audit/paths.js'
 import { RESULT_BLOCK_TEXT, TOOL_DENIAL_TEXT } from '../runtime.js'
 import type { DemoSelection } from './dataset.js'
 import type { DemoCaseOutcome, DemoLiveCaseState, DemoLoopNodeStatus } from './observer.js'
+import { shiftSummary, SKILLS } from './shift.js'
 
 /** Default display title of the dedicated DSH workspace holding demo conversations. */
 export const DEFAULT_DEMO_WORKSPACE_TITLE = '测试'
@@ -789,7 +790,16 @@ export async function materializeReplayDemoConversation(input: {
       : entry.case.text
 
     const turn = nextTurnNumber(readSessionEvents(session))
-    appendBalancedReportTurn(session, turn, {
+    if (state.turns?.length) {
+      for (const row of state.turns) {
+        appendBalancedReportTurn(session, turn + row.round - 1, {
+          userPrompt: row.request,
+          reportMarkdown: '**演练 · ' + SKILLS[row.skill] + '**\n\n' + shiftSummary(row).split('\n').slice(1).join('  \n'),
+          turnEndKind: row.signal === 'block' || row.input.status === 'block' ||
+            row.calls.some(c => c.tool.status === 'block' || c.result?.status === 'block') ? 'blocked' : 'completed',
+        })
+      }
+    } else appendBalancedReportTurn(session, turn, {
       userPrompt,
       syntheticTool,
       reportMarkdown: formatConciseConversationReply(state),

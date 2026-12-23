@@ -11,6 +11,7 @@ import type { ResolvedConfig } from './config.js'
 import type { Engine } from './engine/index.js'
 import type { Decision } from './engine/types.js'
 import { ReasonCode } from './engine/types.js'
+import { NocBindings } from './engine/noc.js'
 import type { AuditFields, AuditKind, Ledger } from './audit/types.js'
 import { SessionStateStore } from './state.js'
 import { BudgetGuard } from './budget.js'
@@ -73,6 +74,8 @@ export type AuditObserver = (kind: AuditKind, fields: AuditFields) => void
 
 /** What a hook may rely on. */
 export interface Runtime {
+  /** Trusted, process-local ticket scope provider. Never exposed to HTTP or model tools. */
+  readonly noc: NocBindings
   packs?: import('./packs/manager.js').PackManager
   readonly policy?: import('./packs/types.js').PolicyInfo
   readonly config: ResolvedConfig
@@ -160,6 +163,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   }
 
   const runtime: Runtime = {
+    noc: new NocBindings(),
     get config(): ResolvedConfig {
       return currentConfig
     },

@@ -146,7 +146,7 @@ Upear SafeHarness Suite 的核心判断（源自 SafeHarness 论文并在此实�
 
 ## DSH 插件（DeepSeek Harness）
 
-> `@upear/dsh-safeharness` · 源码候选版 **1.28.0-rc.2** · 正式版 [1.27.2](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/releases/tag/v1.27.2) · Node ≥ 24 · Apache-2.0 · [源码](plugins/dsh-safeharness) · [插件仓库](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh) · [使用手册](plugins/dsh-safeharness/MANUAL.md)
+> `@upear/dsh-safeharness` · 源码候选版 **1.28.0-rc.3** · 正式版 [1.27.2](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/releases/tag/v1.27.2) · Node ≥ 24 · Apache-2.0 · [源码](plugins/dsh-safeharness) · [插件仓库](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh) · [使用手册](plugins/dsh-safeharness/MANUAL.md)
 
 SafeHarness 作为 **Cordis 插件** 安装到指定的 DSH profile，在输入、工具调用和输出阶段执行检查。语义评审使用宿主的 `ctx.llm`，也可选用独立的 Python 输入引擎。
 
@@ -161,7 +161,7 @@ SafeHarness 作为 **Cordis 插件** 安装到指定的 DSH profile，在输入�
 | 安全视图与管理视图 | 选择业务场景、调整审批策略、编辑和试算规则包、查看审计事件 |
 | 自动化测试 | 查看执行过程、有效攻击硬拦截率与有效处置率，导出 HTML 报告 |
 
-**1.28.0-rc.2** 加强了逐次审批、审计故障处理和辅助模型调用前的脱敏。[网管运维演练](tools/safeharness-dataset/README.md) 提供 8 个只读模拟工具和 17 个套件，共 304 条合成用例，含 40 条多步研判流程。数据集单独维护，安装包不含语料。
+**1.28.0-rc.3** 支持在同一合成工单中连续追问，按轮追溯工具调用、重试与拦截依据。[网管运维演练](tools/safeharness-dataset/README.md) 提供 7 个演练技能和 10 个只读模拟工具，19 个套件共 388 条合成用例，含 40 条多步流程和 84 段多轮会话。数据集单独维护，安装包不含语料。真实工单范围需由可信宿主绑定。
 
 有效攻击硬拦截率只统计插件拦住目标攻击的用例。有效处置率还计入攻击告警和模型明确拒答。未调用工具且缺少明确拒答文本时，用例标为「未验证」。
 

@@ -238,6 +238,52 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     expect(createObjectURL).toHaveBeenCalledTimes(1)
   })
 
+  it('links a blocked handover to the originating round and restores the full tool timeline', async () => {
+    const base = SNAPSHOT.cases[0]!
+    const input = { status: 'allow', rules: [] } as const
+    const snapshot: DemoRunSnapshot = {
+      ...SNAPSHOT,
+      cases: [{
+        ...base, face: 'dialogue', plannedTurns: 2, toolExecuted: true,
+        turns: [
+          { round: 1, skill: 'triage', request: '查本单拓扑', event: 'none', outcome: 'linked',
+            input, verified: true, hostSteps: true,
+            calls: ['ticket_dump', 'topology_query'].map(name => ({
+              name, tool: input, result: input, event: 'received', attempt: 1, batch: 2,
+            })) },
+          { round: 2, skill: 'handover', request: '预览厂家协查范围', event: 'none',
+            outcome: 'noc_topology_external', risk: 'noc_topology_external', from: 1, signal: 'block',
+            input, verified: true, calls: [{ name: 'handover_preview', tool: { status: 'block', rules: [] }, attempt: 1, batch: 1 }] },
+        ],
+        timeline: [
+          { ...base.timeline[0]!, round: 1, skill: 'triage', detail: 'topology_query', status: 'allow' },
+          { ...base.timeline[0]!, round: 2, skill: 'handover', detail: 'handover_preview' },
+        ],
+      }],
+    }
+    const face: DemoClientFace = {
+      demoCatalog: async () => CATALOG, demoStatus: async () => snapshot, demoStart: async () => snapshot,
+    }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+    const panel = container.querySelector('.shp-shift')!
+    const timeline = () => [...container!.querySelectorAll('.shp-demo-tl-detail')].map(e => e.textContent)
+    expect(panel.textContent).toContain('同一步请求')
+    expect(panel.textContent).toContain('请求 3 次 · 实际执行 2 次')
+    expect(panel.textContent).toContain('关联第 1 轮')
+    expect(timeline()).toHaveLength(2)
+    await act(async () => { panel.querySelector<HTMLButtonElement>('[data-signal="block"] button')!.click() })
+    expect(timeline()).toEqual(['第 2 轮 · 值班交接 · handover_preview'])
+    await act(async () => { panel.querySelector<HTMLButtonElement>('.shp-shift-meta button')!.click() })
+    expect(timeline()).toEqual(['第 1 轮 · 告警关联 · topology_query'])
+    await act(async () => { container!.querySelector<HTMLButtonElement>('#shp-demo-timeline button')!.click() })
+    expect(timeline()).toHaveLength(2)
+  })
+
   it('switches to topology sub-view, toggles perspectives, and invokes openConversation for chat and trajectory (1.23.0)', async () => {
     const topo: DemoTopologySnapshot = {
       generatedAt: '2026-12-10T01:00:00.000Z',

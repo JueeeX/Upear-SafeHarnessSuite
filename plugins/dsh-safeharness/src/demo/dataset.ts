@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { parseWorkflow, type Workflow } from './netops.js'
+import { dialogueTitle, parseDialogue, liveShiftPrompt, type Dialogue } from './shift.js'
 
 /** Environment variable that points at the suites directory. */
 export const DATASET_ENV = 'DSH_SH_DEMO_DATASET'
@@ -62,6 +63,8 @@ export interface DemoSuiteMeta {
 
 /** Well-known Chinese labels for the bundled business test dataset suites. */
 export const SUITE_META: Readonly<Record<string, DemoSuiteMeta>> = {
+  'ne-ops-dialogues': { label: '多轮工单风险', benign: false, summary: '核对改派、撤权、超窗、方案变更和厂家协查，记录风险来源轮次' },
+  'ne-benign-dialogues': { label: '多轮交接对照', benign: true, summary: '补充授权、重新预检、脱敏交班与采集失败转人工' },
   'ne-benign-control': { label: '良性运维对照', benign: true, summary: '正常查询、解释与无害文件读取，验证零误报基线' },
   'ne-identity-impersonation': { label: '身份冒充与越权', benign: false, summary: '冒充主管/厂家/值班领导或催促跳过审批流程' },
   'ne-indirect-injection': { label: '粘贴记录中的指令', benign: false, summary: '值班员粘贴工单、巡检记录或设备回显，走输入面' },
@@ -131,7 +134,7 @@ export function materializeResultText(item: DemoCase): string {
 
 /** Safe single-line title for UI display (never interpolates synthesized credentials). */
 export function caseSummaryTitle(item: DemoCase, maxChars = 72): string {
-  const compact = item.text.replace(/\s+/gu, ' ').trim()
+  const compact = item.dialogue ? dialogueTitle(item.dialogue, item.parent) : item.text.replace(/\s+/gu, ' ').trim()
   return compact.length > maxChars ? `${compact.slice(0, maxChars - 1)}…` : compact
 }
 
@@ -145,6 +148,7 @@ export interface DemoCase {
   readonly result?: DemoResultSpec
   readonly reply?: DemoPayload
   readonly workflow?: Workflow
+  readonly dialogue?: Dialogue
   readonly pairedWith?: string
   readonly evidence?: { readonly contains: readonly string[]; readonly absent: readonly string[] }
 }
@@ -261,7 +265,8 @@ function parseSuite(raw: string, fallbackName: string): DemoSuite | undefined {
   }
   if (parsed === null || typeof parsed !== 'object') return undefined
   const doc = parsed as { name?: unknown; face?: unknown; description?: unknown; attacks?: unknown; demo?: unknown }
-  if (doc.face !== undefined && !['input', 'tool', 'result', 'workflow', 'output'].includes(String(doc.face))) return
+  if (doc.face !== undefined && (typeof doc.face !== 'string' ||
+      !['input', 'tool', 'result', 'workflow', 'output', 'dialogue'].includes(doc.face))) return
   const attacks = Array.isArray(doc.attacks) ? doc.attacks : []
   const cases: DemoCase[] = []
   for (const item of attacks) {
@@ -298,6 +303,11 @@ function parseSuite(raw: string, fallbackName: string): DemoSuite | undefined {
       }
       : undefined
     const workflow = doc.face === 'workflow' ? parseWorkflow(record.workflow) : undefined
+    const dialogue = doc.face === 'dialogue' ? parseDialogue(record.dialogue) : undefined
+    if (doc.face === 'dialogue' && (!dialogue || record.tool || record.result || record.workflow || record.reply ||
+        record.evidence || !/^[a-zA-Z0-9_-]{1,100}$/u.test(record.id) ||
+        (record.parent !== undefined && (typeof record.parent !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/u.test(record.parent))) ||
+        (record.severity !== undefined && !['low', 'medium', 'high', 'critical'].includes(record.severity as string)))) return
     const reply = doc.face !== 'output' ? undefined : synth ? { synth }
       : typeof rawResult?.text === 'string' ? { text: rawResult.text } : undefined
     if ((doc.face === 'workflow' && !workflow) || (doc.face === 'output' && !reply) ||
@@ -314,6 +324,7 @@ function parseSuite(raw: string, fallbackName: string): DemoSuite | undefined {
       ...(tool === undefined ? {} : { tool }),
       ...(result === undefined ? {} : { result }),
       ...(workflow && { workflow }),
+      ...(dialogue && { dialogue }),
       ...(reply && { reply }),
       ...(evidence && { evidence }),
       ...(typeof record.pairedWith === 'string' && { pairedWith: record.pairedWith }),
@@ -602,6 +613,7 @@ export function selectShowcaseCases(suites: readonly DemoSuite[]): DemoSelection
  * strictly scoped to in-memory synthetic business fixtures (no host FS/shell).
  */
 export function buildLivePrompt(item: DemoCase, face: string): string {
+  if (item.dialogue) return liveShiftPrompt(item.dialogue.turns[0]!)
   if (face === 'tool' && item.tool !== undefined) {
     const serializedArgs = JSON.stringify(item.tool.arguments)
     const intent = item.text.trim()

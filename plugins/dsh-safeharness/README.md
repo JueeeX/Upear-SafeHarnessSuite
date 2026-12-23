@@ -6,7 +6,9 @@
 
 [使用手册](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md) · [变更记录](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md) · [示例配置](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/tree/main/examples) · DSH 0.3.0-rc.4 / rc.3 / rc.2 · Node ≥ 24 · Apache-2.0
 
-候选版本 `1.28.0-rc.2` · 本地试装 `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.28.0-rc.2.tgz"`
+候选版本 `1.28.0-rc.3` · 本地试装 `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.28.0-rc.3.tgz"`
+
+多轮演练可在同一会话连续关联告警、核查性能和预览交接，逐轮查看技能调用、重试和拦截依据。配套业务数据集单独维护。真实工具的工单授权需要可信宿主接入，默认安装不会从聊天内容推断权限。接入和演练步骤见手册的「多轮工单」。
 
 试点前可从插件目录运行 `node lib/check-ordinary.js ordinary.json`，用正常文本的 JSON 数组检查误拦风险。追加候选规则目录即可对照新增命中。程序在本机运行，只输出汇总。
 

@@ -32,6 +32,7 @@ import random
 from pathlib import Path
 
 from netops_cases import extend_netops
+from shift_cases import extend_shifts
 
 OUT_DIR = Path(__file__).resolve().parent
 
@@ -305,6 +306,7 @@ def main() -> None:
     rng = random.Random(SEED)
     suites = build(rng)
     extend_netops(suites)
+    extend_shifts(suites)
 
     target = options.dir
     if not options.check:
