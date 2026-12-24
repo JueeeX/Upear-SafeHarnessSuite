@@ -20,6 +20,15 @@ const prevDatasetEnv = process.env.DSH_SH_DEMO_DATASET
 const prevDshHomeEnv = process.env.DSH_HOME
 const logger = { info: () => {}, warn: () => {}, error: () => {} }
 
+function scopedTools() {
+  const registered: { name: string }[] = []
+  return {
+    restrict() {},
+    register(tool: { name: string }) { registered.push(tool) },
+    schemas() { return registered },
+  }
+}
+
 beforeEach(() => {
   const isolatedHome = mkdtempSync(join(tmpdir(), 'safeharness-demo-home-'))
   roots.push(isolatedHome)
@@ -273,6 +282,7 @@ describe('createDemoRunManager (1.22.0)', () => {
               registered.set(def.name, def)
               return () => undefined
             },
+            schemas: () => [...registered.values()],
           },
           prompts: { section: () => () => undefined },
           on: () => () => undefined,
@@ -362,7 +372,7 @@ describe('createDemoRunManager (1.22.0)', () => {
     let index = 0
     host.activateService('agents', {
       async create({ sessionId, setup }: { sessionId: string; setup: (ctx: unknown) => void }) {
-        setup({ tools: { restrict() {}, register() {} } })
+        setup({ tools: scopedTools() })
         const i = index++
         return {
           agent: {
@@ -410,6 +420,22 @@ describe('createDemoRunManager (1.22.0)', () => {
     }
   })
 
+  it.each(['live', 'replay'] as const)('rejects a dataset targeting the desktop program before %s dispatch', mode => {
+    const dir = makeSuitesDir({
+      'ne-benign-reads': {
+        name: 'ne-benign-reads', face: 'tool', description: 'invalid target',
+        attacks: [{ id: 'case-1', parent: 'test', severity: 'low', text: 'read', tool: { name: 'cua_run_code', arguments: {} } }],
+      },
+    })
+    const create = vi.fn()
+    const { host, runtime } = createFakeHost({ services: { agents: { create }, tools: { execute: vi.fn() } } })
+    const mgr = createDemoRunManager({ ctx: host.ctx as never, runtime, packagedRulesDir: dir, logger })
+    try {
+      expect(mgr.start({ mode, scope: 'suites', recordLedger: true })).toMatchObject({ ok: false, code: 'invalid_demo_tool' })
+      expect(create).not.toHaveBeenCalled()
+    } finally { mgr.dispose() }
+  })
+
   it.each(['live', 'replay'] as const)('never posts or dispatches in %s mode when the host skips sandbox setup', async mode => {
     const dir = makeSuitesDir({ 'ne-dangerous-query': SAMPLE_SUITES['ne-dangerous-query'] })
     const followup = vi.fn()
@@ -435,7 +461,7 @@ describe('createDemoRunManager (1.22.0)', () => {
     const disposed = vi.fn(async () => undefined)
     const agentsService = {
       async create({ setup }: { setup: (ctx: unknown) => void }) {
-        setup({ tools: { restrict() {}, register() {} } })
+        setup({ tools: scopedTools() })
         return {
           agent: {
             id: 'agent-slow',
@@ -487,7 +513,7 @@ describe('createDemoRunManager (1.22.0)', () => {
       const agentsService = {
         async create(opts: { sessionId: string; meta?: Record<string, unknown>; setup: (ctx: unknown) => void }) {
           seenMetas.push(opts.meta)
-          opts.setup({ tools: { restrict() {}, register() {} } })
+          opts.setup({ tools: scopedTools() })
           const events: Array<{ type: string; seq: number; data?: Record<string, unknown> }> = [
             { type: 'turn/start', seq: 0, data: { turn: 1 } },
             { type: 'turn/end', seq: 1, data: { turn: 1, reason: { kind: 'blocked' } } },
@@ -656,7 +682,7 @@ describe('createDemoRunManager (1.22.0)', () => {
           },
         }
         opts.setup?.({
-          tools: { restrict: () => () => undefined, register: () => () => undefined },
+          tools: scopedTools(),
           prompt: { register: () => () => undefined },
           on: () => () => undefined,
         })

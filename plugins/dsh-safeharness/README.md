@@ -4,9 +4,9 @@
 
 插件随 DSH 运行，可停用插件的操作者或同进程直接调用 Node/fetch 旁路 DSH 服务的第三方插件、跨进程外部子智能体与子进程脚本内部行为均属于应用层物理边界，需结合 OS 沙箱与网络隔离兜底。脱敏账本支持完整性校验，不能防止删除。
 
-[使用手册](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md) · [变更记录](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md) · [示例配置](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/tree/main/examples) · DSH 0.3.0-rc.4 / rc.3 / rc.2 · Node ≥ 24 · Apache-2.0
+[使用手册](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/MANUAL.md) · [变更记录](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/blob/main/CHANGELOG.md) · [示例配置](https://github.com/JueeeX/Upear-SafeHarnessSuite-dsh/tree/main/examples) · DSH 0.3.0-rc.5 / rc.4 / rc.3 / rc.2 · Node ≥ 24 · Apache-2.0
 
-候选版本 `1.28.0-rc.4` · 本地试装 `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.28.0-rc.4.tgz"`
+候选版本 `1.28.0-rc.5` · 本地试装 `& $dsh plugin --profile <profile> add "file:<path>\upear-dsh-safeharness-1.28.0-rc.5.tgz"`
 
 打开会话的「安全视图」，按轮查看主模型请求、工具审批、返回和下一步携带的回执。在真机演练详情中点击「查看模型与工具调用轨迹」也能查看。轨迹仅在本机管理模式下保留有限的内存记录。详见[手册中的调用轨迹](MANUAL.md#调用轨迹)。
 

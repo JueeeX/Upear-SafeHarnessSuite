@@ -29,6 +29,7 @@ describe('buildTopologySnapshot (1.23.0)', () => {
         { name: 'pwsh', description: 'Run PowerShell commands', parameters: { type: 'object', properties: { command: { type: 'string' } } } },
         { name: 'danger_exec', description: 'Blocked raw exec' },
         { name: RESERVED_TRANSPORT, description: 'Code mode bridge' },
+        { name: 'cua_run_code', description: 'Computer-use program transport' },
       ],
       suites: [
         {
@@ -73,8 +74,8 @@ describe('buildTopologySnapshot (1.23.0)', () => {
 
     expect(snap.counts.sandboxBuiltin).toBe(BUILTIN_SANDBOX_TOOLS.length)
     expect(snap.counts.sandboxDynamic).toBe(1)
-    expect(snap.counts.hostTotal).toBe(3)
-    expect(snap.counts.hostRestricted).toBe(2)
+    expect(snap.counts.hostTotal).toBe(4)
+    expect(snap.counts.hostRestricted).toBe(3)
     expect(snap.counts.hostReserved).toBe(1)
     expect(snap.counts.hostDeniedByPolicy).toBe(1)
     expect(snap.counts.hostAskByPolicy).toBe(1)
@@ -102,6 +103,9 @@ describe('buildTopologySnapshot (1.23.0)', () => {
     const runCode = snap.tools.find((t) => t.name === RESERVED_TRANSPORT)!
     expect(runCode.origin).toBe('host_reserved')
     expect(runCode.sandboxStatus).toBe('reserved_transport')
+    const cuaRunCode = snap.tools.find((t) => t.name === 'cua_run_code')!
+    expect(cuaRunCode.origin).toBe('host')
+    expect(cuaRunCode.sandboxStatus).toBe('restricted')
     expect(snap.chains.length).toBe(runtime.engine.chainCount)
   })
 })

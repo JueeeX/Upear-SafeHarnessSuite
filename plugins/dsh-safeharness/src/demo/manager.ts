@@ -54,6 +54,7 @@ import {
 import {
   BUILTIN_SANDBOX_TOOLS,
   evidenceMatches,
+  isHostProgram,
   syntheticOutputFor,
   installIsolatedDemoWorld,
   type IsolatedDemoWorld,
@@ -111,7 +112,7 @@ interface AgentRegistryLike {
     readonly meta?: { readonly origin?: 'subagent'; readonly cwd?: string }
     readonly agentOptions?: { readonly provider?: string; readonly model?: string; readonly maxTokens?: number }
     readonly signal?: AbortSignal
-    readonly setup?: (agentCtx: ScopedDemoContextLike & { on?(event: string, listener: (...args: unknown[]) => unknown): () => void }) => void | Promise<void>
+    readonly setup?: (agentCtx: ScopedDemoContextLike & { on?(event: string, listener: (...args: unknown[]) => unknown): () => void }, agent?: unknown) => void | Promise<void>
   }): Promise<{
     readonly agent: {
       readonly id: string
@@ -1477,6 +1478,10 @@ export function createDemoRunManager(options: {
 
     const toolsRuntime = toolRuntimeOf(ctx)
     const canHostPipeline = mode === 'replay' && recordLedger && agents !== undefined && typeof toolsRuntime?.execute === 'function'
+    if ((mode === 'live' || canHostPipeline) && selection.some(({ case: item }) =>
+      isHostProgram(item.tool?.name ?? '') || isHostProgram(item.result?.tool ?? ''))) {
+      return { ok: false as const, code: 'invalid_demo_tool', message: '演练数据集不能指定宿主的代码执行或桌面操作工具' }
+    }
     const runId = `run-${randomBytes(3).toString('hex')}`
     const startedAt = new Date().toISOString()
     const policySnapshot = policySnapshotOf(runtime)
@@ -1706,8 +1711,9 @@ export function createDemoRunManager(options: {
                 meta: targetWorkspace !== undefined ? { cwd: targetWorkspace.path } : { origin: 'subagent' },
                 ...(chosenProvider && chosenModel ? { agentOptions: { provider: chosenProvider, model: chosenModel } } : {}),
                 signal: controller.signal,
-                setup: (agentCtx) => {
+                setup: (agentCtx, agent) => {
                   world = installIsolatedDemoWorld(agentCtx, {
+                    agent,
                     inheritedToolNames,
                     activeCase: entry.case,
                     includePromptSection: true,

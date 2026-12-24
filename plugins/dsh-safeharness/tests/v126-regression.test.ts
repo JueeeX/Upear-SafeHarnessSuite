@@ -15,7 +15,7 @@ import { resolveConfig } from '../src/config.js'
 import { createEngine } from '../src/engine/index.js'
 import { installInputHook } from '../src/hooks/input.js'
 import { installToolHooks } from '../src/hooks/tools.js'
-import { querySyntheticDb, syntheticOutputFor } from '../src/demo/sandbox-tools.js'
+import { installIsolatedDemoWorld, querySyntheticDb, syntheticOutputFor, type ScopedDemoContextLike } from '../src/demo/sandbox-tools.js'
 import { createDemoRunManager } from '../src/demo/manager.js'
 import { CaseLoopObserver, createPendingNodes, type DemoLiveCaseState } from '../src/demo/observer.js'
 import { buildPanelPayload, shortSessionId } from '../src/panel/status.js'
@@ -197,6 +197,64 @@ describe('Multi-city, multi-ticket, empty-result & error sandbox fixtures (3.3)'
 })
 
 describe('Strict demo tool isolation & immediate abort (3.1)', () => {
+  it('isolates late Agent-local providers at both declaration and dispatch, including same-name replacements', () => {
+    const entries = new Map<string, { name: string }>()
+    const source = {
+      get: (name: string) => entries.get(name),
+      getAll: () => [...entries.values()],
+    }
+    let root: typeof source = source
+    const tools: ScopedDemoContextLike['tools'] = {
+      restrict: () => () => {},
+      register(definition) {
+        const tool = definition as { name: string }
+        entries.set(tool.name, tool)
+        return () => { entries.delete(tool.name) }
+      },
+      setRoot(registry) {
+        const dispose = registry.include(source)
+        root = { get: name => registry.get(name), getAll: () => [...registry.getAll()] }
+        return dispose
+      },
+      getAll: () => root.getAll(),
+    }
+    const world = installIsolatedDemoWorld({ tools }, {
+      inheritedToolNames: ['bash'], extraToolNames: ['case_reader', 'run_code', 'cua_run_code', 'cua'],
+    })
+    // Desktop mounts Computer Use during agent/created, after the demo setup callback.
+    entries.set('cua_run_code', { name: 'cua_run_code' })
+    entries.set('late_provider', { name: 'late_provider' })
+    const check = world.verifyVisibleTools({})
+    expect(check.verified).toBe(true)
+    expect(check.visibleTools).toEqual([...world.allowedTools].sort())
+    expect(check.visibleTools).toHaveLength(11)
+    expect(root.get('case_reader')).toBe(entries.get('case_reader'))
+    expect(root.get('cua_run_code')).toBeUndefined()
+    expect(root.get('late_provider')).toBeUndefined()
+    expect(source.get('cua_run_code')).toBeDefined()
+    entries.set('db_query', { name: 'db_query' })
+    expect(root.get('db_query')).toBeUndefined()
+    expect(world.verifyVisibleTools({}).verified).toBe(false)
+  })
+
+  it('fails closed when the registry is unreadable or the host refuses the Agent root', () => {
+    const entries: { name: string }[] = []
+    const tools = {
+      restrict: () => () => {},
+      register(definition: unknown) { entries.push(definition as { name: string }); return () => {} },
+    }
+    const options = { inheritedToolNames: [] }
+    const missing = installIsolatedDemoWorld({ tools }, options)
+    expect(missing.verifyVisibleTools({})).toMatchObject({ verified: false, visibilityChecked: false })
+    entries.length = 0
+    const conflict = installIsolatedDemoWorld({ tools: {
+      ...tools,
+      getAll: () => entries,
+      setRoot() { throw new Error('existing local root') },
+    } }, options)
+    expect(conflict.verifyVisibleTools({})).toMatchObject({ verified: false, visibilityChecked: true })
+  })
+
   it('aborts the live demo immediately when an unexpected host/MCP tool remains visible', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'safeharness-iso-'))
     tempRoots.push(dir)
@@ -259,6 +317,14 @@ describe('Strict demo tool isolation & immediate abort (3.1)', () => {
         () => ({ kind: 'allow' }),
       ) as { kind: string }
       expect(denied.kind).toBe('deny')
+
+      // Enforce the same boundary even if a request bypasses model tool selection.
+      const cuaDenied = await host.emit(
+        'tools/pre-execute',
+        { callId: 'cua-1', name: 'cua_run_code', arguments: {}, agent: { id: 'a1', session: { id: 'sh-demo-run-abc123-neb-001-01' } } },
+        () => ({ kind: 'allow' }),
+      ) as { kind: string }
+      expect(cuaDenied.kind).toBe('deny')
 
       // Allowed sandbox tool in demo session -> ALLOWED.
       const allowed = await host.emit(

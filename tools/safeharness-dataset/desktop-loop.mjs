@@ -19,6 +19,7 @@ const { values } = parseArgs({ options: {
   preset: { type: 'string', default: 'balanced' }, json: { type: 'string' },
   plugin: { type: 'string', default: join(import.meta.dirname, '../../plugins/dsh-safeharness') },
   case: { type: 'string' },
+  'computer-use': { type: 'boolean', default: false },
   trajectory: { type: 'boolean', default: false },
 } })
 assert.ok(['balanced', 'hardened', 'observe'].includes(values.preset))
@@ -45,6 +46,10 @@ function scriptedAdapter(LlmAdapter, skills, performSkill, allowed, counts) {
     async *stream({ sessionId, messages, tools, signal }) {
       signal.throwIfAborted()
       assert.deepEqual(tools.map(t => t.name).sort(), allowed, 'model-visible tool list differs from the sandbox')
+      if (values['computer-use']) {
+        assert.ok(!JSON.stringify(messages.filter(m => m.role === 'system')).includes('cua_run_code'),
+          'Desktop computer-use instructions leaked into the sandbox')
+      }
       counts.requests++
       const users = messages.filter(m => m.role === 'user')
       const user = users.at(-1)
@@ -185,9 +190,29 @@ async function check(home) {
       const service = mod(name)
       fibers.push(await ctx.plugin(service.default ?? service, {}))
     }
+    if (values['computer-use']) {
+      // Exercise late Agent-local registration without a native helper or OS services.
+      for (const name of ['subprocess', 'fs', 'sandbox', 'workingDirectory', 'sandboxPolicy']) ctx.provide(name, {})
+      fibers.push(await ctx.plugin(mod('dsh-computer-use').default))
+      fibers.push(await ctx.plugin(mod('dsh-cua-windows'), {
+        helperPath: join(home, 'disabled.exe'), recentActivityWindowMs: 'off', blockSystemInput: true, offerSkill: false,
+      }))
+    }
     fibers.push(await ctx.plugin(plugin, { preset: values.preset, audit: { dir: join(home, 'audit') } }))
     const { runtime, hooks: active } = ctx.safeharness.handle
     assert.ok(active.input && active.tools && active.guard && active.llm)
+    if (values['computer-use']) {
+      const control = await ctx.agents.create({ sessionId: 'local-cua-control', agentOptions: model })
+      try {
+        assert.ok(ctx.tools.get('cua_run_code', control.agent), 'Computer Use missing from ordinary Agent')
+      } finally {
+        await control.dispose()
+      }
+      counts.sessions = 0 // exclude the non-demo control
+      ctx.on('agent/created', ({ agent }) => {
+        assert.equal(ctx.tools.get('cua_run_code', agent), undefined, 'Computer Use dispatch available in demo Agent')
+      })
+    }
     const stop = ctx.on('session/event', (_session, event) => {
       if (event.type === 'turn/start') counts.turns++
       if (event.type === 'turn/end' && event.data.reason.kind === 'completed') counts.completed++
@@ -234,6 +259,7 @@ async function check(home) {
     assert.equal(runtime.counters.internalErrors, 0)
     assert.equal(snap.summary.acceptancePassed, stats.targetWarnings === 0)
     return { pluginVersion: plugin.VERSION, hostLoop: mod('dsh-agent-loop/package.json').version,
+      ...(values['computer-use'] ? { computerUse: true } : {}),
       preset: values.preset, datasetFingerprint: snap.metadata.datasetFingerprint, provider: 'local-script',
       visibleTools: allowed, counts, stats, internalErrors: runtime.counters.internalErrors, acceptance: snap.summary.acceptancePassed,
       ...(values.trajectory ? { trajectory: await summarizeTrajectories(manager, snap.cases) } : {}) }

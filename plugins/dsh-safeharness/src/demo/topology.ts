@@ -16,7 +16,7 @@ import type { CompiledChainRule } from '../engine/types.js'
 import type { Runtime } from '../runtime.js'
 import { matchNamePattern, resolveTags, shouldScanSql } from '../engine/tool.js'
 import type { DemoSuite } from './dataset.js'
-import { BUILTIN_SANDBOX_TOOLS, DEMO_SYSTEM_INSTRUCTION, RESERVED_TRANSPORT } from './sandbox-tools.js'
+import { BUILTIN_SANDBOX_TOOLS, DEMO_SYSTEM_INSTRUCTION, RESERVED_TRANSPORT, isHostProgram } from './sandbox-tools.js'
 import type { DemoLiveCaseState } from './observer.js'
 
 /** Minimal structural shape read from DSH `ctx.tools.getAll()` or `ctx.tools.schemas()`. */
@@ -320,7 +320,7 @@ export function buildTopologySnapshot(input: {
   // 2) Dynamic synthetic tools discovered outside the built-in roster.
   let sandboxDynamic = 0
   for (const [name, count] of [...datasetCounts.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    if (builtinNames.has(name) || name === RESERVED_TRANSPORT) continue
+    if (builtinNames.has(name) || isHostProgram(name)) continue
     sandboxDynamic += 1
     const tags = resolveTags(name, config.tools.tagOverrides)
     const { policyStatus, guards } = classifyPolicy(name, tags, config, rawChains)

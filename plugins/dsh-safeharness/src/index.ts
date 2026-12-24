@@ -82,7 +82,7 @@ const SETTINGS_NS = 'safeharness' as unknown as SettingsNamespace
 /**
  * Host package versions this build has been verified against at RUNTIME — measured
  * from the RUNNING host, not from the profile tree: a DSH app resolves a plugin's
- * bare `@deepseek-ai/*` imports to its own bundled copies (0.3.0-rc.4 here), while
+ * bare `@deepseek-ai/*` imports to its own bundled copies (0.3.0-rc.5 here), while
  * the profile's node_modules is only the build-time type source (0.2.2-rc.1).
  * `engines.dsh` is the coarse gate; this table is the
  * per-package detail `safeharness_status.host` and the posture check report.
@@ -90,13 +90,13 @@ const SETTINGS_NS = 'safeharness' as unknown as SettingsNamespace
 export const PINNED_VERSIONS: Readonly<Record<string, string>> = {
   '@deepseek-ai/cordis': '4.2.1',
   '@deepseek-ai/schemastery': '3.20.1',
-  '@deepseek-ai/dsh-agent': '0.3.0-rc.4',
-  '@deepseek-ai/dsh-commands': '0.3.0-rc.4',
-  '@deepseek-ai/dsh-llm': '0.3.0-rc.4',
-  '@deepseek-ai/dsh-session': '0.3.0-rc.4',
-  '@deepseek-ai/dsh-settings': '0.3.0-rc.4',
-  '@deepseek-ai/dsh-system-prompt': '0.3.0-rc.4',
-  '@deepseek-ai/dsh-tools': '0.3.0-rc.4',
+  '@deepseek-ai/dsh-agent': '0.3.0-rc.5',
+  '@deepseek-ai/dsh-commands': '0.3.0-rc.5',
+  '@deepseek-ai/dsh-llm': '0.3.0-rc.5',
+  '@deepseek-ai/dsh-session': '0.3.0-rc.5',
+  '@deepseek-ai/dsh-settings': '0.3.0-rc.5',
+  '@deepseek-ai/dsh-system-prompt': '0.3.0-rc.5',
+  '@deepseek-ai/dsh-tools': '0.3.0-rc.5',
 }
 
 /**
@@ -104,19 +104,19 @@ export const PINNED_VERSIONS: Readonly<Record<string, string>> = {
  * accepts. DSH desktop updates arrive on the user's schedule, so a plugin release
  * has to keep working on the host it shipped with: `1.14.0` was measured on
  * `0.2.2-rc.3`, `1.14.1`–`1.26.0` on `0.2.2-rc.5`, and `1.27.0` on `0.3.0-rc.2`.
- * 1.27.2 loaded in Desktop 0.3.0-rc.3. The rc.4 pipeline is covered by scripts/verify-desktop.cjs.
+ * 1.27.2 loaded in Desktop 0.3.0-rc.3. The rc.4 and rc.5 pipelines were checked with scripts/verify-desktop.cjs.
  * Entries here are *added* only; dropping one is a breaking change.
  */
 const PREVIOUSLY_VERIFIED_VERSIONS: Readonly<Record<string, readonly string[]>> = {
   '@deepseek-ai/cordis': ['4.2.0', '4.1.0'],
   '@deepseek-ai/schemastery': ['3.20.0', '3.19.0'],
-  '@deepseek-ai/dsh-agent': ['0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
-  '@deepseek-ai/dsh-commands': ['0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
-  '@deepseek-ai/dsh-llm': ['0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
-  '@deepseek-ai/dsh-session': ['0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
-  '@deepseek-ai/dsh-settings': ['0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
-  '@deepseek-ai/dsh-system-prompt': ['0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
-  '@deepseek-ai/dsh-tools': ['0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-agent': ['0.3.0-rc.4', '0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-commands': ['0.3.0-rc.4', '0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-llm': ['0.3.0-rc.4', '0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-session': ['0.3.0-rc.4', '0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-settings': ['0.3.0-rc.4', '0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-system-prompt': ['0.3.0-rc.4', '0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
+  '@deepseek-ai/dsh-tools': ['0.3.0-rc.4', '0.3.0-rc.3', '0.3.0-rc.2', '0.2.2-rc.5', '0.2.2-rc.3'],
 }
 
 /** Every host version the posture check accepts for one package (pinned first). */

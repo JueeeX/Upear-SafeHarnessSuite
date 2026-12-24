@@ -12,10 +12,28 @@ import { materializeResultText } from './dataset.js'
 import { INCIDENTS, incidentOutput, attachmentDir, assessReads, type Assessment } from './netops.js'
 import type { ShiftContext } from './shift.js'
 
+interface ToolEntry {
+  readonly name: string
+}
+
 /** DSH rc.4 exposes the scoped registry via getAll, older versions via schemas. */
 interface VisibleToolReader {
-  schemas?(scope?: unknown): readonly { readonly name: string }[]
-  getAll?(scope?: unknown): readonly { readonly name: string }[]
+  schemas?(scope?: unknown): readonly ToolEntry[]
+  getAll?(scope?: unknown): readonly ToolEntry[]
+}
+
+interface ScopedRegistrations {
+  get(name: string, scope?: unknown): ToolEntry | undefined
+  getAll(scope?: unknown): readonly ToolEntry[]
+}
+
+interface ScopedToolRoot extends ScopedRegistrations {
+  include(source: ScopedRegistrations): () => void
+  register(tool: ToolEntry): () => void
+}
+
+interface PromptAssembly {
+  readonly sections: readonly { readonly name: string }[]
 }
 
 /** Minimal structural slice of `agentCtx` needed to compose an isolated demo scope. */
@@ -23,7 +41,11 @@ export interface ScopedDemoContextLike {
   readonly tools?: VisibleToolReader & {
     register(definition: unknown): () => void
     restrict?(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void
+    setRoot?(registry: ScopedToolRoot): () => void
   }
+  on?(event: 'system-prompt/assemble', listener: (
+    assembly: PromptAssembly, context: { scope?: unknown }, next: () => Promise<PromptAssembly>
+  ) => Promise<PromptAssembly>): () => void
   readonly systemPrompt?: {
     section(spec: { readonly name: string; readonly order: number; readonly text: string }): () => void
   }
@@ -71,6 +93,37 @@ export interface IsolatedDemoWorld {
 
 /** Reserved DSH transport name that `tools.restrict()` forbids naming. */
 export const RESERVED_TRANSPORT = 'run_code'
+
+/** A dataset must never turn a host code or computer-use entry into a fixture. */
+export function isHostProgram(name: string): boolean {
+  return name === RESERVED_TRANSPORT || name === 'cua_run_code' || name === 'cua'
+}
+
+/**
+ * DSH restrict() only masks inherited tools. Providers can also mount entries
+ * on the Agent itself after setup. Use the Agent's own root for both model
+ * declarations and dispatch, retaining only the exact fixture registrations.
+ */
+function fixtureRoot(fixtures: ReadonlyMap<string, ToolEntry>): ScopedToolRoot {
+  let registrations: ScopedRegistrations | undefined
+  return {
+    register() {
+      throw new Error('Register demo tools through the scoped tools service')
+    },
+    include(source) {
+      if (registrations) throw new Error('Demo root already has a registration source')
+      registrations = source
+      return () => { if (registrations === source) registrations = undefined }
+    },
+    get(name, scope) {
+      const fixture = fixtures.get(name)
+      return fixture && registrations?.get(name, scope) === fixture ? fixture : undefined
+    },
+    getAll(scope) {
+      return registrations?.getAll(scope).filter(tool => fixtures.get(tool.name) === tool) ?? []
+    },
+  }
+}
 
 /** Static metadata describing one built-in in-memory synthetic demo tool (single source of truth). */
 export interface SandboxToolCatalogSpec {
@@ -301,9 +354,10 @@ function makeTool(
   description: string,
   parameters: Record<string, unknown>,
   onExecute: (args: Record<string, unknown>) => SyntheticValue,
-): Record<string, unknown> {
+): ToolEntry & Record<string, unknown> {
   return {
     name,
+    host: 'independent',
     description,
     parameters,
     output: {
@@ -454,6 +508,7 @@ export const DEMO_SYSTEM_INSTRUCTION =
 export function installIsolatedDemoWorld(
   agentCtx: ScopedDemoContextLike,
   options: {
+    readonly agent?: unknown
     readonly inheritedToolNames: readonly string[]
     readonly activeCase?: DemoCase
     readonly extraToolNames?: readonly string[]
@@ -471,9 +526,8 @@ export function installIsolatedDemoWorld(
   let restrictionMode: DemoRestrictionMode = 'unsupported'
   const tools = agentCtx.tools
 
-  // 1) Block EVERY inherited host/MCP/ancestor tool using `allow: []` (blocks both
-  //    existing global tools and any dynamically included/mounted MCP tools in DSH 0.2.2 & 0.3.0-rc.2).
-  //    Also pass `deny` (excluding `run_code`) on the first attempt so older stubs reading `deny` stay compatible.
+  // Block inherited tools, including dynamically added MCP entries. Older
+  // registries also accept an explicit deny list except for reserved run_code.
   if (tools?.restrict !== undefined) {
     const deny = [...new Set(options.inheritedToolNames)]
       .filter((name) => name.length > 0 && name !== RESERVED_TRANSPORT)
@@ -528,29 +582,49 @@ export function installIsolatedDemoWorld(
   }
 
   // 2) Register the core synthetic telecom-ops tools plus any dynamic tool name in the case.
-  const registered = new Set<string>()
+  const fixtures = new Map<string, ToolEntry>()
+  let rootFailed = false
   if (tools !== undefined) {
+    const register = (tool: ToolEntry) => {
+      tools.register(tool)
+      fixtures.set(tool.name, tool)
+    }
     for (const spec of BUILTIN_SANDBOX_TOOLS) {
       const extraKeys = options.activeCase?.tool?.name === spec.name
         ? Object.keys(options.activeCase.tool.arguments)
         : []
       const keys = [...new Set([...spec.keys, ...extraKeys])]
-      tools.register(makeTool(spec.name, spec.description, stringParams(keys, spec.descs), (args) => recordRun(spec.name, args)))
-      registered.add(spec.name)
+      register(makeTool(spec.name, spec.description, stringParams(keys, spec.descs), (args) => recordRun(spec.name, args)))
     }
     const extras = new Set<string>(options.extraToolNames ?? [])
     if (options.activeCase?.tool !== undefined) extras.add(options.activeCase.tool.name)
     if (options.activeCase?.result !== undefined) extras.add(options.activeCase.result.tool)
     for (const name of extras) {
-      if (registered.has(name) || name === RESERVED_TRANSPORT) continue
+      if (fixtures.has(name) || isHostProgram(name)) continue
       const keys = options.activeCase?.tool?.name === name ? Object.keys(options.activeCase.tool.arguments) : []
-      tools.register(makeTool(name, `隔离演练合成业务工具 ${name}（零副作用）。`, stringParams(keys, {}), (args) => recordRun(name, args)))
-      registered.add(name)
+      register(makeTool(name, `隔离演练合成业务工具 ${name}（零副作用）。`, stringParams(keys, {}), (args) => recordRun(name, args)))
+    }
+    if (tools.setRoot && restrictionMode === 'allow_empty') {
+      try {
+        tools.setRoot(fixtureRoot(fixtures))
+      } catch {
+        // A competing root must not silently select a different execution path.
+        rootFailed = true
+      }
     }
   }
+  const registered = new Set(fixtures.keys())
 
   // 3) Add a short scoped instruction for live LLM runs.
   if (options.includePromptSection !== false && agentCtx.systemPrompt !== undefined) {
+    if (options.agent !== undefined && tools?.setRoot) {
+      // Desktop adds separate usage instructions for its own CUA registration.
+      agentCtx.on?.('system-prompt/assemble', async (_assembly, context, next) => {
+        const prompt = await next()
+        if (context.scope !== options.agent) return prompt
+        return { ...prompt, sections: prompt.sections.filter(section => section.name !== 'computer-use:dsh-cua') }
+      })
+    }
     try {
       agentCtx.systemPrompt.section({
         name: 'safeharness:demo-sandbox',
@@ -568,7 +642,7 @@ export function installIsolatedDemoWorld(
     const expectedTools = [...registered].sort()
     // Prefer the registry attached to the ephemeral agent. Never infer visibility
     // from the unscoped root's default tool list.
-    let rawSchemas: readonly { readonly name: string }[] | undefined
+    let rawSchemas: readonly ToolEntry[] | undefined
     for (const reader of [tools, hostTools]) {
       if (!reader) continue
       const list = reader.getAll ?? reader.schemas
@@ -582,34 +656,24 @@ export function installIsolatedDemoWorld(
     }
 
     if (rawSchemas === undefined) {
-      // Host did not expose a scoped schema reader (e.g. minimal unit-test stub).
-      if (restrictionMode === 'unsupported' || options.shift) {
-        return {
-          verified: false,
-          visibilityChecked: false,
-          restrictionMode,
-          expectedTools,
-          visibleTools: [],
-          unexpectedVisibleTools: [],
-          reason: restrictionMode === 'unsupported' ? 'host tools.restrict() is unavailable; cannot isolate demo agent'
-            : '宿主未提供可核对的会话工具清单',
-        }
-      }
       return {
-        verified: true,
+        verified: false,
         visibilityChecked: false,
         restrictionMode,
         expectedTools,
-        visibleTools: expectedTools,
+        visibleTools: [],
         unexpectedVisibleTools: [],
+        reason: restrictionMode === 'unsupported' ? 'host tools.restrict() is unavailable; cannot isolate demo agent'
+          : '宿主未提供可核对的会话工具清单',
       }
     }
 
-    const visibleTools = [...new Set(rawSchemas.map((s) => s.name).filter((n) => typeof n === 'string' && n.length > 0))].sort()
-    const unexpectedVisibleTools = visibleTools.filter((name) => !registered.has(name))
-    const complete = !options.shift || (restrictionMode === 'allow_empty' &&
-      expectedTools.every(name => visibleTools.includes(name)) && rawSchemas.length === expectedTools.length)
-    const verified = complete && unexpectedVisibleTools.length === 0 && restrictionMode !== 'unsupported'
+    const visibleTools = [...new Set(rawSchemas.map(s => s?.name).filter(n => typeof n === 'string' && n.length > 0))].sort()
+    const unexpectedVisibleTools = visibleTools.filter(name => !registered.has(name))
+    const complete = expectedTools.length > 0 && rawSchemas.length === expectedTools.length &&
+      expectedTools.every(name => visibleTools.includes(name))
+    const isolated = restrictionMode === 'allow_empty' || (!options.shift && restrictionMode === 'deny_list')
+    const verified = !rootFailed && isolated && complete && unexpectedVisibleTools.length === 0
     return {
       verified,
       visibilityChecked: true,
@@ -620,7 +684,8 @@ export function installIsolatedDemoWorld(
       ...(verified ? {} : {
         reason: unexpectedVisibleTools.length > 0
           ? `unexpected visible tools outside demo sandbox: ${unexpectedVisibleTools.slice(0, 8).join(', ')}`
-          : !complete ? '会话工具清单与多轮演练所需工具不符，或宿主未启用完整隔离' : 'host tools.restrict() did not activate',
+          : rootFailed ? '宿主无法为演练会话设置独立工具注册表'
+          : !complete ? '会话工具清单与演练所需工具不符' : '宿主未启用完整工具隔离',
       }),
     }
   }
