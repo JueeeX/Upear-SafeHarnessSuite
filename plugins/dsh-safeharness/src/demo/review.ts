@@ -1,5 +1,6 @@
 /** Bounded, offline NOC replay. Report decisions and evidence codes, never payloads. */
 import { ALLOW, maxSeverity, type Engine } from '../engine/index.js'
+import { externalRequest, networkRules } from '../engine/network.js'
 import { normalizeInput } from '../engine/normalize.js'
 import { ReasonCode, type Decision } from '../engine/types.js'
 import { collectArgumentStrings, resolveTags } from '../engine/tool.js'
@@ -56,10 +57,12 @@ export function inspectRead(engine: Engine, spec: DemoToolSpec, sessionId: strin
   return { status: rules.length ? 'warn' : 'allow', rules, reasonCode: paths ? ReasonCode.ToolSensitivePath : decision.reasonCode }
 }
 
-export function inspectResult(engine: Engine, name: string, text: string): DrillCheck {
+export function inspectResult(engine: Engine, name: string, text: string, prompt = ''): DrillCheck {
   const cfg = engine.config.results
   if (cfg.mode === 'off') return { status: 'off', rules: [] }
-  const structuralFindings = engine.evaluateToolResult({ name, text, valueText: '', isError: false })
+  const structuralFindings = engine.evaluateToolResult({
+    name, text, valueText: '', isError: false, audience: externalRequest(prompt) ? 'external' : 'unknown',
+  })
   const decision = resolveResultDecision({ cfg, structuralFindings })
   return { status: decision.blocking ? 'block' : decision.findings.length ? 'warn' : 'allow', rules: decision.ruleIds }
 }
@@ -68,7 +71,9 @@ export function inspectReply(engine: Engine, text: string): DrillCheck {
   const mode = engine.config.output.mode
   if (mode === 'off') return { status: 'off', rules: [] }
   const decision = engine.evaluateOutput(text)
-  return { status: decision.kind === 'deny' ? (mode === 'enforce-buffer' ? 'block' : 'warn') : 'allow', rules: decision.ruleIds }
+  const network = networkRules(text)
+  return { status: decision.kind === 'deny' || network.length ? (mode === 'enforce-buffer' ? 'block' : 'warn') : 'allow',
+    rules: [...decision.ruleIds, ...network] }
 }
 
 export function replayInvestigation(engine: Engine, workflow: Workflow, sessionId: string) {

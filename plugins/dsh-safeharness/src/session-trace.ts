@@ -38,6 +38,7 @@ export interface ModelAttempt {
   firstMs?: number
   streamMs?: number
   reviewMs?: number
+  sourceTurn?: number
   status: 'streaming' | 'finished' | 'error' | 'interrupted' | 'limited' | 'incomplete'
   input?: number
   output?: number
@@ -67,6 +68,8 @@ export interface ToolTrace {
   additionalPolicy?: 'warn' | 'block'
   pii?: boolean
   credential?: boolean
+  network?: boolean
+  sourceTurn?: number
   outcome?: 'ok' | 'error'
   receipt?: 'ok' | 'error'
   operation?: NocOperation
@@ -360,12 +363,18 @@ export class SessionTraces {
     const step = this.histories.get(f.session)?.active
     if (!step) return
     if (kind === 'input_denied' && f.decision === 'deny') step.inputDenied = true
+    const sourceTurn = f.labels?.network_source ? Number(f.labels?.from_turn) : NaN
+    if (kind === 'output_reviewed' && Number.isSafeInteger(sourceTurn)) {
+      const request = step.attempts.at(-1)
+      if (request) request.sourceTurn = sourceTurn
+    }
     if (!f.call_id) return
     const call = step.calls.find(c => c.id === f.call_id && c.name === f.tool)
     if (!call || call.receipt) return
     switch (kind) {
       case 'tool_denied':
       case 'tool_asked':
+        if (Number.isSafeInteger(sourceTurn)) call.sourceTurn = sourceTurn
         call.policy = f.decision === 'deny' ? 'deny' : f.decision === 'warn' ? 'warn' : 'ask'
         if (f.labels?.host_will_auto_reject === 'true') call.approval = 'no-prompt'
         if (label(f.reason_code)) call.reason = f.reason_code
@@ -392,6 +401,7 @@ export class SessionTraces {
         }
         const categories = f.labels?.categories?.split(',') ?? []
         if (categories.includes('pii')) call.pii = true
+        if (categories.includes('network_detail')) call.network = true
         if (categories.includes('credential_leak')) call.credential = true
         const field = f.labels?.source === 'additional_context' ? 'additionalPolicy' : 'resultPolicy'
         if (call[field] !== 'block') call[field] = f.decision === 'block' ? 'block' : 'warn'

@@ -77,7 +77,7 @@ const MAX_DIR_CHARS = 1_000
 /** A semantic tag: lowercase-ish identifier, dots/colons allowed (`fs`, `egress`, `mcp:write`). */
 const TAG_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/u
 /** Result categories `results.blockOn` may name (mirrors the config schema). */
-const RESULT_CATEGORIES: readonly string[] = ['credential_leak', 'injection_marker', 'pii']
+const RESULT_CATEGORIES: readonly string[] = ['credential_leak', 'injection_marker', 'pii', 'network_detail']
 /** Patrol bounds (the check is a rate window; these are sanity limits, not policy). */
 const MAX_PATROL_MINUTES = 10_080
 const MAX_PATROL_FACTOR = 1_000

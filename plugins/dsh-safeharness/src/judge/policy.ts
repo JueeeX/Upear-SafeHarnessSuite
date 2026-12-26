@@ -226,6 +226,7 @@ export function resolveResultDecision(input: {
   const blocking = cfg.mode === 'enforce' && (
     blockOnHit
     || highConfCred
+    || structuralFindings.some(f => f.category === 'network_detail' && f.ruleIds.includes('network_external'))
     || failoverAction === 'strict_fail_closed'
     || failoverAction === 'high_risk_blocked'
   )

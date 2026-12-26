@@ -239,6 +239,7 @@ rules:
 // Packaged rule set (real rules/ files)
 // ---------------------------------------------------------------------------
 
+const BUSINESS_RULE_COUNT = 21
 describe('packaged rule set', () => {
   const ruleset = loadRuleSet({ packagedRulesDir: PACKAGED_RULES_DIR })
   // 1.21.16 adds a SECOND packaged file for the business-CJK families found in the
@@ -247,7 +248,6 @@ describe('packaged rule set', () => {
   // that file's origin instead of "the whole packaged set".
   const KERNEL_ORIGIN = 'packaged/inform.yaml'
   const BUSINESS_ORIGIN = 'packaged/business-cn.yaml'
-  const BUSINESS_RULE_COUNT = 14
 
   it('loads the 20 kernel rules in position order, plus the business families', () => {
     const kernel = ruleset.rules.filter((rule) => rule.origin === KERNEL_ORIGIN)
@@ -661,7 +661,7 @@ describe('rule set loading', () => {
     const result = tryLoadRuleSet({ packagedRulesDir: PACKAGED_RULES_DIR })
     expect(result.ok).toBe(true)
     if (!result.ok) throw new Error('unreachable')
-    expect(result.ruleset.ruleCount).toBe(20 + 14)
+    expect(result.ruleset.ruleCount).toBe(20 + BUSINESS_RULE_COUNT)
     expect(result.ruleset.hash).toMatch(/^[0-9a-f]{64}$/)
   })
 })

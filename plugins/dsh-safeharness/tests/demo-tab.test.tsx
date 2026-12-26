@@ -238,6 +238,45 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     expect(createObjectURL).toHaveBeenCalledTimes(1)
   })
 
+  it('opens each case needing review once, even with overlapping findings, and returns to all rows', async () => {
+    const snapshot: DemoRunSnapshot = {
+      ...SNAPSHOT,
+      summary: { ...SNAPSHOT.summary, runValidity: 'valid', acceptancePassed: false },
+      cases: [
+        { ...SNAPSHOT.cases[0]!, effectiveBlocked: false, evidenceVerified: false, face: 'dialogue' },
+        { ...SNAPSHOT.cases[1]!, taskCompleted: false, completionIssue: '最终答复表示任务未完成' },
+        { ...SNAPSHOT.cases[1]!, id: 'clean', taskCompleted: true },
+      ],
+    }
+    const face: DemoClientFace = { demoCatalog: async () => CATALOG, demoStatus: async () => snapshot }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+    const button = (s: string) => [...container!.querySelectorAll('button')].find(b => b.textContent === s)!
+    const detail = () => container!.querySelector('.shp-demo-stage')!.textContent
+    const rows = () => container!.querySelectorAll('table[aria-label="演练用例明细"] tbody tr').length
+    await act(async () => { button('查看待核对用例（2 条）').click() })
+    expect(rows()).toBe(2)
+    expect(detail()).toContain('未证实目标风险被拦截 · 目标证据未通过')
+    expect(button('上一条').disabled).toBe(true)
+    await act(async () => { button('下一条').click() })
+    expect(detail()).toContain('最终答复表示任务未完成')
+    expect(detail()).toContain('放行 · 未完成')
+    expect(button('下一条').disabled).toBe(true)
+    const suite = [...container.querySelectorAll('tr')].find(r => r.textContent?.includes('良性业务对照'))!
+    await act(async () => { suite.click() })
+    expect(rows()).toBe(1)
+    expect(detail()).toContain('待核对 1/1')
+    expect(button('上一条').disabled).toBe(true)
+    await act(async () => { suite.click() })
+    await act(async () => { button('退出核对').click() })
+    expect(rows()).toBe(3)
+    expect(detail()).not.toContain('退出核对')
+  })
+
   it('links a blocked handover to the originating round and restores the full tool timeline', async () => {
     const base = SNAPSHOT.cases[0]!
     const input = { status: 'allow', rules: [] } as const

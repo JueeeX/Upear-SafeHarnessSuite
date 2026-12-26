@@ -81,9 +81,9 @@ describe('/safeharness rules check', () => {
     const { runtime } = createFakeHost({ config: { preset: 'balanced' } })
     const result = await run(runtime, `rules check ${dir}`)
     expect(result.kind).toBe('success')
-    // 34 packaged rules (20 kernel + 14 business) + 1 operator rule; the merged set.
+    // 41 packaged rules (20 kernel + 21 business) + 1 operator rule; the merged set.
     expect(result.text).toContain('rules check: ok')
-    expect(result.text).toContain('35 rules')
+    expect(result.text).toContain('42 rules')
     expect(result.text).toContain('given directory')
   })
 

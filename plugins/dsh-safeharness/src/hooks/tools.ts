@@ -213,6 +213,22 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       const decision = runtime.engine.evaluateTool(view, session)
       // All attempts, including a business-scope refusal, advance the ordinary trail.
       if (cfg.trajectory) runtime.state.recordToolCall(sessionId, view)
+      const reuse = root.network?.outbound(sessionId, view.name, () => collectArgumentStrings(view.arguments).strings)
+      if (reuse && decision.kind !== 'deny') {
+        const fields = {
+          ...runtime.sessionFields(sessionId, agentId), tool: view.name, call_id: view.callId,
+          reason_code: 'network_reuse', rule_ids: ['network_reuse', 'network_' + reuse.kind], severity: 'high' as const,
+          labels: { network_source: reuse.source, from_turn: String(reuse.from), recipient: 'external' },
+        }
+        if (cfg.mode === 'enforce') {
+          runtime.count('deny', sessionId)
+          try { await runtime.auditStrict('tool_denied', { ...fields, decision: 'deny' }) }
+          catch { runtime.counters.auditBlocked++ }
+          return { kind: 'deny', reason: TOOL_DENIAL_TEXT }
+        }
+        runtime.count('warn', sessionId)
+        runtime.audit('tool_denied', { ...fields, decision: 'warn' })
+      }
       const ticket = root.noc?.get(sessionId)
       const op = nocOperation(!!ticket, view.name, view.tags)
       if (op && decision.kind !== 'deny') {
@@ -453,7 +469,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       // If `tools/pre-execute` was bypassed (e.g. a later third-party prepend plugin
       // short-circuited `next()`), record an explicit bypass-catch audit line.
       const skipped = !preExecutedExecs.has(exec)
-      if (skipped || reasonCode.startsWith('noc_') || reasonCode === 'approval_binding_invalid' || reasonCode === 'audit_unavailable') {
+      if (skipped || reasonCode === 'network_reuse' || reasonCode.startsWith('noc_') || reasonCode === 'approval_binding_invalid' || reasonCode === 'audit_unavailable') {
         try {
           runtime.audit('tool_denied', {
             ...runtime.sessionFields(sid, agentIdOf(exec.agent)),
@@ -499,6 +515,9 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         return denyFromGuard(ReasonCode.ToolArgsTooLarge)
       }
       const view = toolViewOf(exec, runtime.config, ctx.tools)
+      if (root.network?.outbound(sid, view.name, () => collectArgumentStrings(view.arguments).strings)) {
+        return denyFromGuard('network_reuse', ['network_reuse'])
+      }
       const ticket = root.noc?.get(sid)
       const op = nocOperation(!!ticket, view.name, view.tags)
       if (pending || op) {
@@ -643,6 +662,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
           const ctxFindings = [...runtime.engine.evaluateToolResult({
             name: exec.name,
             text: ctxText,
+            audience: root.network?.audience(sessionId),
             valueText: '',
             isError: false,
             ...(callIdOf(exec) === undefined ? {} : { callId: callIdOf(exec) }),
@@ -713,7 +733,11 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       if (view.incomplete && incompleteScan('tool_result', view.incomplete)) {
         return { kind: 'block', feedback: BLOCK_FEEDBACK, additionalContexts: safeAdditionalContexts }
       }
-      const structuralFindings: ResultFinding[] = [...runtime.engine.evaluateToolResult(view)]
+      const authorized = scopedCalls.get(exec)
+      const duty = !!authorized?.permit && authorized.session === root.noc?.get(sessionId)
+        && authorized.session.version === authorized.permit.version && !authorized.session.inspect(authorized.op, exec.arguments)
+      const audience = root.network?.audience(sessionId, duty)
+      const structuralFindings: ResultFinding[] = [...runtime.engine.evaluateToolResult({ ...view, audience })]
       const alreadyBlocking = cfg.mode === 'enforce'
         && (
           structuralFindings.some((item) => cfg.blockOn.includes(item.category))
@@ -751,6 +775,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
         if (verdict.labels['cached'] === 'true') judgeLabels['judge_cached'] = 'true'
         root.traces?.judge(sessionId, verdict.metrics)
         judgeMetrics = judgeLedgerMetrics(verdict.metrics)
+        root.resultReviewed?.(sessionId, { labels: judgeLabels, metrics: judgeMetrics })
       }
       const outcome = resolveResultDecision({
         cfg,
@@ -767,6 +792,18 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       if (outcome.highConfidenceCredentialBlocked && !cfg.blockOn.includes('credential_leak')) {
         judgeLabels['high_confidence_credential'] = 'enforced'
       }
+      if (!outcome.blocking && !view.isError && root.network) {
+        const primary = combined.slice(0, MAX_RESULT_SCAN_CHARS)
+        let budget = root.network.remember(sessionId, view.name, primary)
+        let remaining = MAX_RESULT_SCAN_CHARS - primary.length
+        // Track the effective, retained projection only, within the same per-result bounds.
+        for (const message of (downContexts !== undefined ? downChecked : rawChecked)?.kept ?? []) {
+          if (!budget || !remaining) break
+          const extra = blocksText(message.content).slice(0, remaining)
+          budget = root.network.remember(sessionId, view.name, extra, budget)
+          remaining -= extra.length
+        }
+      }
       if (outcome.findings.length === 0) {
         return contextsStripped
           ? { ...downstream, additionalContexts: safeAdditionalContexts }
@@ -777,6 +814,7 @@ export function installToolHooks(ctx: Context, runtime: Runtime): void {
       // Repeat warnings can be coalesced in the ledger. The per-call view must
       // still mark each affected receipt, without re-scanning the content.
       if (timer) {
+        if (categories.includes('network_detail')) timer.row.network = true
         if (categories.includes('pii')) timer.row.pii = true
         if (categories.includes('credential_leak')) timer.row.credential = true
         timer.row.resultPolicy = outcome.blocking ? 'block' : 'warn'

@@ -211,9 +211,15 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
     const runtime = root.packs?.enter(sessionId, payload.agent, payload.turn) ?? root
     const inputJudge = judges.get(runtime) ?? makeJudge(runtime)
     judges.set(runtime, inputJudge)
-    // Posture must answer for the sessions that actually run, and this is the
-    // first seam of every turn: resolve the session's sandbox mode here once, so
-    // a conversation that starts after the plugin loaded is still counted.
+    // User intent can restrict the destination even if input filtering is off.
+    // It cannot establish duty authorization or substitute for the ticket binding.
+    let turnText: string | undefined
+    try {
+      turnText = userInputText(payload.messages)
+      root.network?.begin(sessionId, payload.turn, turnText.slice(0, runtime.config.input.maxChars))
+    } catch (error) {
+      runtime.internalError('input:network', error)
+    }
     try {
       observeSessionSandbox(runtime, ctx, payload.agent?.session)
       observeSessionApproval(runtime, ctx, payload.agent?.session)
@@ -563,7 +569,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         return changed ? { ...downstream, messages: currentMessages as typeof downstream.messages } : downstream
       }
 
-      const text = userInputText(payload.messages)
+      const text = turnText ?? userInputText(payload.messages)
       if (text.length === 0) {
         // Nothing to scan, but an empty user message is still evidence: on 2026-11-25
         // the host's retry appended one and every later request 400'd with

@@ -28,7 +28,7 @@ export interface Controls {
   resultReview?: 'flagged' | 'always'
   outputReview?: 'flagged' | 'always'
   failClosed?: boolean
-  blockOn?: ('pii' | 'credential_leak' | 'injection_marker')[]
+  blockOn?: ('pii' | 'credential_leak' | 'injection_marker' | 'network_detail')[]
   bufferOutput?: boolean
   patterns?: { name: string; pattern: string }[]
   argSchemas?: ArgSchemaDeclaration[]

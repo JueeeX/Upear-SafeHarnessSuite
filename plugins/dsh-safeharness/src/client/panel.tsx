@@ -649,6 +649,7 @@ const PII_CLASS_LABELS: readonly { readonly name: string; readonly label: string
 const RESULT_CATEGORY_LABELS: readonly { readonly name: string; readonly label: string }[] = [
   { name: 'credential_leak', label: '凭据泄漏' },
   { name: 'injection_marker', label: '注入标记' },
+  { name: 'network_detail', label: '网管明细' },
   { name: 'pii', label: 'PII' },
 ]
 
@@ -4144,7 +4145,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
             ))}
           </div>
           <span className="shp-field-hint">
-            只影响 `工具结果 = 强制拦截` 时的裁决；空 = 不拦任何类别（只记事件）。
+            仅在「强制拦截」下生效。高置信凭据和明确外发的受限网管明细始终拦截，勾选「网管明细」还会拦截未核实用途的结构化回显。
           </span>
         </div>
         <div className="shp-form-grid">

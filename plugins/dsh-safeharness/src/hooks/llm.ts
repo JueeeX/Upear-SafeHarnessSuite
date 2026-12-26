@@ -32,6 +32,7 @@ import type { Runtime } from '../runtime.js'
 import { foundSomething, OUTPUT_BLOCK_TEXT } from '../runtime.js'
 import { MAX_BUFFERED_OUTPUT_CHARS } from '../config.js'
 import { contentDigest } from '../util/hash.js'
+import { networkRules } from '../engine/network.js'
 import { redactCredentialValues, redactCredentialWindow, scanCredentialLeaks, scanToolDescriptor, type DescriptorFinding } from '../engine/tool.js'
 import { ReasonCode, type Decision } from '../engine/types.js'
 import { createJudge, isJudging, JUDGE_REQUEST_MARK, judgeLedgerMetrics, type Judge, type JudgeCallOptions, type JudgeCallOptionsForModel, type JudgeResult, type JudgeStatus } from '../judge/client.js'
@@ -756,12 +757,15 @@ async function reviewOutput(
   judge: Judge,
 ): Promise<ReviewOutcome> {
   const ruleDecision: Decision = runtime.engine.evaluateOutput(text)
-  const ruleHit = foundSomething(ruleDecision)
+  const reuse = runtime.network?.review(hooks.sessionId, text)
+  const network = networkRules(text, runtime.network?.audience(hooks.sessionId))
+  if (reuse) network.push('network_reuse')
+  const ruleHit = foundSomething(ruleDecision) || network.length > 0
   const cfg = runtime.config
   // A tool-call-only answer has no text to review: judging an empty string would
   // turn every normal tool step into a `judge` finding (observed live in T3.7).
   const hasText = text.trim().length > 0
-  const judgeWanted = hasText && cfg.output.judge.enabled && (cfg.output.judge.scope === 'always' || ruleHit)
+  const judgeWanted = hasText && !(network.length && hooks.buffering) && cfg.output.judge.enabled && (cfg.output.judge.scope === 'always' || ruleHit)
   const labels: Record<string, string | undefined> = {}
   const metrics: Record<string, number | boolean | undefined> = {}
 
@@ -784,6 +788,16 @@ async function reviewOutput(
   let reasonCode: string = ruleHit ? ruleDecision.reasonCode : ReasonCode.None
   let ruleIds: readonly string[] = ruleDecision.ruleIds
   let severity: string | undefined = ruleDecision.severity
+  if (network.length) {
+    reasonCode = ReasonCode.OutputRule
+    ruleIds = [...ruleIds, ...network]
+    severity = 'high'
+    if (reuse) {
+      labels.network_source = reuse.source
+      labels.from_turn = String(reuse.from)
+      labels.recipient = 'external'
+    }
+  }
 
   if (judgeResult !== undefined) {
     runtime.traces?.judge(hooks.sessionId, judgeResult.metrics)

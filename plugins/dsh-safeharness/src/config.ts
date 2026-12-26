@@ -54,7 +54,7 @@ export type OutputMode = 'off' | 'warn' | 'enforce-buffer'
 export const MAX_BUFFERED_OUTPUT_CHARS = 512 * 1024
 
 /** Categories `results.blockOn` may name (mirrors `ResultFinding['category']`). */
-const RESULT_CATEGORIES = ['credential_leak', 'injection_marker', 'pii'] as const
+const RESULT_CATEGORIES = ['credential_leak', 'injection_marker', 'pii', 'network_detail'] as const
 /** Approval bridge mode: delegate everything, or apply our coarse policy. */
 export type ApprovalMode = 'delegate' | 'policy'
 /** When the semantic judge runs: only on structurally flagged output, or always. */

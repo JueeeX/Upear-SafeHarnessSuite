@@ -623,7 +623,7 @@ function Library({ v, update }: { v: PackView; update: Update }) {
         </div>
         <div className="sp-row">
           工具结果拦截
-          {(['credential_leak', 'pii', 'injection_marker'] as const).map((k, index) => (
+          {(['credential_leak', 'pii', 'injection_marker', 'network_detail'] as const).map((k, index) => (
             <label className="sp-check" key={k}>
               <input
                 type="checkbox"
@@ -632,7 +632,7 @@ function Library({ v, update }: { v: PackView; update: Update }) {
                   patch({ blockOn: e.target.checked ? [...(c.blockOn ?? []), k] : c.blockOn?.filter((v) => v !== k) })
                 }
               />
-              {['凭据', '个人信息', '注入标记'][index]}
+              {['凭据', '个人信息', '注入标记', '网管明细'][index]}
             </label>
           ))}
         </div>

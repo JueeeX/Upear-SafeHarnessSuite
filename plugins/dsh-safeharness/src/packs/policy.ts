@@ -122,7 +122,7 @@ export function validatePack(raw: unknown): asserts raw is RulePack {
     if (k === 'models') (v as string[]).forEach(splitRoute)
     if (k === 'blockOn')
       check(
-        (v as string[]).every((s) => ['pii', 'credential_leak', 'injection_marker'].includes(s)),
+        (v as string[]).every((s) => ['pii', 'credential_leak', 'injection_marker', 'network_detail'].includes(s)),
         '拦截类别无效',
       )
     if (k === 'notifyOn')

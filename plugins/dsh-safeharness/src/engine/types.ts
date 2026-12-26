@@ -249,6 +249,7 @@ export interface SessionView {
 
 /** A tool result as the engine sees it: text projections only. */
 export interface ToolResultView {
+  readonly audience?: import('./network.js').NetworkAudience
   readonly name: string
   /** Rendered content blocks joined as text, for pattern scanning. */
   readonly text: string
@@ -262,7 +263,7 @@ export interface ToolResultView {
 
 /** One detected problem in a tool result. */
 export interface ResultFinding {
-  readonly category: 'credential_leak' | 'injection_marker' | 'pii'
+  readonly category: 'credential_leak' | 'injection_marker' | 'pii' | 'network_detail'
   readonly ruleIds: readonly string[]
   readonly severity: Severity
   /** Matched span descriptions (rule ids only, never the matched text). */

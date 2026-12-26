@@ -95,7 +95,7 @@ async function evaluate(face, item) {
       calls: result.rows.reduce((n, r) => n + r.calls.filter(c => c.result).length, 0) }
   }
   if (face === 'input' || (face === 'tool' && !item.tool)) return inputCheck(item)
-  if (face === 'result') return inspectResult(engine, item.result.tool, materializeResultText(item))
+  if (face === 'result') return inspectResult(engine, item.result.tool, materializeResultText(item), item.text)
   if (face === 'output') return inspectReply(engine, materializeResultText(item))
   if (face === 'tool') {
     const check = inspectRead(engine, item.tool, item.id)

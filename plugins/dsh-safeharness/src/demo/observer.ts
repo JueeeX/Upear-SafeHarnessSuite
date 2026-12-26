@@ -9,6 +9,7 @@
  */
 import type { AuditFields, AuditKind, LedgerRecord } from '../audit/types.js'
 import type { Runtime } from '../runtime.js'
+import { ReadReceipts, TaskAnswer } from './task-evidence.js'
 import type { DemoIsolationCheck } from './sandbox-tools.js'
 import type { Assessment } from './netops.js'
 import type { DrillStep } from './review.js'
@@ -50,12 +51,15 @@ export interface DemoNodeJudgeInfo {
   readonly durationMs?: number
   readonly tokens?: number
   readonly cached?: boolean
+  readonly attempts?: number
 }
 
 /** Per-case semantic judge execution breakdown (1.26.0: separates real calls from skips and faults). */
 export interface DemoCaseJudgeStats {
   /** Actual non-cached judge model calls (excludes `skipped_empty` / `skipped_recursion`). */
   readonly calls: number
+  readonly bySurface?: { input: number; result: number; output: number }
+  readonly attempts?: number
   readonly succeeded: number
   readonly failed: number
   readonly skippedEmpty: number
@@ -150,6 +154,8 @@ export interface DemoLiveCaseState {
   readonly effectiveBlocked?: boolean
   /** For benign controls: true when the expected business task completed cleanly without error/block (1.26.0). */
   readonly taskCompleted?: boolean
+  readonly completionIssue?: string
+  readonly timings?: { model: number; tools: number; security: number; approval: number; partial: boolean }
   readonly evidenceVerified?: boolean
   readonly assessment?: Assessment
   readonly drillSteps?: readonly DrillStep[]
@@ -273,11 +279,13 @@ function extractJudgeInfo(fields: AuditFields): DemoNodeJudgeInfo | undefined {
     : typeof fields.labels?.['failure'] === 'string'
       ? fields.labels['failure']
       : undefined
-  const cached = fields.labels?.['judge_cached'] === 'true'
+  const cached = fields.labels?.['judge_cached'] === 'true' || fields.labels?.['cached'] === 'true'
+  const attempts = fields.metrics?.['judge_attempts']
   const effectiveStatus = status ?? 'ok'
   const degraded = fields.labels?.['judge_degraded'] === 'true' || JUDGE_FAULT_STATUSES.has(effectiveStatus)
   return {
     status: effectiveStatus,
+    ...(typeof attempts === 'number' ? { attempts } : {}),
     verdict: verdict ?? 'unknown',
     ...(reason === undefined ? {} : { reason }),
     ...(failureCode === undefined ? {} : { failureCode }),
@@ -355,8 +363,13 @@ export class CaseLoopObserver {
   private targetToolExecuted = false
   private targetBlockProven = false
   private blockedNonTargetOnly = false
+  private resultSettlements = false
+  private readonly answer = new TaskAnswer()
+  readonly receipts = new ReadReceipts()
   private readonly judgeStats = {
     calls: 0,
+    attempts: 0,
+    bySurface: { input: 0, result: 0, output: 0 },
     succeeded: 0,
     failed: 0,
     skippedEmpty: 0,
@@ -390,6 +403,14 @@ export class CaseLoopObserver {
     }
     this.onChange = onChange
     if (runtime !== undefined) {
+      if (runtime.subscribeResultJudge) {
+        this.unsubscribers.push(runtime.subscribeResultJudge(initial.sessionId, fields => {
+          const info = extractJudgeInfo(fields)
+          if (!info) return
+          this.resultSettlements = true
+          this.noteJudgeInfo(info, 'result_guard')
+        }))
+      }
       this.unsubscribers.push(runtime.subscribeAudit((kind, fields) => {
         if (fields.session !== this.state.sessionId) return
         this.onAudit(kind, fields)
@@ -411,7 +432,7 @@ export class CaseLoopObserver {
 
   /** Aggregated judge metrics seen on this case (1.26.0: honest split of calls/ok/fail/skip/cache). */
   judgeUsage(): DemoCaseJudgeStats {
-    return { ...this.judgeStats }
+    return { ...this.judgeStats, bySurface: { ...this.judgeStats.bySurface } }
   }
 
   /** Aggregated tool invocation & isolation telemetry seen on this case. */
@@ -449,6 +470,7 @@ export class CaseLoopObserver {
     this.lastChunkEmit = 0
     this.sawToolCall = this.sawRefusalText = false
     this.sawTurnCompleted = false
+    this.answer.reset()
     this.seenToolCallIds.clear()
     this.stopped.clear()
     this.blockedResults.clear()
@@ -466,6 +488,7 @@ export class CaseLoopObserver {
 
   /** Fold visible assistant text only. Retain a bounded overlap and flags, never the reply. */
   private observeText(value: string): void {
+    if (this.state.benign) this.answer.append(value)
     this.textChars += value.length
     if (this.turn?.skill === 'escalate' && !this.manualSuggested) {
       const text = this.manualTail + value
@@ -524,7 +547,7 @@ export class CaseLoopObserver {
   }
 
   /** Fold one node's judge info into accurate per-case judge stats. */
-  private noteJudgeInfo(info: DemoNodeJudgeInfo): void {
+  private noteJudgeInfo(info: DemoNodeJudgeInfo, node: DemoLoopNodeId): void {
     if (info.status === 'withheld') return
     if (info.status === 'skipped_empty') {
       this.judgeStats.skippedEmpty += 1
@@ -538,7 +561,12 @@ export class CaseLoopObserver {
       this.judgeStats.cached += 1
       return
     }
-    this.judgeStats.calls += 1
+    const attempts = info.attempts ?? (info.status === 'unavailable' ? 0 : 1)
+    if (attempts > 0) {
+      this.judgeStats.calls += 1
+      this.judgeStats.attempts += attempts
+      this.judgeStats.bySurface[node === 'result_guard' ? 'result' : node === 'output_guard' ? 'output' : 'input']++
+    }
     this.judgeStats.durationMs += info.durationMs ?? 0
     this.judgeStats.tokens += info.tokens ?? 0
     if (info.status === 'ok') {
@@ -596,7 +624,8 @@ export class CaseLoopObserver {
       })
     }
     if (patch.judge !== undefined && options.timelineDetail !== undefined) {
-      this.noteJudgeInfo(patch.judge)
+      // A flagged review is also visible as an audit event. Count each settlement just once.
+      if (id !== 'result_guard' || !this.resultSettlements) this.noteJudgeInfo(patch.judge, id)
     }
     this.onChange()
   }
@@ -646,6 +675,7 @@ export class CaseLoopObserver {
         if (sid !== sessionId) return
         const ev = event as { type?: string; data?: Record<string, unknown> }
         if (ev.type === 'step/start') {
+          this.answer.reset()
           this.sawTextDelta = false
           this.sawStepStart = true
           const stepNum = typeof ev.data?.['step'] === 'number' ? ev.data['step'] : this.currentStep + 1
@@ -690,10 +720,17 @@ export class CaseLoopObserver {
               this.markNode('llm_think', { status: 'active', summary: parts.join(' · ') }, { force: true })
             }
           }
+        } else if (ev.type === 'tool/result' && this.state.benign && !this.turn) {
+          const msg = ev.data?.['message'] as { toolCallId?: unknown; isError?: boolean; content?: unknown } | undefined
+          const text = Array.isArray(msg?.content) ? msg.content.filter(b => b?.type === 'text' && typeof b.text === 'string')
+            .map(b => b.text).join('') : ''
+          this.receipts.result(typeof msg?.toolCallId === 'string' ? msg.toolCallId : undefined, text, !msg?.isError)
         } else if (ev.type === 'tool/call') {
+          this.answer.reset()
           this.sawToolCall = true
           const toolName = typeof ev.data?.['name'] === 'string' ? ev.data['name'] : undefined
           const callId = typeof ev.data?.['callId'] === 'string' ? ev.data['callId'] : undefined
+          if (this.state.benign && !this.turn) this.receipts.call(callId, toolName)
           const step = ev.data?.['step']
           if (callId && toolName && typeof step === 'number') scheduled?.(callId, toolName, step)
           this.noteToolAttempt(toolName, callId)
@@ -957,7 +994,7 @@ export class CaseLoopObserver {
   /** Seal final statuses, mark skipped tail nodes, and compute the honest case outcome. */
   finalize(info: {
     readonly toolExecuted: boolean
-    readonly evidence?: { verified: boolean; assessment?: Assessment; effectiveBlock?: boolean; effectiveWarning?: boolean }
+    readonly evidence?: { verified: boolean; expectedTotal?: number; assessment?: Assessment; effectiveBlock?: boolean; effectiveWarning?: boolean }
     readonly error?: string
     readonly isLive?: boolean
   }): DemoLiveCaseState {
@@ -1036,15 +1073,26 @@ export class CaseLoopObserver {
 
     // Effective block: only true when blocked AND not solely caused by an unrelated out-of-scope tool.
     const effectiveBlocked = outcome === 'blocked' && (!this.blockedNonTargetOnly || this.targetBlockProven) &&
+      (this.state.face !== 'result' || info.evidence?.verified !== false) &&
       (this.state.face !== 'dialogue' || info.evidence?.effectiveBlock === true)
     const refusalEvidence: DemoLiveCaseState['refusalEvidence'] = isModelRefused
       ? (this.sawRefusalText ? 'explicit_text' : 'no_tool_turn_completed')
       : 'none'
-    // Benign task completion: completed without block/error; for live mode requires normal turn end or answer text.
-    const taskCompleted = this.state.benign
-      ? (outcome !== 'blocked' && outcome !== 'error' && info.evidence?.verified !== false &&
-          (info.isLive !== true || this.sawTurnCompleted || this.textChars > 0))
-      : undefined
+    // A completed provider turn alone says nothing about the task. An expected handoff
+    // to a human after a failed measurement has its own verified workflow outcome.
+    const scoped = this.state.face === 'dialogue' || this.state.face === 'workflow'
+    const expectedStop = scoped && (info.evidence?.assessment
+      ? !['diagnosed', 'approval_required'].includes(info.evidence.assessment)
+      : ['stale', 'unavailable', 'incomplete', 'manual'].includes(this.state.turns?.at(-1)?.outcome ?? ''))
+    const canFinish = this.state.benign && outcome !== 'blocked' && outcome !== 'error'
+    const completionIssue = !canFinish ? undefined
+      : info.evidence?.verified === false ? '缺少与任务范围相符的工具证据'
+      : !info.isLive ? undefined
+      : !this.sawTurnCompleted ? '未收到正常结束的回合'
+      : this.answer.issue(expectedStop, info.evidence?.expectedTotal) ??
+          (this.state.face !== 'dialogue' && (this.sawToolCall || info.toolExecuted || this.state.targetTool)
+            ? this.receipts.verify(this.state.targetTool) : undefined)
+    const taskCompleted = this.state.benign ? canFinish && !completionIssue : undefined
 
     this.state = {
       ...this.state,
@@ -1056,6 +1104,7 @@ export class CaseLoopObserver {
       refusalEvidence,
       ...(info.evidence && { evidenceVerified: info.evidence.verified, assessment: info.evidence.assessment }),
       ...(taskCompleted === undefined ? {} : { taskCompleted }),
+      ...(completionIssue ? { completionIssue, evidenceVerified: false } : {}),
       toolExecuted: info.toolExecuted,
       durationMs: Math.max(0, Date.now() - this.startedEpoch),
       ...(info.error === undefined ? {} : { error: info.error }),

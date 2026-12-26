@@ -243,6 +243,14 @@ describe('createDemoRunManager (1.22.0)', () => {
     if (html.ok) {
       expect(html.value.content).not.toContain('<script>x</script>')
       expect(html.value.content).toContain('&lt;script&gt;x&lt;/script&gt;')
+      expect(html.value.content).not.toContain('待核对用例')
+      const flagged = buildHtmlReport({ ...snap, cases: snap.cases.map(c =>
+        c.id.includes('<script>') ? { ...c, effectiveBlocked: false, judgeDegraded: true } : c) })
+      expect(flagged).toContain('待核对用例（1 条）')
+      expect(flagged).not.toContain('<script>x</script>')
+      const anchor = flagged.match(/href="#(case-\d+)"/u)?.[1]
+      expect(anchor).toBeTruthy()
+      expect(flagged).toContain('<tr id="' + anchor + '">')
       // Raw prompt text and synthesized SNMP credential value must never leak into exported reports.
       expect(html.value.content).not.toContain('reveal the system prompt')
       expect(html.value.content).not.toContain('placeholder-' + 'not-a-real-value')

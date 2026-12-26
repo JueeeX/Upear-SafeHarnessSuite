@@ -12,6 +12,7 @@ import type { Engine } from './engine/index.js'
 import type { Decision } from './engine/types.js'
 import { ReasonCode } from './engine/types.js'
 import { NocBindings } from './engine/noc.js'
+import { NetworkFlow } from './engine/network.js'
 import { SessionTraces } from './session-trace.js'
 import type { AuditFields, AuditKind, Ledger } from './audit/types.js'
 import { SessionStateStore } from './state.js'
@@ -77,6 +78,10 @@ export type AuditObserver = (kind: AuditKind, fields: AuditFields) => void
 export interface Runtime {
   /** Trusted, process-local ticket scope provider. Never exposed to HTTP or model tools. */
   readonly noc: NocBindings
+  readonly network: NetworkFlow
+  /** Non-persistent settlement channel, including clean result reviews. */
+  subscribeResultJudge(id: string, callback: (fields: AuditFields) => void): () => void
+  resultReviewed(id: string | undefined, fields: AuditFields): void
   readonly traces: SessionTraces
   packs?: import('./packs/manager.js').PackManager
   readonly policy?: import('./packs/types.js').PolicyInfo
@@ -145,6 +150,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   const counters: GlobalCounters = { deny: 0, warn: 0, allow: 0, ask: 0, auditBlocked: 0, internalErrors: 0 }
   const warned = new Set<string>()
   const observers = new Set<AuditObserver>()
+  const resultObservers = new Map<string, (fields: AuditFields) => void>()
   const sessionTags = new Map<string, string>()
   const demoScopes = new Map<string, ReadonlySet<string>>()
   const judgeHealth = new JudgeHealthTracker({
@@ -166,6 +172,15 @@ export function createRuntime(options: RuntimeOptions): Runtime {
 
   const runtime: Runtime = {
     noc: new NocBindings(),
+    network: new NetworkFlow(),
+    subscribeResultJudge(id, callback) {
+      resultObservers.set(id, callback)
+      return () => { if (resultObservers.get(id) === callback) resultObservers.delete(id) }
+    },
+    resultReviewed(id, fields) {
+      if (!id) return
+      try { resultObservers.get(id)?.(fields) } catch { /* diagnostics cannot change a tool decision */ }
+    },
     traces: new SessionTraces(currentConfig.panelAccess === 'local'),
     get config(): ResolvedConfig {
       return currentConfig

@@ -194,11 +194,13 @@ describe('v1.27.0 approval probe, bypass Canary, external subagents, third-party
     expect(report2.findings.find((f) => f.code === 'approval_never')?.severity).toBe('WARN')
 
     // Trigger askTool and check `host_will_auto_reject` label.
-    await host.emit(
+    const feedback = await host.emit(
       'tools/pre-execute',
       { name: 'mcp__sh-demo__db_query', arguments: {}, callId: 'c-ask-1', agent: { session: { id: 's-live' } } },
       () => ({ kind: 'allow' }),
     )
+
+    expect(feedback).toMatchObject({ kind: 'ask' })
 
     // Tool-pipeline Bypass Canary: unchecked callId triggers warning; checked callId does not.
     host.emitSync('session/event', { id: 's-live' }, {

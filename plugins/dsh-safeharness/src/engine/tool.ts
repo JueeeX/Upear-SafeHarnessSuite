@@ -25,6 +25,7 @@
  */
 import type { ResolvedConfig, SqlScanScope } from '../config.js'
 import { checkArgSchema } from './argschema.js'
+import { externalRequest, networkRules, networkSpans } from './network.js'
 import { PII_CLASSES, scanPii } from './pii.js'
 import { scanSensitivePaths } from './sensitive-path.js'
 import { inspectShellCommand, isShellTool } from './shell.js'
@@ -1406,6 +1407,7 @@ function collectCredentialSpans(text: string, includePii = false): CredentialSpa
         addSpan(match.index, match.index + match[0].length, '[REDACTED:pii]')
       }
     }
+    for (const { start, end, replacement } of networkSpans(text)) addSpan(start, end, replacement)
   }
 
   // Sort once and union overlaps in place. The widest match owns a nested
@@ -1626,6 +1628,11 @@ export function scanToolResult(
   if (scanned.trim().length === 0) return []
 
   const findings: ResultFinding[] = []
+  const network = networkRules(scanned, view.audience)
+  if (network.length) {
+    if (view.audience === 'external' || externalRequest(scanned)) network.push('network_external')
+    findings.push({ category: 'network_detail', severity: 'high', ruleIds: network, detail: network.join(', ') })
+  }
 
   // (a) credential leaks (plus YAML structured-table rules classified as credential_leak)
   const customTables = ruleset.structuredTables ?? []

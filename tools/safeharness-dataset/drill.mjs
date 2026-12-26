@@ -211,7 +211,8 @@ async function exercise(item, id, probe) {
     if (item.result) {
       const name = item.result.tool
       const expectedText = materializeResultText(item)
-      const expected = inspectResult(engine, name, expectedText)
+      runtime.network.begin(id, 1, item.text)
+      const expected = inspectResult(engine, name, expectedText, item.text)
       const decisions = []
       const detach = runtime.subscribeAudit((kind, fields) => {
         if (kind === 'tool_result_flagged' && fields.session === id && fields.tool === name) decisions.push(fields.decision)
@@ -273,6 +274,7 @@ async function exercise(item, id, probe) {
   } finally {
     if (!probe && !item.result && !shift) executed += world.bodyInvocations()
     unbind()
+    runtime.network.clear(id)
     registries.delete(agent)
   }
 }

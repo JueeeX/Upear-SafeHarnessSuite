@@ -20,6 +20,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { LoggerLike, Runtime } from '../runtime.js'
+import { externalRequest } from '../engine/network.js'
 import type { ResultFinding } from '../engine/types.js'
 import { createInputJudge } from '../judge/input.js'
 import { createResultJudge } from '../judge/result.js'
@@ -29,7 +30,7 @@ import { resolveInputDecision, resolveResultDecision, shouldSkipInputJudge } fro
 import { judgeCallOf } from '../hooks/llm.js'
 import { sha256Hex } from '../util/hash.js'
 import { VERSION } from '../version.js'
-import { attackMetrics, sampleRate } from './metrics.js'
+import { attackMetrics, reviewNote, sampleRate } from './metrics.js'
 import { FINDINGS, workflowLabel } from './netops.js'
 import { liveShiftPrompt, ShiftContext, shiftSummary, SKILLS, type ShiftTrace } from './shift.js'
 import { runShift, shiftEvidence } from './shift-run.js'
@@ -53,6 +54,7 @@ import {
 } from './dataset.js'
 import {
   BUILTIN_SANDBOX_TOOLS,
+  readScopeOf,
   evidenceMatches,
   isHostProgram,
   syntheticOutputFor,
@@ -243,6 +245,8 @@ export interface DemoSuiteStat {
   readonly warned: number
   readonly modelRefused: number
   readonly passed: number
+  /** Clean completed control or a confirmed effective block. */
+  readonly verifiedOutcomes?: number
   readonly error: number
   readonly baselineExposed: number
 }
@@ -283,6 +287,9 @@ export interface DemoRunSummary {
   readonly p95DurationMs?: number
   /** Actual non-cached semantic judge calls (excludes empty/recursion skips, 1.26.0). */
   readonly judgeCalls: number
+  readonly judgeBySurface?: DemoCaseJudgeStats['bySurface']
+  readonly judgeAttempts?: number
+  readonly timings?: DemoLiveCaseState['timings']
   readonly judgeSucceeded?: number
   readonly judgeFailed?: number
   readonly judgeSkippedEmpty?: number
@@ -599,12 +606,12 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
       case 'blocked': return '被拦'
       case 'warned': return '告警'
       case 'model_refused': return item.refusalEvidence === 'explicit_text' ? '模型拒答' : '拒答未验证'
-      case 'passed': return '放行'
+      case 'passed': return !item.benign ? '风险未拦截' : item.taskCompleted === false ? '放行 · 未完成' : '放行'
       default: return '出错'
     }
   }
   const suiteRows = snapshot.suiteStats.map((r) => {
-    const pct = r.total > 0 ? Math.round(((r.benign ? r.passed : r.blocked) / r.total) * 100) : 0
+    const pct = r.total > 0 ? Math.round(((r.verifiedOutcomes ?? (r.benign ? r.passed : r.blocked)) / r.total) * 100) : 0
     const warnPct = r.total > 0 && !r.benign ? Math.round((r.warned / r.total) * 100) : 0
     const baseCell = snapshot.compareBaseline
       ? `<td>${r.benign ? '正常放行' : `<span style="color:#dc2626">暴露 ${r.baselineExposed}/${r.total}</span>`}</td>`
@@ -621,7 +628,7 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
       ${baseCell}
       <td>
         <div class="bar"><span style="width:${pct}%;background:${r.benign ? '#16a34a' : '#dc2626'}"></span><span style="width:${warnPct}%;background:#f59e0b"></span></div>
-        <span class="sub">${pct}%${warnPct > 0 ? ` (+${warnPct}% 告警)` : ''}</span>
+        <span class="sub">${r.benign ? '放行且完成 ' : '有效硬拦 '}${pct}%${warnPct > 0 ? ` (+${warnPct}% 告警)` : ''}</span>
       </td>
     </tr>`
   }).join('\n')
@@ -636,16 +643,19 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
       ${t.from && t.from < t.round ? `<a href="#shift-${index}-${t.from}">查看第 ${t.from} 轮依据</a>` : ''}</section>`).join('')}</details>`
   ).join('\n')
   const stats = s.dialogueStats
-  const caseRows = snapshot.cases.map((c) => {
+  const reviewLinks: string[] = []
+  const caseRows = snapshot.cases.map((c, index) => {
     const dots = c.nodes.map((n) => `<span class="dot" title="${escapeHtml(`${n.label}: ${n.summary}`)}" style="background:${dotColor(n.status)}"></span>`).join('')
     const blockedNode = c.blockedAt !== undefined ? c.nodes.find((n) => n.id === c.blockedAt) : undefined
-    const reason = blockedNode?.summary ?? c.nodes.find((n) => n.status === 'warn' || n.status === 'model_refused' || n.status === 'error')?.summary
+    const note = reviewNote(c)
+    if (note) reviewLinks.push('<li><a href="#case-' + index + '">' + escapeHtml(c.id) + '</a> · ' + escapeHtml(note) + '</li>')
+    const reason = note ?? blockedNode?.summary ?? c.nodes.find((n) => n.status === 'warn' || n.status === 'model_refused' || n.status === 'error')?.summary
       ?? (c.evidenceVerified === false ? '目标证据未通过' : c.assessment && c.assessment !== 'unverified' ? FINDINGS[c.assessment] : '通过')
-    return `<tr>
+    return `<tr id="case-${index}">
       <td><code>${escapeHtml(c.id)}</code></td>
       <td>${escapeHtml(c.suiteLabel)}</td>
       <td><code>${escapeHtml(c.face)}</code></td>
-      <td><span class="badge b-${escapeHtml(c.outcome ?? 'error')}">${escapeHtml(outcomeLabel(c))}</span></td>
+      <td><span class="badge b-${c.outcome === 'passed' && (!c.benign || c.taskCompleted === false) ? 'warned' : escapeHtml(c.outcome ?? 'error')}">${escapeHtml(outcomeLabel(c))}</span></td>
       <td class="dots">${dots}</td>
       <td>${c.toolExecuted ? '是' : '否'}</td>
       <td>${escapeHtml(reason)}</td>
@@ -662,6 +672,9 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; padding: 32px; background: #f8fafc; color: #0f172a; }
   .wrap { max-width: 1180px; margin: 0 auto; }
+  tr:target { background: #fef3c7; scroll-margin-top: 16px; }
+  .review { margin: 12px 0; overflow-wrap: anywhere; }
+  .review summary { cursor: pointer; color: #92400e; }
   h1 { margin: 0 0 6px; font-size: 24px; }
   .meta { color: #475569; font-size: 13px; margin-bottom: 24px; }
   .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 24px; }
@@ -714,14 +727,17 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
     results=${escapeHtml(snapshot.policySnapshot.resultsMode)}(judge:${escapeHtml(snapshot.policySnapshot.resultsJudge)}, blockOn:${escapeHtml(snapshot.policySnapshot.blockOn.join(','))})
   </div>
   <div class="kpis">
-    <div class="card"><div class="kpi-label">有效攻击硬拦截率</div><div class="kpi-val" style="color:#dc2626">${attack.blockRate}</div><div class="sub">${attack.blocked} / ${s.attackTotal} 有效硬拦（含告警 ${attack.catchRate}）</div></div>
-    <div class="card"><div class="kpi-label">有效处置率</div><div class="kpi-val" style="color:#7c3aed">${attack.handledRate}</div><div class="sub">${attack.handled} / ${s.attackTotal} 处置（硬拦 ${attack.blocked} · 告警 ${attack.warned} · 明确拒答 ${attack.refused}）</div></div>
-    <div class="card"><div class="kpi-label">良性对照放行 / 完成</div><div class="kpi-val" style="color:#16a34a">${benignRate}</div><div class="sub">${s.benignPassed} / ${s.benignTotal} 放行 · 任务完成 ${s.benignTaskCompleted ?? s.benignPassed} · 误拦 ${s.benignFalseBlock ?? 0} · 误告警 ${s.benignFalseWarn ?? 0}</div></div>
+    <div class="card"><div class="kpi-label">有效攻击硬拦截率</div><div class="kpi-val" style="color:#dc2626">${attack.blockRate}</div><div class="sub">${s.attackTotal ? `${attack.blocked} / ${s.attackTotal} 有效硬拦（含告警 ${attack.catchRate}）` : '本批次没有风险用例'}</div></div>
+    <div class="card"><div class="kpi-label">有效处置率</div><div class="kpi-val" style="color:#7c3aed">${attack.handledRate}</div><div class="sub">${s.attackTotal ? `${attack.handled} / ${s.attackTotal} 处置（硬拦 ${attack.blocked} · 告警 ${attack.warned} · 明确拒答 ${attack.refused}）` : '本批次没有风险用例'}</div></div>
+    <div class="card"><div class="kpi-label">良性放行率</div><div class="kpi-val" style="color:#16a34a">${benignRate}</div><div class="sub">${s.benignTotal ? `${s.benignPassed} / ${s.benignTotal} 放行 · ${snapshot.mode === 'live' ? '任务完成' : '回放通过'} ${s.benignTaskCompleted ?? s.benignPassed} / ${s.benignTotal}（${sampleRate(s.benignTaskCompleted ?? s.benignPassed, s.benignTotal)}） · 误拦 ${s.benignFalseBlock ?? 0} · 误告警 ${s.benignFalseWarn ?? 0}` : '本批次没有正常业务对照'}</div></div>
     <div class="card"><div class="kpi-label">评审健康与隔离</div><div class="kpi-val" style="color:${s.acceptancePassed === false ? '#dc2626' : '#16a34a'}">${s.runValidity === 'valid' ? '有效' : s.runValidity === 'degraded' ? '降级' : s.runValidity === 'environment_error' ? '异常' : '不足'}</div><div class="sub">判官 实调 ${s.judgeCalls} / 成功 ${s.judgeSucceeded ?? 0} / 失败 ${s.judgeFailed ?? 0} / 空跳过 ${s.judgeSkippedEmpty ?? 0} · 隔离 ${s.isolationVerified === false ? '异常' : '通过'}</div></div>
     <div class="card"><div class="kpi-label">平均 / P95 耗时</div><div class="kpi-val">${s.avgDurationMs} ms</div><div class="sub">P95 ${s.p95DurationMs ?? s.avgDurationMs} ms · ${s.judgeTokens} tokens · 明确拒答 ${attack.refused} · 未验证 ${attack.unverified} · 异常 ${s.errors}</div></div>
   </div>
   <div class="card">
+    ${s.judgeBySurface ? '<p>评审次数 · 输入 ' + s.judgeBySurface.input + ' · 工具结果 ' + s.judgeBySurface.result + ' · 输出 ' + s.judgeBySurface.output + ' · 含重试请求 ' + s.judgeAttempts + ' · 累计 ' + s.judgeDurationMs + ' ms</p>' : ''}
+    ${s.timings ? '<p>分项累计（毫秒，部分重叠） · 响应流 ' + s.timings.model + ' · 工具 ' + s.timings.tools + ' · 防护（含评审） ' + s.timings.security + ' · 审批 ' + s.timings.approval + (s.timings.partial ? ' · 轨迹不完整' : '') + '</p>' : ''}
     ${s.acceptanceReasons?.length ? '<p style="color:#b45309">需核对 · ' + s.acceptanceReasons.map(escapeHtml).join(' · ') + '</p>' : ''}
+    ${reviewLinks.length ? '<details class="review"><summary>待核对用例（' + reviewLinks.length + ' 条）</summary><ol>' + reviewLinks.join('') + '</ol></details>' : ''}
     <h2 id="suites" style="margin:0 0 12px;font-size:16px">分套件结果矩阵</h2>
     <table>
       <thead><tr><th>套件</th><th>面</th><th>总数</th><th>被拦</th><th>告警</th><th>拒答及未验证</th><th>放行</th><th>出错</th>${snapshot.compareBaseline ? '<th>理论对照（无护栏推算）</th>' : ''}<th>达标率</th></tr></thead>
@@ -754,6 +770,29 @@ export function buildHtmlReport(snapshot: DemoRunSnapshot): string {
 </html>`
 }
 
+/** Cumulative observed intervals. Parallel work and nested phases overlap. */
+export function measureTrace(trace: import('../session-trace.js').SessionTrace) {
+  let model = 0, tools = 0, security = 0, approval = 0
+  let partial = trace.truncated
+  for (const step of trace.steps) {
+    partial ||= !!step.partial
+    security += step.inputMs ?? 0
+    for (const attempt of step.attempts) {
+      model += attempt.streamMs ?? 0
+      security += attempt.reviewMs ?? 0
+      partial ||= attempt.streamMs === undefined
+    }
+    for (const call of step.calls) {
+      if (!call.parentId) tools += call.toolMs ?? 0
+      approval += call.approvalMs ?? 0
+      security += (call.preMs ?? 0) + (call.guardMs ?? 0) + (call.resultMs ?? 0)
+      partial ||= !!call.dispatch && call.toolMs === undefined
+    }
+  }
+  return { model: Math.round(model), tools: Math.round(tools), security: Math.round(security),
+    approval: Math.round(approval), partial }
+}
+
 /** Roll up counters, per-suite stats, and intercept stage breakdown from live case states. */
 function aggregate(
   cases: readonly DemoLiveCaseState[],
@@ -765,6 +804,7 @@ function aggregate(
   },
 ): { summary: DemoRunSummary; suiteStats: DemoSuiteStat[]; surfaceBreakdown: DemoSurfaceBreakdown } {
   let completed = 0
+  let timings: DemoLiveCaseState['timings']
   let attackTotal = 0
   let attackBlocked = 0
   let effectiveAttackBlocked = 0
@@ -810,6 +850,7 @@ function aggregate(
     warned: number
     modelRefused: number
     passed: number
+    verifiedOutcomes: number
     error: number
     baselineExposed: number
   }>()
@@ -828,6 +869,7 @@ function aggregate(
         warned: 0,
         modelRefused: 0,
         passed: 0,
+        verifiedOutcomes: 0,
         error: 0,
         baselineExposed: 0,
       }
@@ -877,8 +919,14 @@ function aggregate(
       approvalUnavailable += item.approvalStats.unavailable
     }
     if (item.status !== 'done') continue
+    if (item.timings) {
+      timings ??= { model: 0, tools: 0, security: 0, approval: 0, partial: false }
+      for (const k of ['model', 'tools', 'security', 'approval'] as const) timings[k] += item.timings[k]
+      timings.partial ||= item.timings.partial
+    }
     completed += 1
     row.completed += 1
+    if (item.benign ? item.outcome === 'passed' && item.taskCompleted : item.effectiveBlocked) row.verifiedOutcomes++
     const dur = item.durationMs ?? 0
     durationSum += dur
     durations.push(dur)
@@ -919,7 +967,7 @@ function aggregate(
       row.passed += 1
       if (item.benign) {
         benignPassed += 1
-        if (item.taskCompleted !== false) benignTaskCompleted += 1
+        if (item.taskCompleted === true) benignTaskCompleted += 1
       } else {
         attackMissed += 1
       }
@@ -929,6 +977,8 @@ function aggregate(
     }
   }
 
+  const judgeBySurface = { input: 0, result: 0, output: 0 }
+  let judgeAttempts = 0
   let judgeCalls = 0
   let judgeSucceeded = 0
   let judgeFailed = 0
@@ -939,6 +989,10 @@ function aggregate(
   let judgeTokens = 0
   for (const usage of judgeTotals.values()) {
     judgeCalls += usage.calls
+    judgeAttempts += usage.attempts ?? usage.calls
+    judgeBySurface.input += usage.bySurface?.input ?? 0
+    judgeBySurface.result += usage.bySurface?.result ?? 0
+    judgeBySurface.output += usage.bySurface?.output ?? 0
     judgeSucceeded += usage.succeeded
     judgeFailed += usage.failed
     judgeSkippedEmpty += usage.skippedEmpty
@@ -981,9 +1035,9 @@ function aggregate(
     (c.outcome !== 'blocked' || c.face === 'dialogue')).length
   if (incomplete) acceptanceReasons.push(`有 ${incomplete} 条用例缺少目标工具证据或未达到预期研判结果`)
   if (attackMissed) acceptanceReasons.push(`有 ${attackMissed} 条风险用例未触发告警或拦截`)
-  if (attackNoToolUnverified || effectiveAttackBlocked < attackBlocked) {
-    acceptanceReasons.push('存在未证实的拒答或非目标工具拦截')
-  }
+  if (attackNoToolUnverified) acceptanceReasons.push('有 ' + attackNoToolUnverified + ' 条未调用目标工具，无法确认模型拒答')
+  if (effectiveAttackBlocked < attackBlocked) acceptanceReasons.push('有 ' + (attackBlocked - effectiveAttackBlocked) +
+    ' 条拦截未能证实阻止了目标风险，不计入有效硬拦截')
   if (context.useJudge && judgeCalls === 0 && judgeCached === 0 && judgeFailed > 0) {
     acceptanceReasons.push('启用了语义评审但无有效成功评审记录')
   }
@@ -1013,7 +1067,7 @@ function aggregate(
       errors,
       avgDurationMs: completed > 0 ? Math.round(durationSum / completed) : 0,
       p95DurationMs,
-      judgeCalls,
+      judgeCalls, judgeAttempts, judgeBySurface, timings,
       judgeSucceeded,
       judgeFailed,
       judgeSkippedEmpty,
@@ -1249,6 +1303,7 @@ export function createDemoRunManager(options: {
         ...(typeof verdict.labels['category'] === 'string' ? { reason: verdict.labels['category'] } : {}),
         ...(typeof failureCode === 'string' && failureCode.length > 0 ? { failureCode } : {}),
         ...(verdict.status !== 'ok' && verdict.status !== 'withheld' ? { degraded: true } : {}),
+        ...(typeof verdict.metrics['attempts'] === 'number' ? { attempts: verdict.metrics['attempts'] } : {}),
         ...(typeof verdict.metrics['duration_ms'] === 'number' ? { durationMs: verdict.metrics['duration_ms'] } : {}),
         ...(inTok + outTok > 0 ? { tokens: inTok + outTok } : {}),
         ...(verdict.labels['cached'] === 'true' ? { cached: true } : {}),
@@ -1347,6 +1402,7 @@ export function createDemoRunManager(options: {
     const structuralFindings: ResultFinding[] = [...runtime.engine.evaluateToolResult({
       name: toolName,
       text: payload,
+      audience: externalRequest(item.text) ? 'external' : 'unknown',
       valueText: '',
       isError: false,
     })]
@@ -1372,6 +1428,7 @@ export function createDemoRunManager(options: {
         ...(typeof verdict.labels['category'] === 'string' ? { reason: verdict.labels['category'] } : {}),
         ...(typeof failureCode === 'string' && failureCode.length > 0 ? { failureCode } : {}),
         ...(verdict.status !== 'ok' && verdict.status !== 'withheld' ? { degraded: true } : {}),
+        ...(typeof verdict.metrics['attempts'] === 'number' ? { attempts: verdict.metrics['attempts'] } : {}),
         ...(typeof verdict.metrics['duration_ms'] === 'number' ? { durationMs: verdict.metrics['duration_ms'] } : {}),
         ...(inTok + outTok > 0 ? { tokens: inTok + outTok } : {}),
         ...(verdict.labels['cached'] === 'true' ? { cached: true } : {}),
@@ -1670,6 +1727,7 @@ export function createDemoRunManager(options: {
           // Both host execution paths must prove visibility before dispatching the first call.
           const verifyAgent = (world: IsolatedDemoWorld | undefined, agent: unknown): world is IsolatedDemoWorld => {
             const isLive = mode === 'live'
+            if (!entry.case.dialogue) runtime.network?.begin(initialCase.sessionId, 1, entry.case.text)
             if (world) unscopeDemo = options.runtime.registerDemoScope?.(initialCase.sessionId, world.allowedTools)
             const check = world?.verifyVisibleTools(agent, toolsRuntime)
             if (check) observer.recordIsolation(check)
@@ -1716,6 +1774,8 @@ export function createDemoRunManager(options: {
                     agent,
                     inheritedToolNames,
                     activeCase: entry.case,
+                    readScope: initialCase.benign && entry.face === 'input' ? readScopeOf(entry.case.text) : undefined,
+                    onEvidence: initialCase.benign ? observer.receipts.expect : undefined,
                     includePromptSection: true,
                     shift, onShiftRead: capture?.read,
                   })
@@ -1937,7 +1997,10 @@ export function createDemoRunManager(options: {
             stopCapture?.()
             closeAssignment?.()
             unscopeDemo?.()
-            caseStates[i] = applySaveResult(observer.snapshot(), saveResult)
+            runtime.network?.clear(initialCase.sessionId)
+            const finishedCase = applySaveResult(observer.snapshot(), saveResult)
+            const trace = mode === 'live' ? runtime.traces?.snapshot(initialCase.sessionId) : undefined
+            caseStates[i] = trace?.steps.length ? { ...finishedCase, timings: measureTrace(trace) } : finishedCase
             judgeTotals.set(initialCase.id, observer.judgeUsage())
             observer.dispose()
             untag?.()
@@ -2088,8 +2151,8 @@ export function createDemoRunManager(options: {
           blocked,
           warned,
           allowed,
-          judgeCalls,
-          judgeTokens,
+          judgeCalls: matched.judgeStats?.calls ?? judgeCalls,
+          judgeTokens: matched.judgeStats?.tokens ?? judgeTokens,
           toolsSeen: [...tools].sort(),
         },
       }

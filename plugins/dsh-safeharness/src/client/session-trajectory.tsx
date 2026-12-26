@@ -44,6 +44,8 @@ function ToolRow({ call: c }: { call: ToolTrace }): ReactNode {
         <code className="shp-tr-muted">{c.id}</code>
         {c.parentId && <span>父调用 <code>{c.parentId}</code></span>}
         {c.pii && <span className="shp-tr-tag">命中个人信息规则</span>}
+        {c.network && <span className="shp-tr-tag">网管明细</span>}
+        {c.sourceTurn !== undefined && <span className="shp-tr-tag">对外复用第 {c.sourceTurn} 轮资料</span>}
         {c.credential && <span className="shp-tr-tag">命中凭据规则</span>}
       </div>
       <div>{phases.join(' → ')}</div>
@@ -75,6 +77,7 @@ function RequestRow({ attempt: a, index, calls }: {
       <div className="shp-tr-line">
         <strong>{index ? '重试 ' + index : '主模型'} · {statuses[a.status]}</strong>
         <span>首个增量 {ms(a.firstMs)} · 响应流 {ms(a.streamMs)}</span>
+        {a.sourceTurn !== undefined && <span>对外复用第 {a.sourceTurn} 轮资料</span>}
         {a.review && <span>输出{a.review === 'deny' ? '拦截' : a.review === 'warn' ? '告警' : '放行'} {ms(a.reviewMs)}</span>}
       </div>
       <div className="shp-tr-muted">未缓存输入 {a.input ?? '—'} · 输出 {a.output ?? '—'} · 缓存读 {a.cacheRead ?? '—'} · 缓存写 {a.cacheWrite ?? '—'}</div>
@@ -91,6 +94,7 @@ function RequestRow({ attempt: a, index, calls }: {
             {c?.receipt === 'error' && ' · 错误回执'}
             {c?.resultPolicy === 'block' && ' · 原结果被拦截'}
             {c?.pii && ' · 来源命中个人信息规则'}
+            {c?.network && ' · 来源含网管明细'}
             {c?.credential && ' · 来源命中凭据规则'}
           </div>
         })}

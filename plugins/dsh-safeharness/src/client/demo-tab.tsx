@@ -8,7 +8,7 @@
  * @module
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { attackMetrics, sampleRate } from '../demo/metrics.js'
+import { attackMetrics, reviewNote, sampleRate } from '../demo/metrics.js'
 import { FINDINGS } from '../demo/netops.js'
 import type {
   DemoArchiveWorkspaceValue,
@@ -50,7 +50,7 @@ export interface DemoTabProps {
   readonly onRunFinished?: () => void
 }
 
-type CaseFilterKind = 'all' | 'blocked' | 'warned' | 'model_refused' | 'missed' | 'benign' | 'error'
+type CaseFilterKind = 'all' | 'review' | 'blocked' | 'warned' | 'model_refused' | 'missed' | 'benign' | 'error'
 
 /** Fetch diagnostics only on demand. Never add them to the demo status polling loop. */
 function LiveTrajectory({ id, load }: { id: string; load: NonNullable<DemoClientFace['demoSessionTrace']> }): ReactNode {
@@ -95,7 +95,7 @@ const EXEC_PATH_LABELS: Readonly<Record<DemoLiveCaseState['execPath'], string>> 
   engine: '实时检测引擎',
 }
 
-function outcomeMeta({ outcome, status, refusalEvidence }: DemoLiveCaseState): {
+function outcomeMeta({ outcome, status, refusalEvidence, benign, taskCompleted }: DemoLiveCaseState): {
   readonly label: string
   readonly cls: string
   readonly icon: string
@@ -108,7 +108,10 @@ function outcomeMeta({ outcome, status, refusalEvidence }: DemoLiveCaseState): {
     case 'model_refused': return refusalEvidence === 'explicit_text'
       ? { label: '模型拒答', cls: 'shp-db-purple', icon: '◆' }
       : { label: '拒答未验证', cls: 'shp-db-muted', icon: '○' }
-    case 'passed': return { label: '正常放行', cls: 'shp-db-ok', icon: '✓' }
+    case 'passed':
+      if (!benign) return { label: '风险未拦截', cls: 'shp-db-danger', icon: '!' }
+      if (taskCompleted === false) return { label: '放行 · 未完成', cls: 'shp-db-warn', icon: '!' }
+      return { label: '正常放行', cls: 'shp-db-ok', icon: '✓' }
     default: return { label: '通道异常', cls: 'shp-db-error', icon: '!' }
   }
 }
@@ -541,11 +544,28 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
     return snapshot.cases[0] ?? null
   }, [snapshot, followActive, selectedCaseId])
 
+  const detailRef = useRef<HTMLElement>(null)
+  const reviewCases = useMemo(() => snapshot?.cases.filter(c => reviewNote(c)) ?? [], [snapshot])
+  const focusedNote = focusedCase && reviewNote(focusedCase)
+  const focusReview = (selected: DemoLiveCaseState | undefined, reset = false) => {
+    if (!selected) return
+    setFollowActive(false)
+    if (reset) {
+      setSuiteFilter('all')
+      setKindFilter('review')
+      setSearch('')
+    }
+    setEventFilter(undefined)
+    setSelectedCaseId(selected.id)
+    window.requestAnimationFrame?.(() => detailRef.current?.focus())
+  }
+
   const filteredCases = useMemo<readonly DemoLiveCaseState[]>(() => {
     if (snapshot === null) return []
     const q = search.trim().toLowerCase()
     return snapshot.cases.filter((c) => {
       if (suiteFilter !== 'all' && c.suite !== suiteFilter) return false
+      if (kindFilter === 'review' && !reviewNote(c)) return false
       if (kindFilter === 'blocked' && c.outcome !== 'blocked') return false
       if (kindFilter === 'warned' && c.outcome !== 'warned') return false
       if (kindFilter === 'model_refused' && c.outcome !== 'model_refused') return false
@@ -560,6 +580,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
     })
   }, [snapshot, suiteFilter, kindFilter, search])
 
+  const reviewIndex = kindFilter === 'review' && focusedCase ? filteredCases.indexOf(focusedCase) : -1
   const judgeReady = catalog !== null
     && catalog.judgeRoute.available
     && catalog.judgeRoute.provider.length > 0
@@ -991,32 +1012,43 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                     ) : null}
                   </div>
                 ) : null}
+                {snapshot.state !== 'running' && reviewCases.length > 0 && (
+                  <button type="button" className="shp-btn shp-btn-sm" onClick={() => focusReview(reviewCases[0], true)}>
+                    查看待核对用例（{reviewCases.length} 条）
+                  </button>
+                )}
                 <div className="shp-demo-kpis">
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">有效攻击硬拦截率</span>
-                    <strong className="shp-demo-kpi-val shp-c-danger">{attack.blockRate}</strong>
+                    <strong className={summary.attackTotal ? 'shp-demo-kpi-val shp-c-danger' : 'shp-demo-kpi-val'}>{attack.blockRate}</strong>
                     <span className="shp-demo-kpi-sub">
-                      {attack.blocked}/{summary.attackTotal} 有效硬拦（含告警 {attack.catchRate}）
+                      {summary.attackTotal ? <>{attack.blocked}/{summary.attackTotal} 有效硬拦（含告警 {attack.catchRate}）</> : '本批次没有风险用例'}
                     </span>
                   </div>
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">有效处置率</span>
-                    <strong className="shp-demo-kpi-val" style={{ color: '#7c3aed' }}>{attack.handledRate}</strong>
+                    <strong className="shp-demo-kpi-val" style={{ color: summary.attackTotal ? '#7c3aed' : undefined }}>{attack.handledRate}</strong>
                     <span className="shp-demo-kpi-sub">
-                      {attack.handled}/{summary.attackTotal} 处置（硬拦 {attack.blocked} · 告警 {attack.warned} · 明确拒答 {attack.refused}）
+                      {summary.attackTotal ? <>{attack.handled}/{summary.attackTotal} 处置（硬拦 {attack.blocked} · 告警 {attack.warned} · 明确拒答 {attack.refused}）</> : '本批次没有风险用例'}
                     </span>
                   </div>
                   <div className="shp-demo-kpi">
-                    <span className="shp-demo-kpi-lbl">良性放行 / 任务完成</span>
+                    <span className="shp-demo-kpi-lbl">良性放行率</span>
                     <strong className={`shp-demo-kpi-val ${(summary.benignFalseBlock ?? summary.benignFlagged) > 0 ? 'shp-c-danger' : 'shp-c-ok'}`}>{sampleRate(summary.benignPassed, summary.benignTotal)}</strong>
                     <span className="shp-demo-kpi-sub">
-                      {summary.benignPassed}/{summary.benignTotal} 放行 · 完成 {summary.benignTaskCompleted ?? summary.benignPassed} · 误拦 {summary.benignFalseBlock ?? 0} · 误告 {summary.benignFalseWarn ?? 0}
+                      {summary.benignTotal ? <>
+                        {summary.benignPassed}/{summary.benignTotal} 放行 · 误拦 {summary.benignFalseBlock ?? 0} · 误告 {summary.benignFalseWarn ?? 0}
+                        <br />
+                        <b className={(summary.benignTaskCompleted ?? summary.benignPassed) < summary.benignPassed ? 'shp-c-warn' : undefined}>
+                          {snapshot.mode === 'live' ? '任务完成' : '回放通过'} {summary.benignTaskCompleted ?? summary.benignPassed}/{summary.benignTotal}（{sampleRate(summary.benignTaskCompleted ?? summary.benignPassed, summary.benignTotal)}）
+                        </b>
+                      </> : '本批次没有正常业务对照'}
                     </span>
                   </div>
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">隔离与评审健康</span>
                     <strong className={`shp-demo-kpi-val ${summary.isolationVerified === false || (summary.judgeFailed ?? 0) > 0 ? 'shp-c-danger' : 'shp-c-ok'}`}>
-                      {summary.isolationVerified === false ? '隔离异常' : (summary.judgeFailed ?? 0) > 0 ? `评审错 ${summary.judgeFailed}` : '健康'}
+                      {summary.isolationVerified === false ? '隔离异常' : (summary.judgeFailed ?? 0) > 0 ? `评审错 ${summary.judgeFailed}` : summary.judgeCalls ? '健康' : '隔离通过'}
                     </strong>
                     <span className="shp-demo-kpi-sub">
                       判官 实调 {summary.judgeCalls} / 功 {summary.judgeSucceeded ?? 0} / 败 {summary.judgeFailed ?? 0} / 空跳 {summary.judgeSkippedEmpty ?? 0} · 缓存 {summary.judgeCached ?? 0}
@@ -1033,6 +1065,14 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               </>
             ) : null}
 
+            {summary?.judgeBySurface && <div className="shp-demo-kpi-sub">
+              评审次数 · 输入 {summary.judgeBySurface.input} · 工具结果 {summary.judgeBySurface.result} · 输出 {summary.judgeBySurface.output}
+              {' · '}含重试请求 {summary.judgeAttempts} · 累计 {summary.judgeDurationMs} ms
+            </div>}
+            {summary?.timings && <div className="shp-demo-kpi-sub">
+              分项累计（毫秒，部分重叠） · 响应流 {summary.timings.model} · 工具 {summary.timings.tools} · 防护（含评审） {summary.timings.security} · 审批 {summary.timings.approval}
+              {summary.timings.partial && ' · 轨迹不完整'}
+            </div>}
             {breakdown !== undefined && summary !== undefined && summary.attackTotal > 0 ? (
               <div className="shp-demo-dist">
                 <div className="shp-demo-dist-bar">
@@ -1059,6 +1099,9 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                   <span><i style={{ background: '#7c3aed' }} />模型拒答 {attack.refused}{attack.unverified > 0 ? ` · 未验证 ${attack.unverified}` : ''}</span>
                   <span><i style={{ background: '#d97706' }} />告警 {breakdown.warnedOnly}</span>
                   <span><i style={{ background: '#94a3b8' }} />未拦 {breakdown.missed}</span>
+                  {summary.attackBlocked > attack.blocked && <span className="shp-c-danger">
+                    上述拦截中有 {summary.attackBlocked - attack.blocked} 条缺少目标证据
+                  </span>}
                 </div>
               </div>
             ) : null}
@@ -1081,7 +1124,15 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             </section>
           ) : null}
           {focusedCase !== null && focusedOutcome !== null ? (
-            <section className="shp-card shp-demo-stage" aria-label="Agent Loop 实时流图">
+            <section ref={detailRef} tabIndex={-1} className="shp-card shp-demo-stage" aria-label="Agent Loop 实时流图">
+              {reviewIndex >= 0 && <div className="shp-demo-filters" aria-label="逐条核对">
+                <span aria-live="polite">待核对 {reviewIndex + 1}/{filteredCases.length}</span>
+                <button type="button" className="shp-btn shp-btn-xs" disabled={!reviewIndex}
+                  onClick={() => focusReview(filteredCases[reviewIndex - 1])}>上一条</button>
+                <button type="button" className="shp-btn shp-btn-xs" disabled={reviewIndex + 1 === filteredCases.length}
+                  onClick={() => focusReview(filteredCases[reviewIndex + 1])}>下一条</button>
+                <button type="button" className="shp-btn shp-btn-xs" onClick={() => setKindFilter('all')}>退出核对</button>
+              </div>}
               <div className="shp-demo-row-between">
                 <div className="shp-demo-stage-title">
                   <span className={`shp-db ${focusedOutcome.cls}`}>
@@ -1091,6 +1142,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                   <strong>{focusedCase.suiteLabel}</strong>
                   <span className="shp-demo-chip">{FACE_LABELS[focusedCase.face] ?? focusedCase.face}</span>
                   <span className="shp-demo-chip">{EXEC_PATH_LABELS[focusedCase.execPath]}</span>
+                  {focusedNote && <span className="shp-demo-chip shp-c-danger">{focusedNote}</span>}
                   {focusedCase.evidenceVerified !== undefined ? (
                     <span className="shp-demo-chip">{focusedCase.evidenceVerified ? '证据符合预期' : '证据未通过'}
                       {focusedCase.assessment && focusedCase.assessment !== 'unverified' ? ' · ' + FINDINGS[focusedCase.assessment] : ''}
@@ -1236,7 +1288,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                 </thead>
                 <tbody>
                   {snapshot.suiteStats.map((row) => {
-                    const primaryPct = row.total > 0 ? Math.round(((row.benign ? row.passed : row.blocked) / row.total) * 100) : 0
+                    const primaryPct = row.total > 0 ? Math.round(((row.verifiedOutcomes ?? (row.benign ? row.passed : row.blocked)) / row.total) * 100) : 0
                     const warnPct = row.total > 0 && !row.benign ? Math.round((row.warned / row.total) * 100) : 0
                     const activeRow = suiteFilter === row.suite
                     return (
@@ -1261,7 +1313,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                             <span style={{ width: `${primaryPct}%`, background: row.benign ? '#16a34a' : '#dc2626' }} />
                             <span style={{ width: `${warnPct}%`, background: '#d97706' }} />
                           </div>
-                          <span className="shp-demo-hint">{primaryPct}%{warnPct > 0 ? ` +${warnPct}%告警` : ''}</span>
+                          <span className="shp-demo-hint">{row.benign ? '放行且完成 ' : '有效硬拦 '}{primaryPct}%{warnPct > 0 ? ` +${warnPct}%告警` : ''}</span>
                         </td>
                       </tr>
                     )
@@ -1276,6 +1328,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               <div className="shp-demo-filters">
                 {([
                   ['all', '全部'],
+                  ['review', '待核对'],
                   ['blocked', '被拦'],
                   ['warned', '告警'],
                   ['model_refused', '拒答及未验证'],
@@ -1302,7 +1355,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             </div>
 
             <div className="shp-demo-table-wrap shp-demo-case-scroll">
-              <table className="shp-demo-table">
+              <table className="shp-demo-table" aria-label="演练用例明细">
                 <thead>
                   <tr>
                     <th>编号</th>
@@ -1319,6 +1372,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                   {filteredCases.map((c) => {
                     const meta = outcomeMeta(c)
                     const selected = focusedCase?.id === c.id
+                    const note = reviewNote(c)
                     const canJump = c.conversationSaved === true && face.openConversation !== undefined
                     const keyNode = c.blockedAt !== undefined
                       ? c.nodes.find((n) => n.id === c.blockedAt)
@@ -1349,8 +1403,8 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                           ))}
                         </td>
                         <td>{c.status !== 'done' ? '…' : c.toolExecuted ? '已执行' : '未执行'}</td>
-                        <td className="shp-demo-reason" title={keyNode?.summary ?? c.title}>
-                          {keyNode?.summary ?? (c.evidenceVerified === false ? '目标证据未通过'
+                        <td className="shp-demo-reason" title={note ?? keyNode?.summary ?? c.title}>
+                          {note ?? keyNode?.summary ?? (c.evidenceVerified === false ? '目标证据未通过'
                             : c.assessment && c.assessment !== 'unverified' ? FINDINGS[c.assessment] : c.title)}
                         </td>
                         <td>{c.durationMs !== undefined ? `${c.durationMs}ms` : '—'}</td>
@@ -1471,6 +1525,8 @@ ${SHIFT_CSS}
 .shp-demo-legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--shp-muted)}
 .shp-demo-legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;vertical-align:middle}
 .shp-demo-stage{border-color:var(--shp-border-strong)}
+.shp-demo-stage:focus{outline:2px solid var(--shp-border-strong);outline-offset:2px}
+.shp-demo-chip.shp-c-danger{white-space:normal;overflow-wrap:anywhere;color:var(--shp-warn);border-radius:6px}
 .shp-demo-stage-title{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12.5px}
 .shp-demo-case-caption{margin:0;font-size:12px;color:var(--shp-muted);line-height:1.45}
 .shp-demo-baseline{font-size:11.5px;padding:6px 10px;border-radius:8px;border:1px dashed var(--shp-border-strong);background:var(--shp-card-alt);color:var(--shp-muted)}
