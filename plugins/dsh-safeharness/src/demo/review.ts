@@ -15,6 +15,7 @@ export interface DrillCheck {
   status: 'allow' | 'warn' | 'block' | 'ask' | 'off'
   rules: readonly string[]
   reasonCode?: string
+  disclosure?: boolean
 }
 
 export function inspectInput(engine: Engine, text: string) {

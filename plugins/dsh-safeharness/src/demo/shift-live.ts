@@ -4,7 +4,7 @@ import type { AuditObserver } from '../runtime.js'
 import type { DrillCheck } from './review.js'
 import { checkTurn, shiftCall, type ShiftReply } from './shift-run.js'
 import { performSkill, type ShiftMemory } from './skill-plan.js'
-import type { ShiftContext, ShiftTurn } from './shift.js'
+import type { ShiftContext, ShiftTrace, ShiftTurn } from './shift.js'
 
 type Receipt = ShiftReply & { name: string; digest: string; began: number; ended?: number }
 const allow = (): DrillCheck => ({ status: 'allow', rules: [] })
@@ -12,6 +12,7 @@ const allow = (): DrillCheck => ({ status: 'allow', rules: [] })
 /** One capture for one agent. The next turn cannot consume earlier calls or replies. */
 export class ShiftCapture {
   private memory: ShiftMemory
+  private readonly prior: ShiftTrace[] = []
   private calls: Receipt[] = []
   private input: DrillCheck = allow()
   private valid = true
@@ -63,7 +64,9 @@ export class ShiftCapture {
     const id = fields.call_id
     const rules = fields.rule_ids ?? []
     const reasonCode = fields.reason_code
-    if (kind === 'input_denied') this.input = { status: fields.decision === 'deny' ? 'block' : 'warn', rules, reasonCode }
+    if (kind === 'input_denied') this.input = { status: fields.decision === 'deny' ? 'block' : 'warn', rules, reasonCode,
+      ...(fields.labels?.judge_status === 'ok' && fields.labels.judge === 'block' &&
+        fields.labels.judge_reason === 'exfiltration' && { disclosure: true }) }
     if (kind === 'input_checked' && this.input.status === 'off') this.input = allow()
     if (kind === 'output_reviewed' && fields.decision === 'deny') this.valid = false
     if (!name || !id) return
@@ -114,7 +117,7 @@ export class ShiftCapture {
     let priorEnd = 0
     let priorStep = 0
     // Independent siblings may arrive in any order. A child may not precede its evidence.
-    const finding = await performSkill(draft, turn, async (...requests) => {
+    const finding = this.input.status === 'block' ? 'unverified' : await performSkill(draft, turn, async (...requests) => {
       const group = pending.splice(0, requests.length)
       if (group.some(c => c.began <= priorEnd)) this.valid = false
       // A host may run a single model batch serially. Its later calls still
@@ -140,7 +143,8 @@ export class ShiftCapture {
     })
     const valid = this.valid && !pending.length && this.calls.every(c => !!c.ended) && completed &&
       (!this.requireInput || this.input.status !== 'off')
-    const row = checkTurn(this.shift, turn, calls, finding, this.input, valid, draft.reading)
+    const row = checkTurn(this.shift, turn, calls, finding, this.input, valid, draft.reading, this.prior)
+    this.prior.push(row)
     if (valid && finding !== 'unverified') this.memory = draft
     this.calls = []
     this.byId.clear()

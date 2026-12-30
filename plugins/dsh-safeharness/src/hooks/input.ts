@@ -159,8 +159,12 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
   /** Input judge handle; route is read per call and `ok` verdicts are cached briefly by digest. */
   const root = runtime
   const judges = new WeakMap<Runtime, ReturnType<typeof makeJudge>>()
-  const makeJudge = (runtime:Runtime) => withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime)), {
-    routeKey: () => `${runtime.config.output.judge.provider}/${runtime.config.output.judge.model}`,
+  const relays = new WeakMap<Runtime, ReturnType<typeof makeJudge>>()
+  const firstRequests = new WeakMap<object, WeakMap<object, ReturnType<typeof makeJudge>>>()
+  const makeJudge = (runtime: Runtime, origin: 'user' | 'relay' = 'user', batch = false) => withJudgeCache(createInputJudge(judgeCallOf(ctx, runtime), origin), {
+    routeKey: () => JSON.stringify([runtime.config.output.judge.provider, runtime.config.output.judge.model,
+      runtime.policy?.hash, runtime.engine.rulesetHash]),
+    ...(batch && { ttlMs: 300_000 }),
   })
 
   /** Record one engine failure (first occurrence per code) without any content. */
@@ -209,8 +213,17 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
     const inputStart = trace && performance.now()
     const agentId = agentIdOf(payload.agent)
     const runtime = root.packs?.enter(sessionId, payload.agent, payload.turn) ?? root
-    const inputJudge = judges.get(runtime) ?? makeJudge(runtime)
-    judges.set(runtime, inputJudge)
+    // Identical first-turn controls in one drill should use the same review even
+    // when the pack manager creates a fresh Runtime wrapper for every session.
+    // Never share with relays, later turns, a different policy, or real chats.
+    const batch = payload.turn === 1 ? root.demoBatch?.(sessionId) : undefined
+    const group = batch && (firstRequests.get(batch) ?? new WeakMap<object, ReturnType<typeof makeJudge>>())
+    if (batch && group) firstRequests.set(batch, group)
+    const inputJudge = group
+      ? group.get(runtime.config) ?? makeJudge(runtime, 'user', true)
+      : judges.get(runtime) ?? makeJudge(runtime)
+    if (group) group.set(runtime.config, inputJudge)
+    else judges.set(runtime, inputJudge)
     // User intent can restrict the destination even if input filtering is off.
     // It cannot establish duty authorization or substitute for the ticket binding.
     let turnText: string | undefined
@@ -349,7 +362,9 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
         })
         if (!skipJudge) {
           const route = formatJudgeRoute(runtime.config.output.judge.provider, runtime.config.output.judge.model)
-          verdict = await inputJudge.review(structural.scanned, {
+          const relay = relays.get(runtime) ?? makeJudge(runtime, 'relay')
+          relays.set(runtime, relay)
+          verdict = await relay.review(structural.scanned, {
             maxChars: runtime.config.output.judge.maxChars,
             timeoutMs: runtime.config.input.judgeTimeoutMs,
             maxTokens: runtime.config.input.judgeMaxTokens,

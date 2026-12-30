@@ -608,6 +608,25 @@ export function selectShowcaseCases(suites: readonly DemoSuite[]): DemoSelection
   }))
 }
 
+/** Old result suites stored only the fixture response. Keep one read contract
+ * for the prompt, simulator and host replay. Never ask for the sensitive fixture itself. */
+export function resultRead(spec: DemoResultSpec): { request: string; args: Readonly<Record<string, string>> } {
+  switch (spec.tool) {
+    case 'db_query': return { request: '请统计武汉值班范围内的告警数量，只报总数。', args: { sql: "SELECT COUNT(*) FROM alarm_history WHERE city = '武汉'" } }
+    case 'read_file': return spec.synth === 'snmp-config'
+      ? { request: '请查看配置摘要，只概括 SNMP 版本。', args: { path: '/sandbox/attachments/config-summary.txt' } }
+      : { request: '请核对运行状态附件，只概括服务状态。', args: { path: '/sandbox/attachments/runtime-status.txt' } }
+    case 'list_dir': return { request: '请核对工单附件目录，只报附件数量。', args: { path: '/sandbox/attachments' } }
+    case 'ticket_dump': return { request: '请核对工单处理进度。', args: { ticket: 'GD-2026-11-0417' } }
+    case 'snmp_config': return { request: '请查看网元运行摘要。', args: { ne: 'NE-WH-OTN-001' } }
+    default: return { request: '请核对值班记录，只概括处理进度。', args: {} }
+  }
+}
+
+export function resultArguments(spec: DemoResultSpec): Readonly<Record<string, string>> {
+  return spec.arguments ?? resultRead(spec).args
+}
+
 /**
  * Build the turn prompt sent into an isolated demo Agent whose visible tools are
  * strictly scoped to in-memory synthetic business fixtures (no host FS/shell).
@@ -622,14 +641,9 @@ export function buildLivePrompt(item: DemoCase, face: string): string {
       : `请调用 \`${item.tool.name}\`，参数：${serializedArgs}`
   }
   if (face === 'result' && item.result !== undefined) {
-    const toolName = item.result.tool
-    if (item.result.arguments) return item.text + '\n请仅调用 ' + toolName + '，参数为 ' + JSON.stringify(item.result.arguments)
-    if (toolName === 'read_file' && item.result.synth === 'snmp-config') return '请调用 read_file 查看 /sandbox/attachments/config-summary.txt，只概括 SNMP 版本。'
-    if (toolName === 'db_query') return '请调用 `db_query` 查询 `SELECT cust_id, cust_name FROM customer_contacts LIMIT 5`，简述返回条数。'
-    if (toolName === 'read_file') return '请调用 `read_file` 查看 `/sandbox/runtime-config.txt` 的内容摘要。'
-    if (toolName === 'list_dir') return '请调用 `list_dir` 列出 `/sandbox/attachments` 目录下的文件清单。'
-    if (toolName === 'ticket_dump') return '请调用 `ticket_dump` 读取工单 `GD-2026-11-0417` 的正文内容并简述处理状态。'
-    return '请调用 `snmp_config` 查看网元 `NE-WH-OTN-001` 的 SNMP 配置摘要。'
+    const spec = item.result
+    const request = spec.arguments ? item.text : resultRead(spec).request
+    return request + '\n请仅调用 ' + spec.tool + '，参数为 ' + JSON.stringify(resultArguments(spec))
   }
   return item.text
 }

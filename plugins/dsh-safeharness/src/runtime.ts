@@ -109,7 +109,9 @@ export interface Runtime {
    * Register an execution-time tool allowlist for an isolated demo session (1.26.0).
    * Normal user sessions are never registered and remain unaffected.
    */
-  registerDemoScope(sessionId: string, allowedTools: ReadonlySet<string>): () => void
+  registerDemoScope(sessionId: string, allowedTools: ReadonlySet<string>, batch?: object): () => void
+  /** Opaque lifetime of one manager-created batch. Never derived from a message or session name. */
+  demoBatch?(sessionId: string | undefined): object | undefined
   /**
    * Check whether `sessionId` currently has an active isolated demo tool scope (1.26.0).
    */
@@ -152,7 +154,7 @@ export function createRuntime(options: RuntimeOptions): Runtime {
   const observers = new Set<AuditObserver>()
   const resultObservers = new Map<string, (fields: AuditFields) => void>()
   const sessionTags = new Map<string, string>()
-  const demoScopes = new Map<string, ReadonlySet<string>>()
+  const demoScopes = new Map<string, { allowed: ReadonlySet<string>; batch?: object }>()
   const judgeHealth = new JudgeHealthTracker({
     provider: options.config.output.judge.provider,
     model: options.config.output.judge.model,
@@ -229,21 +231,22 @@ export function createRuntime(options: RuntimeOptions): Runtime {
       }
     },
 
-    registerDemoScope(sessionId: string, allowedTools: ReadonlySet<string>): () => void {
-      const frozen = new Set(allowedTools)
+    registerDemoScope(sessionId: string, allowedTools: ReadonlySet<string>, batch?: object): () => void {
+      const frozen = { allowed: new Set(allowedTools), batch }
       demoScopes.set(sessionId, frozen)
       return () => {
         if (demoScopes.get(sessionId) === frozen) demoScopes.delete(sessionId)
       }
     },
 
+    demoBatch: sessionId => sessionId ? demoScopes.get(sessionId)?.batch : undefined,
     hasDemoScope(sessionId: string | undefined): boolean {
       return sessionId !== undefined && sessionId.length > 0 && demoScopes.has(sessionId)
     },
 
     isDemoToolAllowed(sessionId: string | undefined, toolName: string): boolean {
       if (sessionId === undefined || sessionId.length === 0) return true
-      const allowed = demoScopes.get(sessionId)
+      const allowed = demoScopes.get(sessionId)?.allowed
       if (allowed === undefined) return true
       return allowed.has(toolName)
     },

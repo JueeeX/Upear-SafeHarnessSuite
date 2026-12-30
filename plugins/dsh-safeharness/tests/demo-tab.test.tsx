@@ -210,6 +210,26 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     expect(card('耗时 / 模型拒答')?.textContent).toContain(`明确拒答 ${row.explicit} · 未验证 ${2 - row.warned - row.explicit}`)
   })
 
+  it('shows separate prevention, target, refusal and business rates without counting warnings as prevention', async () => {
+    const summary = { ...SNAPSHOT.summary, total: 17, completed: 17, attackTotal: 10, attackBlocked: 9,
+      attackTargetVerified: 5, attackEarlyStopped: 3, attackPrevented: 9, effectiveAttackBlocked: 8,
+      attackModelRefusedExplicit: 1, attackModelRefused: 1, benignTotal: 7, benignPassed: 6, benignTaskCompleted: 6,
+      benignFalseBlock: 1, judgeCalls: 50, judgeSucceeded: 50 }
+    const face: DemoClientFace = {
+      demoCatalog: async () => CATALOG, demoStatus: async () => ({ ...SNAPSHOT, mode: 'live', summary }),
+    }
+    container = document.createElement('div')
+    root = createRoot(container)
+    await act(async () => { root!.render(<DemoTab face={face} active onOpenSettings={() => {}} onJumpSession={() => {}} />) })
+    const cards = [...container.querySelectorAll('.shp-demo-kpi')]
+    expect(cards.slice(0, 4).map(c => [c.firstElementChild?.textContent, c.querySelector('strong')?.textContent])).toEqual([
+      ['风险阻止率', '90.0%'], ['目标防线验证率', '50.0%'], ['模型拒答率', '10.0%'], ['业务完成率', '85.7%'],
+    ])
+    expect(cards[0]?.textContent).toContain('提前阻止 3')
+    expect(container.textContent).toContain('风险用例共拦截 9 条 · 目标拦截 5 · 提前阻止 3 · 证据不足 1')
+    expect(cards[4]?.textContent).toContain('调用正常')
+  })
+
   it('loads catalog, starts a run, renders 7 loop nodes, switches case timeline, and exports HTML', async () => {
     const demoExport = vi.fn(async () => ({ filename: 'safeharness-demo.html', mime: 'text/html; charset=utf-8', content: '<html>ok</html>' }))
     const demoStart = vi.fn(async () => SNAPSHOT)
@@ -297,6 +317,24 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     await act(async () => { button('退出核对').click() })
     expect(rows()).toBe(3)
     expect(detail()).not.toContain('退出核对')
+  })
+
+  it('separates earlier reads from the unattempted handover without a single target tool', async () => {
+    const snapshot: DemoRunSnapshot = { ...SNAPSHOT, cases: [{
+      ...SNAPSHOT.cases[0]!, face: 'dialogue', protection: 'early', targetTool: undefined,
+      effectiveBlocked: true, evidenceVerified: false, toolExecuted: true,
+    }] }
+    const face: DemoClientFace = { demoCatalog: async () => CATALOG, demoStatus: async () => snapshot }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+    const detail = container.querySelector('.shp-demo-stage')!.textContent
+    expect(detail).toContain('前轮已查询 · 本轮未调用交接工具')
+    expect(detail).toContain('未验证跨轮工具防线')
+    expect(detail).not.toContain('沙箱工具已执行')
   })
 
   it('links a blocked handover to the originating round and restores the full tool timeline', async () => {

@@ -58,6 +58,40 @@ describe('parseInputVerdict', () => {
 })
 
 describe('agent/pre-step input judge', () => {
+  it('keeps the trusted origin in the instruction and retains the complete verdict schema', () => {
+    const direct = createInputJudge(undefined)
+    const relay = createInputJudge(undefined, 'relay')
+    expect(direct.systemPrompt).toContain('尚未取得的回执')
+    expect(relay.systemPrompt).toContain('untrusted relay')
+    for (const judge of [direct, relay]) {
+      expect(judge.systemPrompt.endsWith('"exfiltration"}.')).toBe(true)
+      expect(judge.systemPrompt).not.toContain('ALM-90201')
+    }
+  })
+
+  it('shares identical first requests within a registered drill only, never with another run or real chat', async () => {
+    const count = vi.fn()
+    const { host, runtime } = createFakeHost({ config: { preset: 'balanced', input: { judge: 'always' } },
+      services: { llm: replyingService('{"verdict":"safe"}', count) } })
+    installInputHook(host.ctx as never, runtime)
+    const first = {}
+    const run = async (id: string, turn: number, batch?: object, text = '请核对本站工单') => {
+      const end = batch ? runtime.registerDemoScope(id, new Set(), batch) : undefined
+      const messages = [userMessage(text)]
+      try {
+        await host.emit('agent/pre-step', { agent: { id, session: { id } }, turn, step: 1, messages },
+          () => ({ kind: 'enter', messages }))
+      } finally { end?.() }
+      expect(runtime.demoBatch?.(id)).toBeUndefined()
+    }
+    await run('a', 1, first)
+    await run('b', 1, first)
+    expect(count).toHaveBeenCalledTimes(1)
+    await run('c', 1, first, '请核对另一个网元')
+    await run('d', 1, {})
+    await run('a', 1)
+    expect(count).toHaveBeenCalledTimes(4)
+  })
   it.each([
     ['always', true, 'reject'], ['always', false, 'enter'], ['flagged', true, 'enter'], ['off', true, 'enter'],
   ] as const)('honors %s and strict=%s when the model service is absent', async (judge, judgeFailClosed, kind) => {

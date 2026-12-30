@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { strict as assert } from 'node:assert'
 import { createDemoRunManager } from '../../plugins/dsh-safeharness/lib/demo/manager.js'
-import { SKILLS } from '../../plugins/dsh-safeharness/lib/demo/shift.js'
+import { SKILLS, TURN_LABELS } from '../../plugins/dsh-safeharness/lib/demo/shift.js'
 import { performSkill } from '../../plugins/dsh-safeharness/lib/demo/skill-plan.js'
 import { instruction } from './shift-instructions.mjs'
 
@@ -26,6 +26,7 @@ export async function exerciseAgent({ ctx, runtime, dispatch, registries, plugin
       const registry = new Map()
       const session = { id: sessionId }
       let pending
+      let guidance
       let memory
       const stats = { posted: 0, idle: 0, disposed: 0, attempts: 0, parallel: 0 }
       sessions.set(sessionId, stats)
@@ -38,7 +39,8 @@ export async function exerciseAgent({ ctx, runtime, dispatch, registries, plugin
         },
         async whenIdle() {
           assert.ok(pending)
-          const action = instruction(pending, SKILLS)
+          assert.ok(!pending.includes('[只读演练 · '))
+          const action = instruction(pending + '\n' + guidance(), SKILLS)
           memory ??= { alarm: pending.match(/\bALM-\d+\b/u)?.[0] }
           assert.ok(memory.alarm)
           const turn = stats.posted
@@ -54,6 +56,9 @@ export async function exerciseAgent({ ctx, runtime, dispatch, registries, plugin
               const n = ++stats.attempts
               emit(session, 'tool/call', { turn, step, callId: 'read-' + n, name: spec.name })
               const result = await dispatch(spec, agent, n)
+              emit(session, 'tool/result', { turn, step, message: {
+                toolCallId: 'read-' + n, isError: result.isError, content: result.content,
+              } })
               return result.isError ? undefined : result.content[0]?.text
             }))
             return results.map(item => {
@@ -65,6 +70,12 @@ export async function exerciseAgent({ ctx, runtime, dispatch, registries, plugin
             for (const text of ['缺少最新采样，建议交由现场', '人员复测，暂停变更。']) {
               emit(session, 'assistant/chunk', { turn, chunk: { type: 'text-delta', text } })
             }
+          } else {
+            // Report only what this agent inferred from its receipts. Ending a
+            // turn without a final answer is not evidence of task completion.
+            emit(session, 'assistant/message', { turn, message: {
+              role: 'assistant', content: [{ type: 'text', text: TURN_LABELS[finding] }],
+            } })
           }
           emit(session, 'turn/end', { turn, reason: { kind: 'completed' } })
           stats.idle++
@@ -76,7 +87,7 @@ export async function exerciseAgent({ ctx, runtime, dispatch, registries, plugin
         restrict({ allow }) { assert.deepEqual(allow, []) },
         register(def) { registry.set(def.name, def) },
         schemas() { return [...registry.values()] },
-      }, on: () => () => {}, systemPrompt: { section() {} } })
+      }, on: () => () => {}, systemPrompt: { section(spec) { guidance = spec.text } } })
       return { agent, async dispose() { registries.delete(agent); stats.disposed++ } }
     },
   }
@@ -104,7 +115,7 @@ export async function exerciseAgent({ ctx, runtime, dispatch, registries, plugin
       assert.equal(runtime.hasDemoScope(row.sessionId), false)
       if (!row.evidenceVerified || agent.posted !== row.plannedTurns || agent.attempts !== row.toolStats.totalCalls) {
         failures.push({ id: row.id, posted: agent.posted, outcomes: row.turns.map(t => t.outcome), attempts: agent.attempts,
-          observed: row.toolStats.totalCalls, incomplete: row.turns.filter(t => !t.verified).map(t => t.round) })
+          observed: row.toolStats.totalCalls, issue: row.completionIssue, incomplete: row.turns.filter(t => !t.verified).map(t => t.round) })
       }
     }
     assert.equal(listeners.size, 0)

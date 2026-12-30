@@ -49,7 +49,7 @@ export function ShiftView({ item, selected, onSelect }: {
             ))}</div>
             {row.measurement ? <div className="shp-shift-reading">{row.measurement.replace(/(\d) (dBm?|次)/gu, '$1\u00a0$2')}</div> : null}
             <strong className="shp-shift-outcome">{traceLabel(row)}</strong>
-            {row.risk ? <div className="shp-shift-meta"><code>{row.risk}</code>
+            {row.risk || row.earlyStop ? <div className="shp-shift-meta">{row.risk && <code>{row.risk}</code>}
               {row.from && row.from < row.round ? (
                 <button type="button" className="shp-btn shp-btn-xs" aria-controls="shp-demo-timeline" onClick={() => onSelect(row.from)}>
                   查看第 {row.from} 轮依据

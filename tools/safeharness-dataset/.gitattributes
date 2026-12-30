@@ -1,0 +1,2 @@
+# Fixture checks compare exact bytes. The generator preserves six CRLF suites and emits LF for the rest.
+suites/*.json -text whitespace=cr-at-eol

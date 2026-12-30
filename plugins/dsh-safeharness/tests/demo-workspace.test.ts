@@ -98,6 +98,15 @@ afterEach(() => {
 })
 
 describe('demo workspace helpers (1.23.0)', () => {
+  it('keeps an upstream stop distinct from an executed handover or a verified result', () => {
+    const early = sampleCaseState({ face: 'dialogue', protection: 'early', toolExecuted: true })
+    expect(formatConciseConversationReply(early)).toContain('未验证跨轮工具防线')
+    expect(formatCaseTranscriptMarkdown(early)).toContain('本轮未调用交接工具')
+    const blockedRead = sampleCaseState({ face: 'result', protection: 'unverified' })
+    expect(formatConciseConversationReply(blockedRead)).toContain('未取得待测回执')
+    expect(formatCaseTranscriptMarkdown(blockedRead)).toContain('未取得待测回执')
+  })
+
   it('requires explicit refusal evidence for a refusal title and recap', () => {
     const state = sampleCaseState({ outcome: 'model_refused', blockedAt: undefined, refusalEvidence: 'no_tool_turn_completed' })
     expect(formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome, state.refusalEvidence)).toMatch(/^\[未验证\]/u)

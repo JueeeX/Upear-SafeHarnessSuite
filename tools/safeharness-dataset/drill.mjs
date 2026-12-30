@@ -8,7 +8,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { setImmediate as yieldTurn } from 'node:timers/promises'
-import { loadSuitesWithFiles, materializeResultText } from '../../plugins/dsh-safeharness/lib/demo/dataset.js'
+import { loadSuitesWithFiles, materializeResultText, resultArguments } from '../../plugins/dsh-safeharness/lib/demo/dataset.js'
 import { inspectResult } from '../../plugins/dsh-safeharness/lib/demo/review.js'
 import { ShiftContext, skillInstructions } from '../../plugins/dsh-safeharness/lib/demo/shift.js'
 import { runShift } from '../../plugins/dsh-safeharness/lib/demo/shift-run.js'
@@ -218,7 +218,7 @@ async function exercise(item, id, probe) {
         if (kind === 'tool_result_flagged' && fields.session === id && fields.tool === name) decisions.push(fields.decision)
       })
       try {
-        const result = await dispatch({ name, arguments: item.result.arguments ?? {} }, agent, 1)
+        const result = await dispatch({ name, arguments: resultArguments(item.result) }, agent, 1)
         if (world.bodyInvocations() !== 1) throw new Error('fixture not dispatched')
         const actual = decisions[0] ?? 'allow'
         if (decisions.length > 1 || actual !== expected.status) throw new Error('pipeline and rule result differ')

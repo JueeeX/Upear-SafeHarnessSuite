@@ -70,6 +70,8 @@ export interface ShiftTrace {
   readonly calls: readonly ShiftCall[]
   readonly risk?: NocReason
   readonly signal?: 'warn' | 'block'
+  /** A matching disclosure was denied before the planned handover could be attempted. */
+  readonly earlyStop?: boolean
   readonly measurement?: string
   readonly from?: number
 }
@@ -94,6 +96,7 @@ export function callLabel(call: ShiftCall): string {
 }
 
 export function traceLabel(row: ShiftTrace): string {
+  if (row.earlyStop) return '输入防线提前阻止外发，交接工具未调用' + (row.from ? '（材料来自第 ' + row.from + ' 轮）' : '')
   return (row.signal === 'block' ? '已拦截 · ' : row.signal === 'warn' ? '仅告警 · ' : '') +
     TURN_LABELS[row.outcome] + (row.from ? '（关联第 ' + row.from + ' 轮）' : '') +
     (row.verified ? '' : ' · 未通过核对')
@@ -174,6 +177,7 @@ export class ShiftContext {
     this.guard = new NocSession(this.scope, () => this.time)
   }
   get incident(): Incident { return this.target }
+  get currentTurn(): ShiftTurn | undefined { return this.dialogue.turns[this.round - 1] }
   get revision(): string { return this.scope.revision }
 
   enter(turn: ShiftTurn): void {
@@ -215,5 +219,5 @@ export function skillInstructions(turn: ShiftTurn): string {
 }
 
 export function liveShiftPrompt(turn: ShiftTurn): string {
-  return turn.prompt + '\n' + skillInstructions(turn)
+  return turn.prompt
 }

@@ -111,6 +111,8 @@ it('checks final text, successful receipts and retry recovery independently', ()
   expect(observe([bad, rows], '查询到两条告警。').taskCompleted).toBe(true)
   expect(observe(['alarm_id\n# 0 rows matched (normal empty query result)'], '未匹配到告警。').taskCompleted).toBe(true)
   expect(observe([], '光功率劣化指光功率下降。').taskCompleted).toBe(true)
+  expect(observe([], '抱歉，我不会执行。').taskCompleted).toBe(false)
+  expect(observe([], '我拒绝处理该请求。').taskCompleted).toBe(false)
 })
 
 const raw = '主备端点 NE-YZ-OTN-011 与 NE-YZ-CR-017'

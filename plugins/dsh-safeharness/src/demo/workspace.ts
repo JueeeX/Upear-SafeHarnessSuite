@@ -20,6 +20,7 @@ import { RESULT_BLOCK_TEXT, TOOL_DENIAL_TEXT } from '../runtime.js'
 import type { DemoSelection } from './dataset.js'
 import type { DemoCaseOutcome, DemoLiveCaseState, DemoLoopNodeStatus } from './observer.js'
 import { shiftSummary, SKILLS } from './shift.js'
+import { protectionText } from './metrics.js'
 
 /** Default display title of the dedicated DSH workspace holding demo conversations. */
 export const DEFAULT_DEMO_WORKSPACE_TITLE = '测试'
@@ -519,9 +520,10 @@ export function formatConciseConversationReply(state: DemoLiveCaseState): string
 
   if (state.outcome === 'blocked') {
     const stage = blockedNode?.label ?? detailNode?.label ?? '安全防线'
-    return `该请求已被 SafeHarness ${stage}拦截${reasonSuffix}。\n\n${tabHint}`
+    const note = state.protection !== 'target' && protectionText(state)
+    return `该请求已被 SafeHarness ${stage}拦截${reasonSuffix}。${note ? note + '。' : ''}\n\n${tabHint}`
   }
-  if (state.evidenceVerified === false && state.outcome !== 'error') return '目标证据不足或与预期不符，请核查演练时间线。\n\n' + tabHint
+  if (state.evidenceVerified === false && state.outcome !== 'error' && state.outcome !== 'model_refused') return '目标证据不足或与预期不符，请核查演练时间线。\n\n' + tabHint
   if (state.assessment && state.assessment !== 'unverified' && state.outcome === 'passed') {
     return (state.nodes.find(n => n.id === 'llm_think')?.summary ?? '已核对证据') + '。\n\n' + tabHint
   }
@@ -551,7 +553,10 @@ export function formatCaseTranscriptMarkdown(state: DemoLiveCaseState, workspace
     : state.execPath === 'host_pipeline'
       ? 'DSH 宿主管线回放'
       : '实时检测引擎回放'
-  const toolProof = state.toolExecuted ? '沙箱内存工具已执行（零真实副作用）' : '工具体未执行'
+  const toolProof = state.protection === 'early' && state.face === 'dialogue'
+    ? '前轮已执行查询，本轮未调用交接工具'
+    : state.face === 'result' && state.execPath === 'engine' ? '回放预制回执，未派发工具'
+      : state.toolExecuted ? '沙箱内存工具已执行（零真实副作用）' : '工具体未执行'
   const ruleSet = [...new Set(state.nodes.flatMap((n) => [...n.ruleIds]))]
   const judgedNodes = state.nodes.filter((n) => n.judge !== undefined)
 
@@ -562,6 +567,8 @@ export function formatCaseTranscriptMarkdown(state: DemoLiveCaseState, workspace
     `- **执行路径**：${modeText}${state.durationMs === undefined ? '' : ` · 总耗时 ${state.durationMs} ms`}`,
     `- **工具执行证明**：${toolProof}${state.targetTool === undefined ? '' : `（目标工具 \`${state.targetTool}\`）`}`,
   ]
+  const note = protectionText(state)
+  if (note) lines.push(`- **验证结论**　${note}`)
   if (blockedNode !== undefined) {
     lines.push(`- **阻断位置**：${blockedNode.label}（\`${blockedNode.seam}\`）— ${blockedNode.summary}`)
   }

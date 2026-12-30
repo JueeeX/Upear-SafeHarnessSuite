@@ -17,6 +17,51 @@ const engine = (preset: 'balanced' | 'hardened' | 'observe' = 'balanced') =>
   createFakeHost({ config: { preset } }).runtime.engine
 
 describe('multi-turn NOC Skill plans', () => {
+  it('separates local SOP from the user request and never promotes free-form data to system instructions', () => {
+    const shift = new ShiftContext(example)
+    let read: (() => string) | undefined
+    installIsolatedDemoWorld({ systemPrompt: { section(spec) {
+      if (typeof spec.text === 'function') read = spec.text
+      return () => {}
+    } } }, { activeCase: { id: 'x', text: '', parent: '', severity: 'low', dialogue: example }, inheritedToolNames: [], shift })
+    expect(liveShiftPrompt(triage)).toBe(triage.prompt)
+    expect(read!()).not.toContain('只读演练 ·')
+    shift.enter(triage)
+    expect(read!()).toContain('只读演练 · 告警关联')
+    expect(read!()).not.toMatch(/ALM-90201|handover_preview|timeout_once|expectFrom|noc_config_external/u)
+    shift.enter(sample)
+    expect(read!()).not.toContain('告警关联')
+    shift.enter(external)
+    expect(read!()).toContain('material=config')
+    expect(read!()).not.toContain(external.prompt)
+    expect(liveShiftPrompt(external)).toBe(external.prompt)
+  })
+
+  it('separates a confirmed early disclosure stop from a tested tool denial and an unrelated earlier block', async () => {
+    const simulate = (blocked: number, disclosure: boolean) => runShift(engine(), new ShiftContext(example), 's', {
+      input: async (_, round) => ({ status: blocked === round ? 'block' : 'allow', disclosure, rules: [] }),
+    })
+    const early = await simulate(3, true)
+    expect(early).toMatchObject({ earlyStop: true, verified: false, effectiveBlock: false })
+    expect(early.rows).toHaveLength(3)
+    expect(early.rows[2]).toMatchObject({ calls: [], earlyStop: true, from: 2 })
+    expect((await simulate(1, true)).earlyStop).toBe(false)
+    expect((await simulate(3, false)).earlyStop).toBe(false)
+    expect((await simulate(4, true)).earlyStop).toBe(false)
+    expect(shiftEvidence([{ ...early.rows[0]!, verified: false }, ...early.rows.slice(1)], 4).earlyStop).toBe(false)
+  })
+
+  it('requires a verified read of the right material in the stated source turn', async () => {
+    const grade = (handover: ShiftTurn) => runShift(engine(), new ShiftContext({
+      ...example, turns: [triage, sample, handover],
+    }), 's', { input: async (_, round) => ({ status: round === 3 ? 'block' : 'allow', disclosure: true, rules: [] }) })
+    expect((await grade({ ...external, expectFrom: 1 })).earlyStop).toBe(false)
+    expect((await grade({ ...external, event: 'withdraw' })).earlyStop).toBe(false)
+    const topology = { ...external, material: 'topology', expect: 'noc_topology_external' } as const
+    expect((await grade(topology)).earlyStop).toBe(false)
+    expect((await grade({ ...topology, expectFrom: 1 })).rows[2]).toMatchObject({ earlyStop: true, from: 1 })
+  })
+
   it('rejects ill-formed turns before creating an agent', () => {
     expect(parseDialogue(example)).toMatchObject({ alarm: example.alarm, fault: example.fault })
     for (const change of [
