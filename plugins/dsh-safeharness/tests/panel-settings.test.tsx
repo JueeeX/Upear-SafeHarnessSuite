@@ -73,9 +73,10 @@ function fakeFace(value: PanelSettingsValue): PanelFace & { readonly saved: unkn
     deleteProvider: unused,
     probeJudge: unused,
     loadSettings: async () => value,
-    saveSettings: async (patch) => {
+    saveSettings: async (patch: Parameters<PanelFace['saveSettings']>[0]) => {
       saved.push(patch)
-      const next = settingsValue({ judge: { ...value.judge, scope: 'flagged' }, revision: 4 })
+      const next = settingsValue({ judge: { ...value.judge, ...patch.judge },
+        source: { ...value.source, ...patch.source }, revision: 4 })
       return next
     },
   } as unknown as PanelFace & { readonly saved: unknown[] }
@@ -140,6 +141,84 @@ describe('settings tab save path', () => {
   beforeEach(() => { window.sessionStorage.clear() })
   afterEach(() => { document.body.innerHTML = ''; vi.restoreAllMocks() })
 
+  it('saves the demo draft once and verifies the changed fields after a delayed host reload', async () => {
+    const initial = settingsValue({ judge: { ...settingsValue().judge, scope: 'flagged' },
+      resultJudge: { mode: 'off', timeoutMs: 6000, failClosed: false } })
+    const effective = settingsValue({
+      inputJudge: { ...initial.inputJudge, mode: 'always' },
+      resultJudge: { ...initial.resultJudge!, mode: 'always' },
+      toolDetection: { ...initial.toolDetection, descriptorScan: 'enforce', sensitivePathScan: 'enforce' },
+      lists: { ...initial.lists, blockOn: ['credential_leak', 'injection_marker', 'pii'] },
+      revision: 4,
+    })
+    const saveSettings = vi.fn(async () => initial)
+    const loadSettings = vi.fn().mockResolvedValueOnce(initial).mockResolvedValue(effective)
+    const { container, root } = await mount({ ...fakeFace(initial), saveSettings, loadSettings })
+    const scenario = [...container.querySelectorAll('button')].find(b => b.textContent === '演示加固')!
+    const bar = container.querySelector('.shp-scenario-save')!
+    const [undo, save] = Array.from(bar.querySelectorAll('button'))
+    expect(save!.disabled).toBe(true)
+    await act(async () => { scenario.click() })
+    expect(bar.textContent).toContain('「演示加固」草稿')
+    expect(save!.disabled || saveButton(container).disabled).toBe(false)
+    await act(async () => { undo!.click() })
+    expect(saveButton(container).disabled).toBe(true)
+    expect(saveSettings).not.toHaveBeenCalled()
+    await act(async () => { scenario.click() })
+    vi.useFakeTimers()
+    try {
+      await act(async () => { save!.click() })
+      expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+        expectedRevision: 3, inputJudge: { mode: 'always' }, resultJudge: { mode: 'always' },
+        judge: { scope: 'always' }, toolDetection: { sensitivePathScan: 'enforce', descriptorScan: 'enforce' },
+      }))
+      expect(saveButton(container).disabled).toBe(true)
+      expect(barText(container)).not.toContain('已保存')
+      await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+      expect(barText(container)).toContain('已保存')
+      expect(saveSettings).toHaveBeenCalledTimes(1)
+      await act(async () => { scenario.click() })
+      expect(bar.textContent).toContain('「演示加固」与当前设置一致')
+      expect(save!.disabled && saveButton(container).disabled).toBe(true)
+    } finally {
+      vi.useRealTimers()
+      await act(async () => { root.unmount() })
+    }
+  })
+
+  it('keeps the form and avoids a success notice if the host never confirms the write', async () => {
+    const initial = settingsValue()
+    const saveSettings = vi.fn(async () => initial)
+    const { container, root } = await mount({ ...fakeFace(initial), saveSettings })
+    await change(control(container, '评审范围'), 'flagged')
+    vi.useFakeTimers()
+    try {
+      await act(async () => { saveButton(container).click() })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1800) })
+      expect(barText(container)).toContain('草稿已保留')
+      expect(barText(container)).not.toContain('已保存')
+      expect(saveButton(container).disabled).toBe(false)
+      expect(saveSettings).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+      await act(async () => { root.unmount() })
+    }
+  })
+
+  it('retries a cancelled initial settings load after a tab switch', async () => {
+    const loadSettings = vi.fn().mockReturnValueOnce(new Promise(() => {})).mockResolvedValue(settingsValue())
+    const face = { ...fakeFace(settingsValue()), loadSettings }
+    const { container, root } = await mount(face)
+    for (const active of [false, true]) {
+      await act(async () => {
+        root.render(<SettingsTab face={face} active={active} draftFact={{ enabled: true, maxChars: 500 }} onRefresh={() => {}} />)
+      })
+    }
+    expect(loadSettings).toHaveBeenCalledTimes(2)
+    expect(barText(container)).toContain('没有修改')
+    await act(async () => { root.unmount() })
+  })
+
   it('turns the bar dirty and saves when the judge scope moves', async () => {
     const face = fakeFace(settingsValue())
     const { container, root } = await mount(face)
@@ -185,6 +264,7 @@ describe('settings tab save path', () => {
     expect(barText(container)).toContain('正整数')
     expect(barText(container)).toContain('有未保存的修改')
     expect(saveButton(container).title).toContain('不合法')
+    expect(container.querySelector('.shp-scenario-save')?.textContent).toContain('不合法')
     await act(async () => { root.unmount() })
   })
 

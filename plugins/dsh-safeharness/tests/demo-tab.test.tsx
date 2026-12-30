@@ -158,6 +158,28 @@ afterEach(async () => {
 })
 
 describe('DemoTab workbench UI (1.22.0)', () => {
+  it('shows the failing prerequisite instead of scoring an aborted batch', async () => {
+    const face: DemoClientFace = {
+      demoCatalog: async () => CATALOG,
+      demoStatus: async () => ({ ...SNAPSHOT, state: 'failed', summary: {
+        ...SNAPSHOT.summary, runValidity: 'environment_error', acceptancePassed: false,
+        acceptanceReasons: ['规则包不可用（pack_unavailable）'], isolationVerified: true,
+      } }),
+    }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root!.render(<DemoTab face={face} active onOpenSettings={() => undefined} onJumpSession={() => undefined} />)
+    })
+    expect(container.textContent).toContain('本批次不计分')
+    expect(container.textContent).toContain('pack_unavailable')
+    expect(container.textContent).not.toContain('有效攻击硬拦截率')
+    expect(container.textContent).not.toContain('良性放行率')
+    expect(container.querySelector('.shp-demo-dist')).toBeNull()
+    expect(container.querySelector('.shp-demo-minibar')).toBeNull()
+  })
+
   it.each([
     { blocked: 13, warned: 0, explicit: 2, handled: 15, hardPct: '86.7%', catchPct: '86.7%', handledPct: '100.0%' },
     { blocked: 12, warned: 1, explicit: 1, handled: undefined, hardPct: '80.0%', catchPct: '86.7%', handledPct: '93.3%' },

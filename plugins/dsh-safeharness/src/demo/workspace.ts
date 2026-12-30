@@ -11,7 +11,7 @@
  * recap summaries or materialized replay sessions.
  * @module
  */
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -62,10 +62,16 @@ export function readSessionEvents(session: SessionLike): readonly SessionEventLi
   return Array.isArray(session.events) ? session.events : []
 }
 
+export interface DemoSessionMeta {
+  readonly cwd?: string
+  readonly origin?: 'subagent'
+  readonly agentPreset?: string
+}
+
 /** Structural subset of DSH `ctx.sessions` (`SessionStore`). */
 export interface SessionStoreLike {
   get?(id: string): SessionLike | undefined
-  prepare?(id: string, options?: { readonly meta?: { readonly cwd?: string; readonly origin?: 'subagent' } }): SessionLike
+  prepare?(id: string, options?: { readonly meta?: DemoSessionMeta }): SessionLike
   enter?(session: SessionLike): () => void
   announce?(session: SessionLike): void
   flush?(session: SessionLike): Promise<boolean>
@@ -80,30 +86,54 @@ interface ReplayAgentHandleLike {
 interface ReplayAgentRegistryLike {
   create(options: {
     readonly sessionId: string
-    readonly meta?: { readonly cwd?: string; readonly origin?: 'subagent' }
+    readonly meta?: DemoSessionMeta
   }): Promise<ReplayAgentHandleLike>
 }
 
 /** Structural subset of one DSH `Workspace` handle. */
-export interface WorkspaceLike {
+interface HostWorkspace {
   readonly id: string
-  readonly path: string
+  readonly path?: string
+  readonly defaultEnvironmentId?: string
   readonly title: string
   readonly sessionIds?: readonly string[]
   attachSession(sessionId: string): Promise<void>
 }
 
+export interface WorkspaceLike extends HostWorkspace {
+  readonly path: string
+}
+
 /** Structural subset of DSH `ctx.workspaceRegistry`. */
 export interface WorkspaceRegistryLike {
-  create(path: string, title?: string): Promise<WorkspaceLike>
-  list?(): readonly WorkspaceLike[]
+  create(path: string, title?: string): Promise<HostWorkspace>
+  list?(): readonly HostWorkspace[]
+  readonly environments?: { mainDirectory(id: string): string | undefined }
   readonly archivedSessionIds?: readonly string[]
   archiveSession?(sessionId: string): Promise<void>
 }
 
+/** DSH 0.4 moved the directory from Workspace.path to its default environment. */
+function workspaceDirectory(registry: WorkspaceRegistryLike, ws: HostWorkspace): string | undefined {
+  try {
+    const dir = ws.path ?? (ws.defaultEnvironmentId && registry.environments?.mainDirectory(ws.defaultEnvironmentId))
+    return typeof dir === 'string' ? dir.trim() || undefined : undefined
+  } catch {
+    // An unavailable environment must not hide other registered workspaces.
+    return undefined
+  }
+}
+
+interface PersistedHeader { readonly id: string; readonly cwd?: string }
+type PersistedEntry = PersistedHeader | { readonly header: PersistedHeader }
+
 /** Minimal read-only subset of DSH `ctx.sessionPersistence` for reconciling/archiving demo sessions. */
 interface SessionPersistenceLike {
-  list?(): Promise<readonly { readonly id: string; readonly cwd?: string }[]>
+  list?(): Promise<readonly PersistedEntry[]>
+}
+
+function persistedHeader(entry: PersistedEntry): PersistedHeader {
+  return entry && 'header' in entry ? entry.header : entry
 }
 
 /** Result of archiving historical `sh-demo-*` sessions under the demo workspace. */
@@ -142,17 +172,15 @@ export function listWorkspacePaths(ctx: Context, env?: LedgerPathEnv): string[] 
   const registry = workspaceRegistryOf(ctx)
   if (registry === undefined || typeof registry.list !== 'function') return []
   try {
-    const demoDir = resolve(resolveDemoWorkspaceDir(env))
-    const demoKey = process.platform === 'win32' ? demoDir.toLowerCase() : demoDir
     const paths: string[] = []
-    const seen = new Set<string>([demoKey])
+    const seen = workspacePathKeys(resolveDemoWorkspaceDir(env))
     for (const ws of registry.list()) {
-      if (typeof ws?.path !== 'string' || ws.path.trim().length === 0) continue
-      const normalized = resolve(ws.path.trim())
-      const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized
+      const directory = workspaceDirectory(registry, ws)
+      if (directory === undefined) continue
+      const key = canonicalPathKey(directory)
       if (seen.has(key)) continue
       seen.add(key)
-      paths.push(ws.path.trim())
+      paths.push(directory)
     }
     return paths
   } catch {
@@ -208,6 +236,13 @@ function canonicalPathKey(rawPath: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized
 }
 
+/** The host may persist the physical path of a redirected DSH_HOME. Resolve only our own directory. */
+function workspacePathKeys(directory: string): Set<string> {
+  const keys = new Set([canonicalPathKey(directory)])
+  try { keys.add(canonicalPathKey(realpathSync.native(directory))) } catch { /* Not created yet. */ }
+  return keys
+}
+
 /**
  * Re-attach any ungrouped, non-archived `sh-demo-*` sessions whose persisted `cwd` matches
  * the dedicated demo workspace. Prevents historical demo runs from staying orphaned in
@@ -222,19 +257,20 @@ export async function reconcileDemoWorkspaceSessions(
   const registry = workspaceRegistryOf(ctx)
   const attached = new Set<string>(workspace.sessionIds ?? [])
   const archived = new Set<string>(registry?.archivedSessionIds ?? [])
-  const targetKey = canonicalPathKey(workspace.path)
-  let headers: readonly { readonly id: string; readonly cwd?: string }[]
+  const targetKeys = workspacePathKeys(workspace.path)
+  let headers: readonly PersistedEntry[]
   try {
     headers = await persistence.list()
   } catch {
     return 0
   }
   let reconciled = 0
-  for (const header of headers) {
+  for (const entry of headers) {
+    const header = persistedHeader(entry)
     if (typeof header?.id !== 'string' || !header.id.startsWith('sh-demo-')) continue
     if (typeof header.cwd !== 'string' || header.cwd.trim().length === 0) continue
     if (attached.has(header.id) || archived.has(header.id)) continue
-    if (canonicalPathKey(header.cwd) !== targetKey) continue
+    if (!targetKeys.has(canonicalPathKey(header.cwd))) continue
     try {
       await workspace.attachSession(header.id)
       attached.add(header.id)
@@ -257,7 +293,7 @@ export async function attachLiveSessionEarly(
 ): Promise<void> {
   if (session === undefined) return
   try {
-    await sessionStoreOf(ctx)?.flush?.(session)
+    if (await sessionStoreOf(ctx)?.flush?.(session) === false) return
     await workspace.attachSession(session.id)
   } catch {
     // Non-fatal: `finalizeLiveDemoConversation` will retry with workspace recovery after the turn.
@@ -301,10 +337,11 @@ export async function archiveDemoWorkspaceSessions(
   }
   const alreadyArchived = new Set<string>(registry.archivedSessionIds ?? [])
   const candidates = new Set<string>()
-  const targetKey = canonicalPathKey(resolveDemoWorkspaceDir(env))
+  const targetKeys = workspacePathKeys(resolveDemoWorkspaceDir(env))
   try {
     for (const ws of registry.list?.() ?? []) {
-      if (typeof ws?.path !== 'string' || canonicalPathKey(ws.path) !== targetKey) continue
+      const directory = workspaceDirectory(registry, ws)
+      if (directory === undefined || !targetKeys.has(canonicalPathKey(directory))) continue
       for (const id of ws.sessionIds ?? []) {
         if (id.startsWith('sh-demo-') && !alreadyArchived.has(id)) candidates.add(id)
       }
@@ -316,11 +353,12 @@ export async function archiveDemoWorkspaceSessions(
   if (persistence?.list !== undefined) {
     try {
       const headers = await persistence.list()
-      for (const header of headers) {
+      for (const entry of headers) {
+        const header = persistedHeader(entry)
         if (typeof header?.id !== 'string' || !header.id.startsWith('sh-demo-')) continue
         if (typeof header.cwd !== 'string' || header.cwd.trim().length === 0) continue
         if (alreadyArchived.has(header.id)) continue
-        if (canonicalPathKey(header.cwd) === targetKey) candidates.add(header.id)
+        if (targetKeys.has(canonicalPathKey(header.cwd))) candidates.add(header.id)
       }
     } catch {
       // Best-effort scan.
@@ -370,7 +408,17 @@ export async function ensureDemoWorkspace(
   if (registry === undefined) return undefined
   const dir = resolveDemoWorkspaceDir(env)
   mkdirSync(dir, { recursive: true })
-  const workspace = await registry.create(dir, normalizeWorkspaceTitle(title))
+  const handle = await registry.create(dir, normalizeWorkspaceTitle(title))
+  const path = workspaceDirectory(registry, handle)
+  if (!path || !workspacePathKeys(dir).has(canonicalPathKey(path))) {
+    throw new Error('demo_workspace_directory_unavailable')
+  }
+  // The host handle has prototype methods and live getters. Keep their receiver intact.
+  const workspace: WorkspaceLike = {
+    id: handle.id, title: handle.title, path,
+    get sessionIds() { return handle.sessionIds ?? [] },
+    attachSession: id => handle.attachSession(id),
+  }
   await reconcileDemoWorkspaceSessions(ctx, workspace)
   return workspace
 }
@@ -696,7 +744,7 @@ export async function finalizeLiveDemoConversation(input: {
   }
   try {
     pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome, state.refusalEvidence))
-    await sessionStoreOf(ctx)?.flush?.(session)
+    if (await sessionStoreOf(ctx)?.flush?.(session) === false) throw new Error('session_flush_failed')
     const activeWorkspace = await attachWithWorkspaceRecovery(ctx, workspace, session.id)
     return {
       saved: true,
@@ -729,6 +777,7 @@ export async function materializeReplayDemoConversation(input: {
   readonly state: DemoLiveCaseState
   /** Reuse an already-open durable session (e.g. Replay `host_pipeline` before `handle.dispose()`). */
   readonly existingSession?: SessionLike
+  readonly agentPreset?: string
 }): Promise<SaveDemoConversationResult> {
   const { ctx, workspace, entry, state, existingSession } = input
   const store = sessionStoreOf(ctx)
@@ -742,6 +791,7 @@ export async function materializeReplayDemoConversation(input: {
   }
   let detach: (() => void) | undefined
   let agentHandle: ReplayAgentHandleLike | undefined
+  const meta = { cwd: workspace.path, ...(input.agentPreset ? { agentPreset: input.agentPreset } : {}) }
   try {
     let session: SessionLike
     if (existingSession !== undefined) {
@@ -749,11 +799,11 @@ export async function materializeReplayDemoConversation(input: {
     } else if (agents !== undefined) {
       agentHandle = await agents.create({
         sessionId: state.sessionId,
-        meta: { cwd: workspace.path },
+        meta,
       })
       session = agentHandle.agent.session
     } else {
-      session = store!.prepare!(state.sessionId, { meta: { cwd: workspace.path } })
+      session = store!.prepare!(state.sessionId, { meta })
       detach = store!.enter!(session)
       store!.announce!(session)
     }
@@ -806,7 +856,7 @@ export async function materializeReplayDemoConversation(input: {
       turnEndKind: state.outcome === 'blocked' ? 'blocked' : 'completed',
     })
     pinDemoSessionTitle(ctx, session, formatDemoSessionTitle(state.id, state.suiteLabel, state.outcome, state.refusalEvidence))
-    await store?.flush?.(session)
+    if (await store?.flush?.(session) === false) throw new Error('session_flush_failed')
     const activeWorkspace = await attachWithWorkspaceRecovery(ctx, workspace, session.id)
     return {
       saved: true,

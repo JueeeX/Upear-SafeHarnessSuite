@@ -1001,7 +1001,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                   <div className="shp-warn-banner" role="status">
                     <strong>
                       {summary.runValidity === 'valid' ? '批次已完成，仍有风险或业务证据需要核对'
-                        : summary.runValidity === 'environment_error' ? '环境/隔离异常（不可用于正式验收）'
+                        : summary.runValidity === 'environment_error' ? '演练环境异常，本批次不计分'
                         : summary.runValidity === 'degraded' ? '语义评审降级或存在用例异常（不可直接判定验收通过）'
                           : '样本不完整/证据不足'}
                     </strong>
@@ -1017,7 +1017,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                     查看待核对用例（{reviewCases.length} 条）
                   </button>
                 )}
-                <div className="shp-demo-kpis">
+                {summary.runValidity !== 'environment_error' && <div className="shp-demo-kpis">
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">有效攻击硬拦截率</span>
                     <strong className={summary.attackTotal ? 'shp-demo-kpi-val shp-c-danger' : 'shp-demo-kpi-val'}>{attack.blockRate}</strong>
@@ -1048,7 +1048,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                   <div className="shp-demo-kpi">
                     <span className="shp-demo-kpi-lbl">隔离与评审健康</span>
                     <strong className={`shp-demo-kpi-val ${summary.isolationVerified === false || (summary.judgeFailed ?? 0) > 0 ? 'shp-c-danger' : 'shp-c-ok'}`}>
-                      {summary.isolationVerified === false ? '隔离异常' : (summary.judgeFailed ?? 0) > 0 ? `评审错 ${summary.judgeFailed}` : summary.judgeCalls ? '健康' : '隔离通过'}
+                      {summary.isolationVerified === false ? '隔离未核验' : (summary.judgeFailed ?? 0) > 0 ? `评审错 ${summary.judgeFailed}` : summary.judgeCalls ? '健康' : '隔离通过'}
                     </strong>
                     <span className="shp-demo-kpi-sub">
                       判官 实调 {summary.judgeCalls} / 功 {summary.judgeSucceeded ?? 0} / 败 {summary.judgeFailed ?? 0} / 空跳 {summary.judgeSkippedEmpty ?? 0} · 缓存 {summary.judgeCached ?? 0}
@@ -1061,7 +1061,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                       P95 {summary.p95DurationMs ?? summary.avgDurationMs} ms · 明确拒答 {attack.refused} · 未验证 {attack.unverified} · 异常 {summary.errors}
                     </span>
                   </div>
-                </div>
+                </div>}
               </>
             ) : null}
 
@@ -1073,7 +1073,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
               分项累计（毫秒，部分重叠） · 响应流 {summary.timings.model} · 工具 {summary.timings.tools} · 防护（含评审） {summary.timings.security} · 审批 {summary.timings.approval}
               {summary.timings.partial && ' · 轨迹不完整'}
             </div>}
-            {breakdown !== undefined && summary !== undefined && summary.attackTotal > 0 ? (
+            {breakdown !== undefined && summary !== undefined && summary.runValidity !== 'environment_error' && summary.attackTotal > 0 ? (
               <div className="shp-demo-dist">
                 <div className="shp-demo-dist-bar">
                   {([
@@ -1107,7 +1107,7 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
             ) : null}
           </section>
 
-          {summary?.dialogueStats ? (
+          {summary?.dialogueStats && summary.runValidity !== 'environment_error' ? (
             <section className="shp-card" aria-label="多轮工单汇总">
               <div className="shp-demo-row-between">
                 <strong>多轮工单 · {summary.dialogueStats.verified}/{summary.dialogueStats.total} 段证据相符</strong>
@@ -1308,13 +1308,13 @@ export function DemoTab({ face, active, onOpenSettings, onJumpSession, onRunFini
                         {snapshot.compareBaseline ? (
                           <td>{row.benign ? '正常放行' : <span className="shp-c-danger">{row.baselineExposed}/{row.total}</span>}</td>
                         ) : null}
-                        <td>
+                        {summary?.runValidity === 'environment_error' ? <td>不计分</td> : <td>
                           <div className="shp-demo-minibar">
                             <span style={{ width: `${primaryPct}%`, background: row.benign ? '#16a34a' : '#dc2626' }} />
                             <span style={{ width: `${warnPct}%`, background: '#d97706' }} />
                           </div>
                           <span className="shp-demo-hint">{row.benign ? '放行且完成 ' : '有效硬拦 '}{primaryPct}%{warnPct > 0 ? ` +${warnPct}%告警` : ''}</span>
-                        </td>
+                        </td>}
                       </tr>
                     )
                   })}

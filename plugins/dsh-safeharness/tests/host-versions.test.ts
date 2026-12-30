@@ -94,13 +94,16 @@ async function runTool<T>(host: ReturnType<typeof createFakeHost>['host'], name:
 }
 
 describe('host version gate', () => {
-  it.each(['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4'])('recognizes the measured Desktop surface %s under hardened', async version => {
+  it.each(['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5'])('recognizes the measured Desktop surface %s under hardened', async version => {
     const { host } = createFakeHost({ config: { preset: 'hardened' } })
     const dir = tempDir()
     const surface = surfaceAt(version)
     if (version === '0.3.0-rc.2') {
       surface['@deepseek-ai/cordis'] = { version: '4.2.0', origin: 'app-bundle' }
       surface['@deepseek-ai/schemastery'] = { version: '3.20.0', origin: 'app-bundle' }
+    } else {
+      surface['@deepseek-ai/cordis'] = { version: '4.2.1', origin: 'app-bundle' }
+      surface['@deepseek-ai/schemastery'] = { version: '3.20.1', origin: 'app-bundle' }
     }
     __setHostSurfaceProbeForTests(() => surface)
     await apply(host.ctx as never, { preset: 'hardened', audit: { dir } })

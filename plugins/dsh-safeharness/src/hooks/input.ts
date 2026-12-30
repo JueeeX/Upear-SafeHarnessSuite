@@ -260,8 +260,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
     if (mode === 'off') return next()
 
     /**
-     * Evaluate one batch of indirect/injected messages (`skill-invocation`,
-     * `skill-catalog`, `subagent-report`, `subagent-settled`, `goal`, `plugin`).
+     * Evaluate the indirect user-role messages identified by extractInjectedMessages.
      *
      * Returns `{ rejected: true }` when an explicit skill invocation must fail-closed
      * reject the step, or a map of sanitized message replacements for relays/catalogs.
@@ -415,8 +414,7 @@ export function installInputHook(ctx: Context, runtime: Runtime): void {
           if (entry.kind === 'skill-invocation') {
             return { rejected: true, replacements }
           }
-          // Relays (`subagent-report`, `subagent-settled`, `goal`) and third-party
-          // plugin messages are quarantined in-place rather than killing the parent session.
+          // Quarantine the affected relay, continuation, or plugin message in-place.
           replacements.set(entry.message, replaceMessageText(entry.message, RELAY_BLOCK_TEXT))
         } else if (resolved.warn) {
           runtime.audit('input_denied', { ...recordFields, decision: 'warn' })

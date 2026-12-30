@@ -396,7 +396,8 @@ export class PackManager {
       }
     }
   }
-  replay() {
+  /** Resolve the host-selected preset and its policy together. Never take a preset from demo input. */
+  demoPolicy() {
     let preset = ''
     try {
       preset = this.host.agentPresets?.defaultId ?? ''
@@ -406,8 +407,12 @@ export class PackManager {
     check(!this.failure, this.failure)
     const hasWildcard = Object.hasOwn(this.state.bindings.agents, '*')
     check(preset || !Object.keys(this.state.bindings.agents).length || hasWildcard, '回放需要可识别的默认智能体')
-    if (!this.state.bindings.base && !this.state.bindings.agents[preset] && !hasWildcard) return this.root
-    return this.scoped(this.compile(preset, emptyOverride()))
+    const runtime = !this.state.bindings.base && !this.state.bindings.agents[preset] && !hasWildcard
+      ? this.root : this.scoped(this.compile(preset, emptyOverride()))
+    return { runtime, ...(preset ? { agentPreset: preset } : {}) }
+  }
+  replay() {
+    return this.demoPolicy().runtime
   }
   forDraft(id: string) {
     identifier(id)

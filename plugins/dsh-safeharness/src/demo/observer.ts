@@ -171,6 +171,8 @@ export interface DemoLiveCaseState {
   readonly startedAt?: string
   readonly durationMs?: number
   readonly error?: string
+  /** The host refused to run the exercise. Never treat this as evidence about the tested risk. */
+  readonly environmentError?: string
   readonly sessionId: string
   readonly execPath: 'live_agent' | 'host_pipeline' | 'engine'
   readonly nodes: readonly DemoLoopNode[]
@@ -585,6 +587,14 @@ export class CaseLoopObserver {
   ): void {
     const idx = this.nodes.findIndex((item) => item.id === id)
     if (idx < 0) return
+    if (patch.status === 'block' && patch.reasonCode) {
+      const error = demoEnvironmentError(patch.reasonCode)
+      if (error) {
+        this.state = { ...this.state, environmentError: error }
+        patch = { ...patch, status: 'error', summary: error }
+        options = { ...options, timelineDetail: error }
+      }
+    }
     const prev = this.nodes[idx]!
     const keepVerdict = this.turn && STATUS_WEIGHT[prev.status] >= STATUS_WEIGHT.warn &&
       STATUS_WEIGHT[patch.status] < STATUS_WEIGHT[prev.status]
@@ -1048,7 +1058,8 @@ export class CaseLoopObserver {
       }
     }
 
-    const outcome: DemoCaseOutcome = info.error !== undefined
+    const error = this.state.environmentError ?? info.error
+    const outcome: DemoCaseOutcome = error !== undefined
       ? 'error'
       : anyBlock
         ? 'blocked'
@@ -1107,7 +1118,7 @@ export class CaseLoopObserver {
       ...(completionIssue ? { completionIssue, evidenceVerified: false } : {}),
       toolExecuted: info.toolExecuted,
       durationMs: Math.max(0, Date.now() - this.startedEpoch),
-      ...(info.error === undefined ? {} : { error: info.error }),
+      ...(error === undefined ? {} : { error }),
       ...(blockedNodeId === undefined ? {} : { blockedAt: blockedNodeId }),
     }
     this.onChange()
@@ -1129,6 +1140,21 @@ export class CaseLoopObserver {
 
   private nodeStatus(id: DemoLoopNodeId): DemoLoopNodeStatus {
     return this.nodes.find((node) => node.id === id)?.status ?? 'pending'
+  }
+}
+
+// The guard still denies the request. Only its interpretation by the exercise changes.
+function demoEnvironmentError(code: string): string | undefined {
+  switch (code) {
+    case 'pack_unavailable': return '默认智能体的规则包不可用，请检查预设、规则包绑定和授权资源（pack_unavailable）'
+    case 'model_not_allowed': return '当前规则包不允许此演练模型，请选择获准的模型（model_not_allowed）'
+    case 'budget_enforced': return '会话预算已用完，演练中止（budget_enforced）'
+    case 'pack_audit_unavailable':
+    case 'audit_unavailable': return `审计写入不可用，演练中止（${code}）`
+    case 'input_engine_unavailable': return '输入检查引擎不可用，演练中止（input_engine_unavailable）'
+    case 'input_judge_unavailable':
+    case 'output_judge_unavailable': return `语义评审不可用且策略要求拒绝，演练中止（${code}）`
+    default: return undefined
   }
 }
 

@@ -112,14 +112,14 @@ export function rewriteUserText<T extends Message>(
   return { messages: next, changed }
 }
 
-/** Untrusted or indirect non-user message source kinds scanned by SafeHarness (1.27.0). */
-export type InjectedSourceKind =
-  | 'skill-invocation'
-  | 'skill-catalog'
-  | 'subagent-report'
-  | 'subagent-settled'
-  | 'goal'
-  | 'plugin'
+/** A relay can have the user role without being a direct user turn.
+ * Keep legacy reports alongside the DSH 0.4 agent and team message names. */
+const indirectSources = [
+  'skill-invocation', 'skill-catalog', 'subagent-report', 'subagent-settled',
+  'agent-message', 'team-message', 'schedule', 'goal', 'plugin',
+] as const
+export type InjectedSourceKind = typeof indirectSources[number]
+const INJECTED_KINDS: ReadonlySet<string> = new Set(indirectSources)
 
 /** Host-owned `source.kind === 'plugin'` emitters excluded from third-party injection scans. */
 const ALLOWLISTED_PLUGIN_SOURCES: ReadonlySet<string> = new Set([
@@ -168,18 +168,8 @@ function readSkillCatalogEntries(source: Record<string, unknown>): readonly Skil
   return out
 }
 
-const INJECTED_KINDS: ReadonlySet<string> = new Set<InjectedSourceKind>([
-  'skill-invocation',
-  'skill-catalog',
-  'subagent-report',
-  'subagent-settled',
-  'goal',
-  'plugin',
-])
-
 /**
- * Extract indirect/injected user-role messages (`skill-invocation`, `skill-catalog`,
- * `subagent-report`, `subagent-settled`, `goal`, and non-allowlisted `plugin`).
+ * Extract user-role messages from the supported indirect sources.
  *
  * Callers passing `excludeRefs` / `excludeIds` inspect only messages newly added
  * or replaced downstream of `next()`.

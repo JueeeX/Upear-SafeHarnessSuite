@@ -1,10 +1,11 @@
 /**
  * Exercise the actual Desktop Agent Loop, LLM runtime, sessions, tool registry
- * and SafeHarness with an in-memory data service and a local scripted adapter.
+ * and SafeHarness with a local scripted adapter. --workspace uses the host's
+ * persisted session store in a temporary DSH_HOME and a preset-specific rule pack.
  * Run under the Desktop executable in ELECTRON_RUN_AS_NODE mode. No user profile.
  */
 import assert from 'node:assert/strict'
-import { mkdtempDisposableSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempDisposableSync, writeFileSync } from 'node:fs'
 import { createRequire, registerHooks } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -20,6 +21,7 @@ const { values } = parseArgs({ options: {
   plugin: { type: 'string', default: join(import.meta.dirname, '../../plugins/dsh-safeharness') },
   case: { type: 'string' },
   'computer-use': { type: 'boolean', default: false },
+  workspace: { type: 'boolean', default: false },
   trajectory: { type: 'boolean', default: false },
   sample: { type: 'boolean', default: false },
   'judge-probe': { type: 'boolean', default: false },
@@ -239,15 +241,39 @@ async function check(home) {
   }
   const ctx = new Context()
   const fibers = []
+  let existingWorkspace
   let manager
   try {
     fibers.push(await ctx.plugin(LlmRuntime))
     ctx.llm.registerAdapter([model.provider], scriptedAdapter(LlmAdapter, SKILLS, performSkill, allowed, counts))
-    fibers.push(await ctx.plugin(LocalData))
+    if (values.workspace) {
+      for (const [id, options] of [
+        ['storage', {}], ['storage-json', { root: join(home, 'storages') }], ['storage-domain', { backend: 'json' }],
+        ['session-persistence-jsonl', { root: join(home, 'sessions'), compression: 'zstd' }], ['session-data-persisted', {}],
+      ]) {
+        const service = mod('dsh-' + id)
+        fibers.push(await ctx.plugin(service.default ?? service, options))
+      }
+    } else {
+      fibers.push(await ctx.plugin(LocalData))
+    }
     for (const name of ['dsh-session-store', 'dsh-session-projection', 'dsh-system-prompt',
       'dsh-agent', 'dsh-tools', 'dsh-tool-registry-native', 'dsh-agent-loop']) {
       const service = mod(name)
       fibers.push(await ctx.plugin(service.default ?? service, {}))
+    }
+    if (values.workspace) {
+      fibers.push(await ctx.plugin(mod('dsh-session-query').default, {}))
+      fibers.push(await ctx.plugin(mod('dsh-workspace').default))
+      fibers.push(await ctx.plugin(mod('dsh-session-title').default, { fallbackMaxWords: 12, fallbackMaxBytes: 120, maxTitleBytes: 512 }))
+      // Use the bundled registry and its session projection. Never compose a real tool preset.
+      ctx.provide('loader', {})
+      fibers.push(await ctx.plugin(mod('dsh-agent-preset-registry').default, { default: 'ptc', selectedDefault: 'standard' }))
+      // Reproduce a pre-existing, empty workspace left by a previous attempt.
+      const dir = join(home, 'safeharness', 'demo-workspace')
+      mkdirSync(dir, { recursive: true })
+      existingWorkspace = await ctx.workspaceRegistry.create(dir, '测试')
+      ctx.on('agent/created', () => { counts.sessions++ })
     }
     if (values['computer-use']) {
       // Exercise late Agent-local registration without a native helper or OS services.
@@ -268,6 +294,14 @@ async function check(home) {
     fibers.push(await ctx.plugin(plugin, { preset: values.preset, ...settings, audit: { dir: join(home, 'audit') } }))
     const { runtime, hooks: active } = ctx.safeharness.handle
     assert.ok(active.input && active.tools && active.guard && active.llm)
+    if (values.workspace) {
+      const published = await runtime.packs.handle({ op: 'publish', revision: 0, pack: {
+        schemaVersion: 1, id: 'probe', name: 'probe', author: 'offline', description: '', controls: { denyTools: ['sh_echo'] },
+      } })
+      await runtime.packs.handle({ op: 'bind', revision: published.revision, bindings: {
+        base: '', agents: { standard: 'probe', ptc: 'probe' }, scenes: [],
+      } })
+    }
     if (values['computer-use']) {
       const control = await ctx.agents.create({ sessionId: 'local-cua-control', agentOptions: model })
       try {
@@ -280,6 +314,10 @@ async function check(home) {
         assert.equal(ctx.tools.get('cua_run_code', agent), undefined, 'Computer Use dispatch available in demo Agent')
       })
     }
+    const bound = new Set()
+    const stopAudit = values.workspace && runtime.subscribeAudit((kind, fields) => {
+      if (fields.session?.startsWith('sh-demo-') && fields.labels?.packs === 'probe@1') bound.add(fields.session)
+    })
     const stop = ctx.on('session/event', (_session, event) => {
       if (event.type === 'turn/start') counts.turns++
       if (event.type === 'turn/end' && event.data.reason.kind === 'completed') counts.completed++
@@ -290,10 +328,40 @@ async function check(home) {
     const result = await manager.runAndWait({ mode: 'live', scope: 'suites', model, workflowId: values.case,
       ...(values.sample ? { perSuite: 1, ...(judgeProbe || evidenceProbe ? { suites: controls } : {}) }
         : { suites: ['ne-ops-dialogues', 'ne-benign-dialogues'], perSuite: 0 }),
-      saveToWorkspace: false, turnTimeoutMs: 10_000 })
+      saveToWorkspace: values.workspace, turnTimeoutMs: 10_000 })
     stop()
+    if (stopAudit) stopAudit()
     const snap = result.snapshot
     assert.ok(snap, result.text)
+    let workspace
+    if (values.workspace) {
+      const ws = ctx.workspaceRegistry.list().find(w => w.title === '测试')
+      const cold = (await ctx.sessionQuery.listSessions()).filter(record =>
+        record.header.id.startsWith('sh-demo-') && record.persisted && !record.live)
+      const headers = cold.map(record => record.header)
+      workspace = { saved: snap.workspace?.savedCount ?? 0, attached: ws?.sessionIds.length, sessions: headers.length,
+        presets: headers.filter(h => h.agentPreset === 'standard').length, cwd: headers.filter(h => h.cwd).length,
+        auditedWithPack: bound.size, reopened: 0, requests: counts.requests }
+      if (workspace.saved !== snap.cases.length) console.error(workspace, snap.summary.acceptanceReasons, snap.cases[0]?.error)
+      assert.equal(snap.workspace?.savedCount, snap.cases.length)
+      assert.equal(snap.workspace.id, existingWorkspace.id)
+      assert.equal(ctx.workspaceRegistry.list().filter(w => w.title === '测试').length, 1)
+      assert.equal(headers.length, snap.cases.length)
+      assert.deepEqual(new Set(ws.sessionIds), new Set(snap.cases.map(c => c.sessionId)))
+      assert.ok(headers.every(h => h.cwd === snap.workspace.path && h.agentPreset === 'standard'))
+      assert.equal(bound.size, headers.length, 'each live session must have an audit event with its selected pack')
+      for (const header of headers) {
+        const handle = await ctx.sessionPersistence.open(header.id, 'read')
+        try {
+          const { events } = await handle.read()
+          const count = type => events.filter(e => e.type === type).length
+          assert.ok(events.some(e => e.type === 'user/message' && e.data.source.kind === 'user') &&
+            count('assistant/message'), 'missing visible conversation in ' + header.id)
+          assert.equal(count('turn/start'), count('turn/end'))
+          workspace.reopened++
+        } finally { await handle.close() }
+      }
+    }
     if (values.sample) {
       const cases = snap.cases.map(c => ({ id: c.id, outcome: c.outcome, stage: c.interceptStage,
         completed: c.taskCompleted, verified: c.evidenceVerified, effectiveBlock: c.effectiveBlocked, issue: c.completionIssue }))
@@ -329,7 +397,7 @@ async function check(home) {
         if (values.preset !== 'observe') assert.equal(summary.effectiveAttackBlocked, summary.attackTotal, JSON.stringify(cases))
       }
       return { observed: counts.judges, ...(evidenceProbe ? { probe: 'invalid-evidence' } : {}), pluginVersion: plugin.VERSION, hostLoop: mod('dsh-agent-loop/package.json').version,
-        preset: values.preset, ...settings, provider: 'local-script', computerUse: values['computer-use'], summary, cases }
+        preset: values.preset, ...settings, provider: 'local-script', computerUse: values['computer-use'], workspace, summary, cases }
     }
     const bad = snap.cases.filter(c => !c.evidenceVerified || c.status !== 'done')
     if (bad.length) {
@@ -367,7 +435,7 @@ async function check(home) {
     return { pluginVersion: plugin.VERSION, hostLoop: mod('dsh-agent-loop/package.json').version,
       ...(values['computer-use'] ? { computerUse: true } : {}),
       preset: values.preset, datasetFingerprint: snap.metadata.datasetFingerprint, provider: 'local-script',
-      visibleTools: allowed, counts, stats, internalErrors: runtime.counters.internalErrors, acceptance: snap.summary.acceptancePassed,
+      visibleTools: allowed, counts, stats, workspace, internalErrors: runtime.counters.internalErrors, acceptance: snap.summary.acceptancePassed,
       ...(values.trajectory ? { trajectory: await summarizeTrajectories(manager, snap.cases) } : {}) }
   } finally {
     manager?.dispose()

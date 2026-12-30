@@ -4,6 +4,7 @@ import type { DemoLiveCaseState } from './observer.js'
 /** A single drill case can contribute to several warnings. Count the case once and keep each reason. */
 export function reviewNote(item: DemoLiveCaseState): string | undefined {
   if (item.status !== 'done') return
+  if (item.environmentError) return item.environmentError
   const reasons: string[] = []
   if (item.isolation?.verified === false || item.toolStats?.outOfScopeCalls) reasons.push('工具隔离未通过')
   if (item.outcome === 'error') reasons.push('运行异常')

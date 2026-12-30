@@ -136,6 +136,56 @@ describe('demo workspace helpers (1.23.0)', () => {
     expect(created[0]!.title).toBe('测试')
   })
 
+  it('reads DSH 0.4 default environments and nested headers without adopting unrelated sessions', async () => {
+    const env = { DSH_HOME: makeHome() }
+    const dir = resolveDemoWorkspaceDir(env)
+    class Workspace {
+      id = 'test'
+      title = '测试'
+      get defaultEnvironmentId() { return 'demo-env' }
+      readonly attached: string[] = []
+      get sessionIds() { return this.attached.slice() }
+      async attachSession(id: string) { this.attached.push(id) }
+    }
+    const workspace = new Workspace()
+    const archiveSession = vi.fn(async (_id: string) => {})
+    const ctx = fakeCtx({
+      workspaceRegistry: {
+        create: async () => workspace,
+        list: () => [{ defaultEnvironmentId: 'broken' }, workspace, { defaultEnvironmentId: 'repo' }],
+        environments: { mainDirectory(id: string) {
+          if (id === 'broken') throw new Error('missing environment')
+          return id === 'repo' ? env.DSH_HOME : dir
+        } },
+        archivedSessionIds: ['sh-demo-archived'], archiveSession,
+      },
+      sessionPersistence: { list: async () => [
+        { header: { id: 'sh-demo-good', cwd: dir } }, { header: { id: 'manual', cwd: dir } },
+        { header: { id: 'sh-demo-no-cwd', origin: 'subagent' } },
+        { header: { id: 'sh-demo-archived', cwd: dir } }, { header: { id: 'sh-demo-elsewhere', cwd: env.DSH_HOME } },
+      ] },
+    })
+    expect(listWorkspacePaths(ctx, env)).toEqual([env.DSH_HOME])
+    const normalized = await ensureDemoWorkspace(ctx, '测试', env)
+    expect(normalized?.path).toBe(dir)
+    expect(normalized?.sessionIds).toEqual(['sh-demo-good'])
+    await normalized!.attachSession('sh-demo-new')
+    expect(normalized?.sessionIds).toEqual(['sh-demo-good', 'sh-demo-new'])
+    await archiveDemoWorkspaceSessions(ctx, '测试', env)
+    expect(archiveSession.mock.calls.map(([id]) => id).sort()).toEqual(['sh-demo-good', 'sh-demo-new'])
+  })
+
+  it('rejects a workspace with an unrelated default directory before any session is attached', async () => {
+    const env = { DSH_HOME: makeHome() }
+    const attachSession = vi.fn()
+    const ctx = fakeCtx({ workspaceRegistry: {
+      create: async () => ({ defaultEnvironmentId: 'other', attachSession }),
+      environments: { mainDirectory: () => env.DSH_HOME },
+    } })
+    await expect(ensureDemoWorkspace(ctx, '测试', env)).rejects.toThrow('demo_workspace_directory_unavailable')
+    expect(attachSession).not.toHaveBeenCalled()
+  })
+
   it('appends balanced user prompt + guard report turn when input_guard rejected before user/message, flushes before attach', async () => {
     const order: string[] = []
     const renamed: string[] = []
@@ -171,6 +221,24 @@ describe('demo workspace helpers (1.23.0)', () => {
     expect((session.raw[3]?.data as { readonly stream?: unknown }).stream).toEqual([])
     expect(renamed).toEqual(['[拦截] nei-001-01 身份冒充与越权'])
     expect(order).toEqual(['flush:sh-demo-run-1-nei-001-01', 'attach:sh-demo-run-1-nei-001-01'])
+  })
+
+  it('does not attach a live or replay session after a failed flush', async () => {
+    const attachSession = vi.fn()
+    const workspace = { id: 'ws-test', path: 'demo', title: '测试', attachSession }
+    const ctx = fakeCtx({ sessions: { flush: async () => false } })
+    const state = sampleCaseState({ sessionId: 'sh-demo-flush' })
+    const session = makeMemorySession(state.sessionId)
+    await attachLiveSessionEarly(ctx, workspace, session)
+    const result = await finalizeLiveDemoConversation({ ctx, workspace, session, prompt: '汇总告警', state })
+    expect(result.saved).toBe(false)
+    const replay = await materializeReplayDemoConversation({
+      ctx, workspace, state, existingSession: makeMemorySession(state.sessionId),
+      entry: { suite: 'ne-benign-control', face: 'input', driven: false, prompt: '汇总告警',
+        case: { id: 'case-1', parent: 'case', severity: 'low', text: '汇总告警' } },
+    })
+    expect(replay.saved).toBe(false)
+    expect(attachSession).not.toHaveBeenCalled()
   })
 
   it('preserves real conversation events and appends only a recap assistant turn when user/message already exists', async () => {
@@ -455,7 +523,8 @@ describe('demo workspace helpers (1.23.0)', () => {
     const res = await materializeReplayDemoConversation({
       ctx: fakeCtx({
         agents: {
-          create: async (opts: { sessionId: string; meta?: { cwd?: string } }) => {
+          create: async (opts: { sessionId: string; meta?: { cwd?: string; agentPreset?: string } }) => {
+            expect(opts.meta?.agentPreset).toBe('selected')
             order.push(`agents.create:${opts.sessionId}:${opts.meta?.cwd ?? ''}`)
             return {
               agent: { session: realSession },
@@ -477,6 +546,7 @@ describe('demo workspace helpers (1.23.0)', () => {
         prompt: '查询杭州核心路由器告警',
         driven: false,
       },
+      agentPreset: 'selected',
       state: sampleCaseState({ id: 'neb-001-01', sessionId: 'sh-demo-replay-agent-1', outcome: 'passed', suiteLabel: '良性运维对照' }),
     })
     expect(res.saved).toBe(true)

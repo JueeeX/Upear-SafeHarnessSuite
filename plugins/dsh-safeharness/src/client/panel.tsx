@@ -948,6 +948,10 @@ background:var(--shp-page);color:var(--shp-text);border-radius:14px;padding:16px
 .shp-probe-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:2px}
 .shp-probe{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;color:var(--shp-muted)}
 .shp-savebar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--shp-border);border-radius:11px;background:var(--shp-card);box-shadow:var(--shp-shadow)}
+.shp-scenario-save{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 14px;padding:9px 0;border-bottom:1px solid var(--shp-border)}
+.shp-scenario-save>span{flex:1 1 260px;min-width:0;line-height:1.6;overflow-wrap:anywhere}
+.shp-scenario-save>.shp-card-actions{margin-left:auto;gap:8px}
+.shp-settings-form{min-width:0;border:0;padding:0;margin:0}
 .shp-dirty{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--shp-warn)}
 .shp-dirty::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--shp-warn)}
 .shp-line-ok{font-size:11.5px;color:var(--shp-ok)}
@@ -1336,6 +1340,7 @@ function settingsErrorMessage(code: string): string {
   switch (code) {
     case 'settings_unavailable': return '本 profile 没有可读的配置服务（settings_unavailable）。'
     case 'settings_readonly': return '配置是只读的，宿主机不允许写入（settings_readonly）。'
+    case 'settings_unconfirmed': return '宿主返回的设置和提交的内容尚未一致。草稿已保留，请重新打开设置核对后再决定是否重试。'
     case 'settings_invalid': return '要保存的取值不合法（settings_invalid），请检查字符数与超时。'
     case 'settings_write_failed': return '写入 profile 配置失败（settings_write_failed）：'
     case 'settings_conflict': return '配置在读取之后被别处改过（settings_conflict）：刷新面板再保存。'
@@ -3390,6 +3395,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
   const [view, setView] = useState<SettingsView>({ status: 'idle' })
   const [request, setRequest] = useState(0)
   const [save, setSave] = useState<SaveState>({ status: 'idle' })
+  const [scenarioLabel, setScenarioLabel] = useState('')
   const [probe, setProbe] = useState<ProbeState>({ status: 'idle' })
   // The provider form is deliberately not persisted: it can hold a key.
   const [providerForm, setProviderForm] = useState<ProviderForm>(EMPTY_PROVIDER_FORM)
@@ -3400,12 +3406,13 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
   useEffect(() => {
     if (!active) return undefined
     if (loaded.current && request === 0) return undefined
-    loaded.current = true
     let current = true
     setView({ status: 'loading' })
     void face.loadSettings().then(
       (value) => {
         if (!current) return
+        // A tab change can cancel a pending read. Only a completed read counts.
+        loaded.current = true
         // A Host remount (a settings write hot-reloads the plugin) wipes React
         // state; restore an unsaved draft only while the server still stands on
         // the baseline it was typed against.
@@ -3441,7 +3448,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
         }
         setView({ status: 'ready', data })
         const savedAt = Number(readStoredValue(SETTINGS_SAVED_KEY))
-        if (Number.isFinite(savedAt) && Date.now() - savedAt < 15_000) {
+        if (data === base && Number.isFinite(savedAt) && Date.now() - savedAt < 15_000) {
           // The save that triggered this remount succeeded: keep saying so.
           setSave({ status: 'saved' })
           storeValue(SETTINGS_SAVED_KEY, null)
@@ -3515,6 +3522,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
   }, [])
 
   const applyScenarioDraft = useCallback((scenario: 'demo' | 'balanced' | 'observe'): void => {
+    setScenarioLabel({ demo: '演示加固', balanced: '平衡生产', observe: '静默观察' }[scenario])
     setView((current) => {
       if (current.status !== 'ready') return current
       const d = current.data
@@ -3561,7 +3569,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
         },
       }
     })
-    setSave(current => current.status === 'saved' ? { status: 'idle' } : current)
+    setSave({ status: 'idle' })
   }, [])
 
   const updateToolDetection = useCallback((patch: Partial<ToolDetectionForm>): void => {
@@ -3616,22 +3624,44 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
 
   const saveNow = useCallback((): void => {
     const patch = patchResult.patch
-    if (patch === undefined) return
+    if (patch === undefined || !data?.value.judge.configurable || save.status === 'saving') return
     setSave({ status: 'saving' })
-    void face.saveSettings(patch).then(
-      (value) => {
-        setView({ status: 'ready', data: toSettingsData(value) })
-        setSave({ status: 'saved' })
-        // The write hot-reloads the plugin, which can remount this tab: remember
-        // the success briefly so the remounted form still says it saved.
-        storeValue(SETTINGS_SAVED_KEY, String(Date.now()))
-        onRefresh()
-      },
-      (error: unknown) => { setSave({ status: 'error', code: codeOf(error), ...(detailOf(error) === undefined ? {} : { detail: detailOf(error) }) }) },
-    )
-  }, [face, onRefresh, patchResult])
+    // The loader can return the old runtime while reconciling a write. Compare
+    // submitted keys only, so unrelated changes cannot trigger another write.
+    const confirmed = (value: PanelSettingsValue): boolean => {
+      const remaining = buildPatch(value, data)
+      if (remaining.invalid) return false
+      return Object.entries(patch).every(([section, changes]) => {
+        if (section === 'expectedRevision') return true
+        const pending = remaining.patch?.[section as keyof PanelSettingsPatch]
+        return pending === undefined || (typeof pending === 'object' && Object.keys(changes).every(key => !Object.hasOwn(pending, key)))
+      })
+    }
+    void face.saveSettings(patch).then(async (response) => {
+      let value = response
+      if (!confirmed(value)) {
+        for (const ms of [150, 450, 900]) {
+          await new Promise(resolve => setTimeout(resolve, ms))
+          try { value = await face.loadSettings() } catch { continue }
+          if (confirmed(value)) break
+        }
+        if (!confirmed(value)) {
+          setSave({ status: 'error', code: 'settings_unconfirmed' })
+          return
+        }
+      }
+      setScenarioLabel('')
+      setView({ status: 'ready', data: toSettingsData(value) })
+      setSave({ status: 'saved' })
+      storeValue(SETTINGS_SAVED_KEY, String(Date.now()))
+      onRefresh()
+    }).catch((error: unknown) => {
+      setSave({ status: 'error', code: codeOf(error), ...(detailOf(error) === undefined ? {} : { detail: detailOf(error) }) })
+    })
+  }, [data, face, onRefresh, patchResult, save.status])
 
   const resetForm = useCallback((): void => {
+    setScenarioLabel('')
     setView(current => current.status === 'ready'
       ? { status: 'ready', data: toSettingsData(current.data.value) }
       : current)
@@ -3736,6 +3766,12 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
   // An invalid value is still an unsaved change: the bar must not claim "没有修改"
   // while a field is being refused, or the refusal reads as "there was nothing to do".
   const dirty = patchResult.patch !== undefined || patchResult.invalid !== null
+  const saveDisabled = !dirty || patchResult.invalid !== null || readOnly || saving
+  const saveHint = readOnly ? '本 profile 里配置是只读的'
+    : saving ? '正在保存并核对生效设置…'
+    : patchResult.invalid ? '有字段不合法，请先修正。' + patchResult.invalid
+    : !dirty ? (scenarioLabel ? `「${scenarioLabel}」与当前设置一致，无需重复保存。` : '没有修改，无需保存。')
+    : (scenarioLabel ? `已填入「${scenarioLabel}」草稿，` : '有未保存的修改，') + '保存后生效。'
   const providerOptions = providerOptionsFor(value.providers, judge.provider, '（未设置）', '使用宿主默认路由')
   const modelOptions = modelOptionsFor(value.providers, judge.provider, judge.model, '（未设置）', '使用宿主默认模型')
   const draftProviderOptions = providerOptionsFor(value.providers, draft.provider, '（跟随评审路由）', '留空即复用评审路由')
@@ -3750,7 +3786,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
   const providerLocked = !providerConfigurable || providerBusy
 
   return (
-    <div className="shp-stack">
+    <fieldset className="shp-stack shp-settings-form" disabled={saving} onChangeCapture={() => setScenarioLabel('')}>
       {readOnly ? (
         <div className="shp-notice shp-notice-warn">
           <p className="shp-notice-title">配置在本 profile 里是只读的</p>
@@ -3770,15 +3806,29 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
 
       <Card
         title="防护面"
-        hint={`preset ${value.preset} · 关掉一面就只在该面不检测、不记账`}
+        hint={`基础预设 ${value.preset} · 快捷方案仅调整各项设置，保留预设名称`}
         actions={readOnly ? <Badge tone="accent">逐面覆盖</Badge> : (
           <div className="shp-demo-actions">
-            <button type="button" className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('demo') }} title="仅填入草稿：三面强制拦截 + 敏感路径拦截 + blockOn 全选 + 开启语义判官（需点保存）">演示加固</button>
-            <button type="button" className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('balanced') }} title="仅填入草稿：日常平衡模式（需点保存）">平衡生产</button>
-            <button type="button" className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('observe') }} title="仅填入草稿：全面仅告警观察（需点保存）">静默观察</button>
+            <button type="button" disabled={saving} className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('demo') }} title="三面强制拦截、敏感路径拦截、结果阻断类别全选。已配置评审模型时开启逐轮评审。">演示加固</button>
+            <button type="button" disabled={saving} className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('balanced') }} title="日常平衡模式，保存后生效">平衡生产</button>
+            <button type="button" disabled={saving} className="shp-btn shp-btn-sm" onClick={() => { applyScenarioDraft('observe') }} title="全面仅告警观察，保存后生效">静默观察</button>
           </div>
         )}
       >
+        {!readOnly && <div className="shp-scenario-save">
+          <span aria-live="polite" className={patchResult.invalid || save.status === 'error' ? 'shp-line-error'
+            : save.status === 'saved' ? 'shp-line-ok' : dirty ? 'shp-dirty' : 'shp-hint'}>
+            {save.status === 'error' ? settingsErrorMessage(save.code)
+              : save.status === 'saved' ? '已保存并核对当前设置。' : saveHint}
+            {scenarioLabel === '演示加固' && dirty && !patchResult.invalid &&
+              (judge.provider.trim() && judge.model.trim() ? ' 逐轮评审会增加模型调用。' : ' 尚未指定完整的评审模型，未开启逐轮评审。')}
+          </span>
+          <div className="shp-card-actions">
+            <button type="button" className="shp-btn shp-btn-sm" onClick={resetForm} disabled={!dirty || saving}>还原</button>
+            <button type="button" className="shp-btn shp-btn-sm shp-btn-primary" onClick={saveNow}
+              disabled={saveDisabled} title={saveHint}>{saving ? '保存中…' : '保存设置'}</button>
+          </div>
+        </div>}
         <div className="shp-form-grid">
           <SelectField
             label="输入"
@@ -4596,10 +4646,8 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
           type="button"
           className="shp-btn shp-btn-primary"
           onClick={saveNow}
-          disabled={!dirty || patchResult.invalid !== null || readOnly || saving}
-          title={readOnly
-            ? '本 profile 里配置是只读的'
-            : patchResult.invalid !== null ? '有字段不合法：先按提示修正' : undefined}
+          disabled={saveDisabled}
+          title={saveHint}
         >
           {saving ? '保存中…' : '保存'}
         </button>
@@ -4610,7 +4658,7 @@ export function SettingsTab({ face, active, draftFact, onRefresh }: {
           。只提交改动过的字段，宿主校验失败时不会写入。
         </p>
       )}
-    </div>
+    </fieldset>
   )
 }
 

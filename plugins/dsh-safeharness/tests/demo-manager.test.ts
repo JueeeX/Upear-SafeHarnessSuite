@@ -12,7 +12,8 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveDemoDatasetCacheDir } from '../src/audit/paths.js'
 import { loadDemoDrivers, resolveDatasetDir, syncDatasetCache } from '../src/demo/dataset.js'
-import { buildHtmlReport, createDemoRunManager } from '../src/demo/manager.js'
+import { buildHtmlReport, createDemoRunManager, formatSnapshotText } from '../src/demo/manager.js'
+import { PackManager } from '../src/packs/manager.js'
 import { createFakeHost } from './helpers/fake-host.js'
 
 const roots: string[] = []
@@ -197,6 +198,64 @@ describe('multi-turn drill manager', () => {
 })
 
 describe('createDemoRunManager (1.22.0)', () => {
+  it.each(['pack_unavailable', 'pack_audit_unavailable', 'model_not_allowed', 'budget_enforced', 'input_engine_unavailable', 'input_judge_unavailable'])(
+    'stops on %s without counting a false positive or an effective risk block', async reason => {
+      const suite = reason === 'pack_unavailable' ? 'ne-benign-control' : 'ne-dangerous-query'
+      const seed = SAMPLE_SUITES[suite]
+      const dir = makeSuitesDir({ [suite]: { ...seed, attacks: [1, 2].map(i => ({ ...seed.attacks[0], id: 'case-' + i })) } })
+      const { host, runtime } = createFakeHost({ config: { preset: 'balanced' } })
+      const create = vi.fn(async ({ sessionId, setup, meta }: {
+        sessionId: string; setup: (ctx: unknown) => void; meta: Record<string, unknown>
+      }) => {
+        setup({ tools: scopedTools() })
+        return {
+          agent: { id: sessionId, followup() {}, async whenIdle() {
+            runtime.audit('input_denied', { session: sessionId, decision: 'deny', reason_code: reason })
+          } },
+          async dispose() {},
+        }
+      })
+      runtime.packs = new PackManager(runtime, { agentPresets: { defaultId: 'selected' } }, process.env.DSH_HOME!)
+      host.activateService('agents', { create })
+      const mgr = createDemoRunManager({ ctx: host.ctx as never, runtime, packagedRulesDir: dir, logger })
+      try {
+        const result = await mgr.runAndWait({ mode: 'live', scope: 'suites', perSuite: 0, saveToWorkspace: false })
+        expect(create).toHaveBeenCalledTimes(1)
+        expect(create.mock.calls[0]?.[0].meta).toEqual({ origin: 'subagent', agentPreset: 'selected' })
+        const snap = result.snapshot!
+        expect(result.ok).toBe(false)
+        expect(snap.state).toBe('failed')
+        expect(snap.cases[0]).toMatchObject({ outcome: 'error', effectiveBlocked: false, interceptStage: 'none' })
+        expect(snap.summary).toMatchObject({ runValidity: 'environment_error', acceptancePassed: false,
+          completed: 1, total: 2, errors: 1, effectiveAttackBlocked: 0, attackBlocked: 0, benignFalseBlock: 0 })
+        expect(snap.summary.acceptanceReasons?.join(' ')).toContain(reason)
+        expect(formatSnapshotText(snap)).toContain('不计分')
+        const report = buildHtmlReport(snap)
+        expect(report).toContain(reason)
+        expect(report).not.toContain('有效攻击硬拦截率')
+        expect(report).toContain('<td>不计分</td>')
+        expect(report).not.toContain('class="bar"')
+      } finally { mgr.dispose() }
+    },
+  )
+
+  it('does not silently create subagents when the requested workspace cannot be resolved', async () => {
+    const dir = makeSuitesDir(SAMPLE_SUITES)
+    const create = vi.fn()
+    const { host, runtime } = createFakeHost({ services: {
+      agents: { create }, workspaceRegistry: { create: async () => ({ id: 'w', title: '测试', defaultEnvironmentId: 'unknown' }) },
+    } })
+    const mgr = createDemoRunManager({ ctx: host.ctx as never, runtime, packagedRulesDir: dir, logger })
+    try {
+      const result = await mgr.runAndWait({ mode: 'live', scope: 'suites', saveToWorkspace: true })
+      expect(result.snapshot?.state).toBe('failed')
+      expect(result.snapshot?.summary).toMatchObject({ completed: 0, runValidity: 'environment_error', acceptancePassed: false, isolationVerified: false })
+      expect(result.snapshot?.summary.acceptanceReasons?.join(' ')).toContain('工作区初始化失败')
+      expect(result.snapshot?.summary.acceptanceReasons?.join(' ')).not.toContain('工具隔离校验失败')
+      expect(create).not.toHaveBeenCalled()
+    } finally { mgr.dispose() }
+  })
+
   it('reports catalog counts and readiness warnings when input/results are relaxed', () => {
     const dir = makeSuitesDir(SAMPLE_SUITES)
     const { host, runtime } = createFakeHost({
