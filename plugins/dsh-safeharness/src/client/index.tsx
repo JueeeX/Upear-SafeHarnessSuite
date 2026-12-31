@@ -82,8 +82,10 @@ import { SessionSecurityView, type SessionSecurityViewProps } from './session-se
 import {
   BLOCKED_TURN_NODE_KIND,
   BlockedTurnNoticeView,
+  readBlockedDemoPrompt,
   safeharnessBlockedDefinition,
   type BlockedTurnNoticeProps,
+  type ChatSessionEventEntry,
 } from './blocked-turn-node.js'
 
 /** Target sub-tab inside DSH's conversation frame when jumping from `演练台` (1.23.0). */
@@ -337,6 +339,9 @@ interface ClientSessionsLike {
   readonly open?: (id: string) => void
   readonly refresh?: () => Promise<unknown>
   readonly list?: { readonly getSnapshot?: () => { readonly byId?: Readonly<Record<string, unknown>> } }
+  readonly binding?: (sessionId: string) => {
+    readonly eventSource?: { getSnapshot(): { readonly entries: readonly ChatSessionEventEntry[] } }
+  } | undefined
 }
 
 interface ClientUiWorkspaceLike {
@@ -614,10 +619,18 @@ export function apply(ctx: ClientContextLike): void {
     const disposeSlot = ctx.slots.register<BlockedTurnNoticeProps>({
       name: CONVERSATION_CHAT_NODE_SLOT,
       key: BLOCKED_TURN_NODE_KIND,
-      inject: (): BlockedTurnNoticeProps => ({
-        onOpenSecurityView: () => clickConversationTab('safeharness'),
-        onOpenTrajectory: () => clickConversationTab('trajectory'),
-      }),
+      inject: (sessionId): BlockedTurnNoticeProps => {
+        const sessions = resolveClientService<ClientSessionsLike>(ctx, 'sessions')
+        return {
+          ...(sessionId?.startsWith('sh-demo-run-') && sessions?.binding && {
+            readDemoPrompt: (node) => readBlockedDemoPrompt(
+              sessionId, sessions.binding?.(sessionId)?.eventSource?.getSnapshot().entries ?? [], node,
+            ),
+          }),
+          onOpenSecurityView: () => clickConversationTab('safeharness'),
+          onOpenTrajectory: () => clickConversationTab('trajectory'),
+        }
+      },
     }, BlockedTurnNoticeView)
     return () => {
       try { disposeSlot() } catch { /* ignore */ }

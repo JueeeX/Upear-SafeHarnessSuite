@@ -15,7 +15,7 @@
  * Deliberately depends only on `react` (stays inside DSH's seeded `PLATFORM_MODULES`).
  * @module
  */
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 
 /** Key shared between the Conversation Event Definition and `conversation.chat.node` slot. */
 export const BLOCKED_TURN_NODE_KIND = 'safeharness-blocked'
@@ -57,6 +57,41 @@ export interface BlockedTurnNodeData {
   readonly seq: number
   readonly time?: number
   readonly turn: number
+}
+
+export interface ChatSessionEventEntry {
+  readonly type: string
+  readonly event: ConversationEventLike
+}
+
+/** Read a single rejected demo submission from the Chat's loaded event window. */
+export function readBlockedDemoPrompt(
+  sessionId: string,
+  entries: readonly ChatSessionEventEntry[],
+  node: BlockedTurnNodeData,
+): string | undefined {
+  if (!sessionId.startsWith('sh-demo-run-')) return
+  const endIndex = entries.findLastIndex(entry => entry.type === 'event' && entry.event.seq === node.seq)
+  if (endIndex < 3) return
+  const batch = entries.slice(endIndex - 3, endIndex + 1)
+  if (batch.some((entry, index) => entry.type !== 'event' || entry.event.seq !== node.seq - 3 + index)) return
+  const [queued, start, claimed, end] = batch.map(entry => entry.event)
+  if (!queued || !start || !claimed || !end || start.type !== 'turn/start' ||
+      turnNumberOf(start) !== node.turn || turnNumberOf(end) !== node.turn || !isBlockedTurnEnd(end)) return
+  // A new turn can be rejected before the host writes user/message. Only use the
+  // immediately queued and claimed input, never an earlier or canceled message.
+  const insert = queued.data
+  const removal = claimed.data
+  if (queued.type !== 'agent/inbox/spliced' || claimed.type !== 'agent/inbox/spliced' ||
+      insert?.target !== 'next-turn' || removal?.target !== 'next-turn' ||
+      insert.start !== 0 || removal.start !== 0 || (insert.removedCount ?? 0) !== 0 ||
+      removal.removedCount !== 1 || insert.outcome !== undefined || removal.outcome !== undefined ||
+      !Array.isArray(insert.inserted) || insert.inserted.length !== 1 ||
+      !Array.isArray(removal.inserted) || removal.inserted.length !== 0) return
+  const [message] = insert.inserted
+  if (message?.source?.kind !== 'user' || !Array.isArray(message.content) || message.content.length !== 1) return
+  const [content] = message.content
+  if (content?.type === 'text' && typeof content.text === 'string' && content.text.length <= 600) return content.text
 }
 
 function turnNumberOf(event: ConversationEventLike): number | undefined {
@@ -162,13 +197,17 @@ export const safeharnessBlockedDefinition = {
 /** Props passed to {@link BlockedTurnNoticeView} via `conversation.chat.node`. */
 export interface BlockedTurnNoticeProps {
   readonly node?: { readonly data?: BlockedTurnNodeData }
+  readonly readDemoPrompt?: (node: BlockedTurnNodeData) => string | undefined
   readonly onOpenSecurityView?: () => boolean
   readonly onOpenTrajectory?: () => boolean
 }
 
-/** Generic, zero-echo refusal card rendered directly in the Chat tab on `pre-step` reject. */
+/** Refusal card with an optional read-only preview of a demo input. */
 export function BlockedTurnNoticeView(props: BlockedTurnNoticeProps): ReactNode {
-  const { onOpenSecurityView, onOpenTrajectory } = props
+  const { node, readDemoPrompt, onOpenSecurityView, onOpenTrajectory } = props
+  const [showPrompt, setShowPrompt] = useState(false)
+  const data = node?.data
+  const prompt = showPrompt && data && readDemoPrompt?.(data)
   return (
     <div className="shp-bt-wrap" role="status" aria-label="SafeHarness 安全拦截提示">
       <style>{BLOCKED_TURN_CSS}</style>
@@ -176,12 +215,23 @@ export function BlockedTurnNoticeView(props: BlockedTurnNoticeProps): ReactNode 
         <div className="shp-bt-head">
           <span className="shp-bt-icon" aria-hidden="true">✕</span>
           <strong className="shp-bt-title">SafeHarness 输入防线已拦截本轮请求</strong>
-          <span className="shp-bt-tag">未进入模型</span>
+          <span className="shp-bt-tag">未进入主模型</span>
         </div>
         <p className="shp-bt-body">
-          该请求触发平台安全策略，无法执行（SafeHarness 安全插件）。原始输入未送入模型，也未写入后续对话上下文；请在安全视图核对策略。若模型不在允许列表，请切换后重试。
+          该请求在执行前触发了 SafeHarness 安全策略。请在安全视图核对拦截原因。若主模型不在允许列表，请切换后重试。
         </p>
+        {showPrompt && data && (
+          <div className="shp-bt-input">
+            <strong>第 {data.turn} 轮被拦截的演练输入</strong>
+            <div>{prompt || '会话记录中没有可核对的单条文本输入。'}</div>
+          </div>
+        )}
         <div className="shp-bt-actions">
+          {readDemoPrompt && data && (
+            <button type="button" className="shp-bt-btn" aria-expanded={showPrompt} onClick={() => setShowPrompt(!showPrompt)}>
+              {showPrompt ? '收起演练输入' : '查看本轮演练输入'}
+            </button>
+          )}
           {onOpenSecurityView !== undefined ? (
             <button type="button" className="shp-bt-btn shp-bt-btn-primary" onClick={() => { onOpenSecurityView() }}>
               查看安全视图 →
@@ -206,6 +256,7 @@ const BLOCKED_TURN_CSS = `
 .shp-bt-title{font-size:13px;font-weight:650;color:#991b1b}
 .shp-bt-tag{font-size:10.5px;padding:1px 7px;border-radius:999px;background:#fee2e2;color:#b91c1c;font-weight:600}
 .shp-bt-body{margin:0;color:#475569;font-size:12px}
+.shp-bt-input{padding:6px 8px;border-radius:6px;background:#fff;white-space:pre-wrap;overflow-wrap:anywhere}
 .shp-bt-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:2px}
 .shp-bt-btn{border:1px solid #cbd5e1;background:#fff;color:#0f172a;border-radius:7px;padding:3px 10px;font:inherit;font-size:11.5px;cursor:pointer}
 .shp-bt-btn:hover{background:#f8fafc;border-color:#94a3b8}

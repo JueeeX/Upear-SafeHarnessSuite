@@ -11,7 +11,7 @@ import { DemoTab, type DemoClientFace } from '../src/client/demo-tab.js'
 import { apply, openHostConversation, type ClientContextLike, type PanelFace } from '../src/client/index.js'
 import { SafeHarnessPanel } from '../src/client/panel.js'
 import { SessionSecurityView } from '../src/client/session-security-view.js'
-import { BlockedTurnNoticeView, safeharnessBlockedDefinition } from '../src/client/blocked-turn-node.js'
+import { BLOCKED_TURN_NODE_KIND, BlockedTurnNoticeView, safeharnessBlockedDefinition, type BlockedTurnNoticeProps } from '../src/client/blocked-turn-node.js'
 import { LOOP_NODE_SPECS } from '../src/demo/observer.js'
 import type { DemoCatalogValue, DemoRunSnapshot, DemoTopologySnapshot, PanelPayload } from '../src/panel/protocol.js'
 
@@ -715,5 +715,55 @@ describe('DemoTab workbench UI (1.22.0)', () => {
     expect(secBtn).toBeDefined()
     await act(async () => { secBtn!.click() })
     expect(onSec).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens the stored third-round demo input from Chat without echoing it in the node or leaking another round', async () => {
+    const sessionId = 'sh-demo-run-example-dialogue'
+    const earlier = '第一轮模拟查询'
+    const prompt = '第三轮<演练输入>'
+    const textMessage = (text: string) => ({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+    const event = (seq: number, type: string, data: object) => ({ type: 'event', event: { seq, type, data } })
+    const prior = event(15, 'user/message', textMessage(earlier))
+    const queued = event(57, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [textMessage(prompt)] })
+    const start = event(58, 'turn/start', { turn: 3 })
+    const claim = event(59, 'agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [], removedCount: 1 })
+    const end = event(60, 'turn/end', { turn: 3, reason: { kind: 'blocked' } })
+    let entries = [prior, queued, start, claim, end]
+    const getSnapshot = vi.fn(() => ({ entries }))
+    const binding = vi.fn(() => ({ eventSource: { getSnapshot } }))
+    let inject: ((id: string) => BlockedTurnNoticeProps) | undefined
+    apply({
+      get: (name) => name === 'sessions' ? { binding } : undefined,
+      slots: {
+        inject: (_name, activate) => activate(),
+        register: (options) => {
+          if (options.name === 'conversation.chat.node') inject = options.inject as typeof inject
+          return () => undefined
+        },
+      },
+    })
+    const node = { data: { kind: BLOCKED_TURN_NODE_KIND, seq: 60, turn: 3 } } as const
+    const props = inject!(sessionId)
+    expect(inject!('session-everyday').readDemoPrompt).toBeUndefined()
+    expect(JSON.stringify(node)).not.toContain(prompt)
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => { root!.render(<BlockedTurnNoticeView {...props} node={node} />) })
+    expect(getSnapshot).not.toHaveBeenCalled()
+    expect(container.textContent).not.toContain(prompt)
+
+    const toggle = [...container.querySelectorAll('button')].find(button => button.textContent === '查看本轮演练输入')!
+    await act(async () => { toggle.click() })
+    expect(binding).toHaveBeenCalledWith(sessionId)
+    expect(container.textContent).toContain('第 3 轮被拦截的演练输入')
+    expect(container.textContent).toContain(prompt)
+    expect(container.textContent).not.toContain(earlier)
+
+    await act(async () => { toggle.click() })
+    entries = [prior, start, claim, end]
+    await act(async () => { toggle.click() })
+    expect(container.textContent).toContain('没有可核对的单条文本输入')
+    expect(container.textContent).not.toContain(earlier)
   })
 })
